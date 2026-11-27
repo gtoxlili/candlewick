@@ -111,8 +111,9 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
             if !live {
                 market::set_status(&app, ID, Status::Connecting);
             }
-            match refresh(&app, &asked).await {
-                Ok(()) => {
+            let (found, failure) = refresh(&asked).await;
+            let delay = match failure {
+                None => {
                     (live, failures, settled) = (true, 0, closed_for > 0);
                     if synced_due {
                         (synced_at, synced_menu) = (Some(Instant::now()), wanted.menu);
@@ -120,7 +121,7 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
                     market::set_status(&app, ID, Status::Live);
                     if settled { session::rest(closed_for) } else { POLL }
                 }
-                Err(e) => {
+                Some(e) => {
                     log::warn!("tonghuashun quotes failed: {e}");
                     live = false;
                     failures += 1;
@@ -133,7 +134,9 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
                     );
                     delay
                 }
-            }
+            };
+            apply(&app, &found);
+            delay
         };
         tokio::select! {
             () = sleep(delay) => {}
@@ -153,31 +156,30 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
     }
 }
 
-/// One round over every watched code. Quotes already in the model stay
-/// when a code is missing from the answer; a kind that fails fails the
-/// round, after the others have been applied.
-async fn refresh(app: &App, symbols: &[String]) -> Result<(), Error> {
+/// One round over every watched code. Return the successful quotes even if a
+/// kind failed so they can still be displayed while the feed is stale.
+async fn refresh(symbols: &[String]) -> (Vec<(String, api::Snapshot)>, Option<Error>) {
     let mut by_kind: BTreeMap<Kind, Vec<String>> = BTreeMap::new();
     for symbol in symbols {
-        if let Some(kind) = api::kind(symbol).await? {
-            by_kind.entry(kind).or_default().push(symbol.clone());
+        match api::kind(symbol).await {
+            Ok(Some(kind)) => by_kind.entry(kind).or_default().push(symbol.clone()),
+            Ok(None) => {}
+            Err(error) => return (Vec::new(), Some(error)),
         }
     }
     let mut failure = None;
+    let mut found = Vec::new();
     for (kind, symbols) in &by_kind {
         match api::snapshots(*kind, symbols).await {
-            Ok(found) => apply(app, &found),
+            Ok(snapshots) => found.extend(snapshots),
             Err(e) => failure = Some(e),
         }
     }
-    failure.map_or(Ok(()), Err)
+    (found, failure)
 }
 
 fn apply(app: &App, found: &[(String, api::Snapshot)]) {
-    let shared = app.shared();
-    let mut model = shared.model();
-    let mut changed = false;
-    for (symbol, snapshot) in found {
+    let quotes = found.iter().map(|(symbol, snapshot)| {
         let id = market::instrument_id(ID, symbol);
         let quote = Quote {
             last: snapshot.last,
@@ -185,10 +187,9 @@ fn apply(app: &App, found: &[(String, api::Snapshot)]) {
             session: None,
             ..Default::default()
         };
-        changed |= market::record_quote(&mut model, id, quote, None);
-    }
-    drop(model);
-    if changed {
+        (id, quote, None)
+    });
+    if market::record_live_quotes(app, ID, quotes) {
         market::quotes_changed(app);
     }
 }

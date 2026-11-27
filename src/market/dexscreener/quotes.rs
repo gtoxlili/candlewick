@@ -39,14 +39,15 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
         if !live {
             market::set_status(&app, ID, Status::Connecting);
         }
-        let delay = match refresh(&app, symbols).await {
-            Ok(()) => {
+        let (pairs, failure) = refresh(symbols).await;
+        let delay = match failure {
+            None => {
                 live = true;
                 failures = 0;
                 market::set_status(&app, ID, Status::Live);
                 POLL
             }
-            Err(e) => {
+            Some(e) => {
                 log::warn!("dexscreener quotes failed: {e}");
                 live = false;
                 failures += 1;
@@ -56,6 +57,7 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
                 delay
             }
         };
+        apply(&app, &pairs);
         tokio::select! {
             () = sleep(delay) => {}
             changed = market::changed(&mut control, ID, &wanted) => {
@@ -69,10 +71,9 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
     }
 }
 
-/// One round over every chain's pools. Quotes already in the model stay
-/// when a pool is missing from the answer; a chain that fails fails the
-/// round, after the others have been applied.
-async fn refresh(app: &App, symbols: &[String]) -> Result<(), market::Error> {
+/// One round over every chain's pools. Return the successful quotes even if a
+/// chain failed so they can still be displayed while the feed is stale.
+async fn refresh(symbols: &[String]) -> (Vec<screener::Pair>, Option<market::Error>) {
     let mut by_chain: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for symbol in symbols {
         if let Some((chain, address)) = parse(symbol) {
@@ -80,27 +81,24 @@ async fn refresh(app: &App, symbols: &[String]) -> Result<(), market::Error> {
         }
     }
     let mut failure = None;
+    let mut found = Vec::new();
     for (chain, addresses) in &by_chain {
         match screener::pairs(chain, addresses).await {
-            Ok(pairs) => apply(app, &pairs),
+            Ok(pairs) => found.extend(pairs),
             Err(e) => failure = Some(e),
         }
     }
-    failure.map_or(Ok(()), Err)
+    (found, failure)
 }
 
 fn apply(app: &App, pairs: &[screener::Pair]) {
-    let shared = app.shared();
-    let mut model = shared.model();
-    let mut changed = false;
-    for pair in pairs {
-        let (Some(last), Some(open)) = (pair.price(), pair.open()) else { continue };
+    let quotes = pairs.iter().filter_map(|pair| {
+        let (last, open) = (pair.price()?, pair.open()?);
         let id = market::instrument_id(ID, &pair.symbol());
         let quote = Quote { last, open, session: None, ..Default::default() };
-        changed |= market::record_quote(&mut model, id, quote, None);
-    }
-    drop(model);
-    if changed {
+        Some((id, quote, None))
+    });
+    if market::record_live_quotes(app, ID, quotes) {
         market::quotes_changed(app);
     }
 }

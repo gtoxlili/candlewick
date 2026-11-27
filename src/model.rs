@@ -420,14 +420,16 @@ pub enum SyncStatus {
 pub struct QuoteTime {
     pub received: f64,
     pub source: Option<f64>,
+    pub(crate) recorded_at: Option<std::time::Instant>,
 }
 
 fn feed_symbols(
     settings: &Settings,
     manual: &crate::manual::Store,
+    alerts: &crate::alerts::Store,
 ) -> BTreeMap<ProviderId, Vec<String>> {
     let mut symbols = settings.symbols();
-    for instrument in manual.instruments.values() {
+    for instrument in manual.instruments.values().chain(alerts.armed.values()) {
         symbols.entry(instrument.provider).or_default().push(instrument.symbol.clone());
     }
     for list in symbols.values_mut() {
@@ -450,6 +452,9 @@ pub struct Model {
     /// Holdings of each exchange with an API key.
     pub accounts: BTreeMap<ProviderId, portfolio::Account>,
     pub manual: crate::manual::Store,
+    pub(crate) alerts: crate::alerts::Store,
+    /// Quotes recorded before the last resume cannot set an alert direction.
+    pub(crate) alert_quotes_since: Option<std::time::Instant>,
     /// The user's Tonghuashun watchlist, while signed in there.
     pub synced: Option<Synced>,
 }
@@ -470,19 +475,23 @@ impl Model {
     }
 
     pub fn symbols(&self) -> BTreeMap<ProviderId, Vec<String>> {
-        feed_symbols(&self.settings, &self.manual)
+        feed_symbols(&self.settings, &self.manual, &self.alerts)
     }
 
     pub fn has_holdings(&self) -> bool {
         !self.accounts.is_empty() || !self.manual.entries.is_empty()
     }
 
-    /// An instrument used by the watchlist, a registered holding (including
-    /// its quote-currency conversion), or the Tonghuashun watchlist.
+    /// Includes triggered alerts so their notifications can still open charts.
     pub fn instrument(&self, id: &str) -> Option<&Instrument> {
+        self.quoted_instrument(id).or_else(|| self.alerts.instrument(id))
+    }
+
+    pub(crate) fn quoted_instrument(&self, id: &str) -> Option<&Instrument> {
         self.settings
             .instrument(id)
             .or_else(|| self.manual.instruments.get(id))
+            .or_else(|| self.alerts.armed.get(id))
             .or_else(|| self.synced.as_ref()?.all().find(|instrument| instrument.id() == id))
     }
 
@@ -505,6 +514,23 @@ pub struct Shared {
 }
 
 impl Shared {
+    pub(crate) fn set_paused(&self, bit: u8, paused: bool) {
+        // Serialize a pause with alert evaluation on the feed thread.
+        let mut model = self.model();
+        self.control.send_if_modified(|control| {
+            let before = control.paused;
+            if paused {
+                control.paused |= bit;
+            } else {
+                control.paused &= !bit;
+            }
+            if before != 0 && control.paused == 0 {
+                model.alert_quotes_since = Some(std::time::Instant::now());
+            }
+            control.paused != before
+        });
+    }
+
     /// Serialize changes to instruments and publication of their subscriptions.
     /// The model lock remains held until the matching control state is visible.
     pub fn update_instruments<T, E>(
@@ -513,8 +539,18 @@ impl Shared {
     ) -> Result<T, E> {
         let mut model = self.model();
         let result = update(&mut model)?;
-        let kept: HashSet<_> =
-            model.quotes.keys().filter(|id| model.instrument(id).is_some()).cloned().collect();
+        self.publish_instruments(&mut model);
+        Ok(result)
+    }
+
+    /// Publish subscriptions while still holding the lock that protects their sources.
+    pub(crate) fn publish_instruments(&self, model: &mut MutexGuard<'_, Model>) {
+        let kept: HashSet<_> = model
+            .quotes
+            .keys()
+            .filter(|id| model.quoted_instrument(id).is_some())
+            .cloned()
+            .collect();
         model.quotes.retain(|id, _| kept.contains(id));
         let symbols = model.symbols();
         let manual_holdings = !model.manual.entries.is_empty();
@@ -535,7 +571,6 @@ impl Shared {
             control.ths_synced = ths_synced;
             changed
         });
-        Ok(result)
     }
 
     pub fn new(
@@ -554,8 +589,13 @@ impl Shared {
                 crate::manual::Store::load(&settings_path.with_file_name("manual-holdings.json")),
             )
         };
+        let alerts = if settings_path.as_os_str().is_empty() {
+            crate::alerts::Store::default()
+        } else {
+            crate::alerts::Store::load(&settings_path.with_file_name("alerts.json"))
+        };
         let (control, rx) = watch::channel(FeedControl {
-            symbols: feed_symbols(&settings, &manual),
+            symbols: feed_symbols(&settings, &manual, &alerts),
             credentials: credentials.clone(),
             manual_holdings: !manual.entries.is_empty(),
             ..FeedControl::default()
@@ -569,6 +609,8 @@ impl Shared {
                 chart: None,
                 accounts: BTreeMap::new(),
                 manual,
+                alerts,
+                alert_quotes_since: None,
                 synced: None,
             }),
             control,

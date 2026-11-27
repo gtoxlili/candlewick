@@ -7,6 +7,7 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use crate::{
     agent::{self, AgentStatus},
+    alerts::{self, Alert, Error as AlertError},
     bar,
     credentials::{self, ApiKey, CoinGeckoKey, LongbridgeKeys, ThsKey},
     i18n::{self, Locale},
@@ -391,6 +392,38 @@ pub fn remove_manual_holding(app: &App, id: &str) -> Result<(), crate::manual::E
 fn manual_changed(app: &App) {
     bar::request_render(app);
     app.notify(Topic::Portfolio);
+}
+
+// These entry points are consumed by the alerts UI on the redesign branch.
+#[allow(dead_code)]
+pub fn get_alerts(app: &App) -> Result<Vec<Alert>, AlertError> {
+    alerts::list(app.shared(), None)
+}
+
+#[allow(dead_code)]
+pub fn get_instrument_alerts(app: &App, instrument_id: &str) -> Result<Vec<Alert>, AlertError> {
+    alerts::list(app.shared(), Some(instrument_id))
+}
+
+#[allow(dead_code)]
+pub fn create_alert(app: &App, instrument: Instrument, target: f64) -> Result<Alert, AlertError> {
+    let alert = alerts::create(app.shared(), instrument, target)?;
+    app.notify(Topic::Alerts);
+    Ok(alert)
+}
+
+#[allow(dead_code)]
+pub fn remove_alert(app: &App, id: &str) -> Result<(), AlertError> {
+    alerts::remove(app.shared(), id)?;
+    app.notify(Topic::Alerts);
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn rearm_alert(app: &App, id: &str) -> Result<Alert, AlertError> {
+    let alert = alerts::rearm(app.shared(), id)?;
+    app.notify(Topic::Alerts);
+    Ok(alert)
 }
 
 pub fn open_holdings(app: &App) -> CmdResult<()> {

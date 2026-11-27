@@ -25,7 +25,7 @@ struct Inner {
     runtime: Handle,
     shared: Shared,
     agent: Agent,
-    topics: [watch::Sender<u64>; 6],
+    topics: [watch::Sender<u64>; Topic::Alerts as usize + 1],
     updater: OnceLock<Arc<crate::update::Updater>>,
 }
 
@@ -37,6 +37,7 @@ pub enum Topic {
     Ths,
     Update,
     ChartInstrument,
+    Alerts,
 }
 
 impl App {

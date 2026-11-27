@@ -717,20 +717,19 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
                     continue;
                 }
             };
-            let mut changed = false;
+            let mut quotes = Vec::new();
             {
-                let mut model = app.shared().model();
+                let model = app.shared().model();
                 for (symbol, result) in result {
                     let id = super::instrument_id(ID, &symbol);
-                    if model.instrument(&id).is_none() {
+                    if model.quoted_instrument(&id).is_none() {
                         due.insert(symbol, Instant::now() + FUND_POLL);
                         continue;
                     }
                     match result {
                         Ok(snapshot) => {
                             failures.remove(&symbol);
-                            changed |= super::record_quote(
-                                &mut model,
+                            quotes.push((
                                 id,
                                 Quote {
                                     last: snapshot.last,
@@ -739,7 +738,7 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
                                     ..Default::default()
                                 },
                                 snapshot.source_time,
-                            );
+                            ));
                             let poll =
                                 Symbol::parse(&symbol).map_or(FUND_POLL, |symbol| symbol.poll());
                             due.insert(symbol, Instant::now() + poll);
@@ -753,9 +752,6 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
                     }
                 }
             }
-            if changed {
-                super::quotes_changed(&app);
-            }
             if failures.is_empty() {
                 super::set_status(&app, ID, Status::Live);
             } else {
@@ -767,6 +763,9 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
                     .map(|at| at.saturating_duration_since(Instant::now()).as_secs())
                     .unwrap_or(5);
                 super::set_status(&app, ID, Status::Retrying { retry_in_secs: wait });
+            }
+            if super::record_live_quotes(&app, ID, quotes) {
+                super::quotes_changed(&app);
             }
         }
         let delay = due.values().copied().min().unwrap_or_else(Instant::now);
