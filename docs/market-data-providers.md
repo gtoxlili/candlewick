@@ -10,7 +10,7 @@
 
 ### 加一家加密货币交易所
 
-三家交易所的公开行情形状相同，共用的部分在 `src/market/crypto/`：交易对搜索（`pairs.rs`）、菜单栏报价的 WS 驱动（`quotes.rs`）、行情窗口实时流的驱动（`live.rs`）和本地盘口（`book.rs`）。新交易所只写它不同的地方：
+三家交易所的公开行情形状相同，共用的部分在 `src/market/crypto/`：交易对搜索（`pairs.rs`）、菜单栏报价的 WS 驱动（`quotes.rs`）、行情图实时流的驱动（`live.rs`）和本地盘口（`book.rs`）。新交易所只写它不同的地方：
 
 1. `ProviderId` 加一个变体，并放进 `ProviderId::EXCHANGES`；`provider()` 返回实现。
 2. 实现 `crypto::Exchange`（`Provider` 随之而来）：
@@ -18,7 +18,7 @@
    - `symbol`：交易所写交易对的方式（`BTCUSDT`、`BTC-USDT`），`validate` 和手动输入都靠它。
    - `pairs` / `history` / `recent_trades`：REST。
    - `quotes_path` / `quotes_subscribe` / `quote`：菜单栏报价连哪、连上后发什么订阅、怎么从一帧里读出最新价和 24 小时前的价格。
-   - `live`：行情窗口的 `Session`。它是不碰 I/O 的状态机：`connected` 时清空并订阅，`frame` 处理每一帧，通过 `Out` 发帧、发事件、交成交、或者起一个后台请求（结果回到 `fetched`）。连接、重连退避、保活、成交攒批都由 `live::run` 负责，所以会话逻辑可以直接用帧文本做单测。
+   - `live`：行情图的 `Session`。它是不碰 I/O 的状态机：`connected` 时清空并订阅，`frame` 处理每一帧，通过 `Out` 发帧、发事件、交成交、或者起一个后台请求（结果回到 `fetched`）。连接、重连退避、保活、成交攒批都由 `live::run` 负责，所以会话逻辑可以直接用帧文本做单测。
 3. 实现 `crypto::account::Account`（见下文「持仓」），并在 `market::watch_accounts` 和 `market::check_key` 里加上它。
 4. 设置页的选择器和 API Key 一栏按 `ProviderId::EXCHANGES` 生成；它的名字写进三种语言的 `locales/<tag>/common.json` 的 `common.provider`（菜单栏和窗口共用，见 [i18n.md](i18n.md)）。
 
@@ -31,9 +31,9 @@
 - `instrument_meta`：标的的资产身份、数量单位、价格类型、净值日时区及可选 USD 转换标的。自选、登记、界面与 AI 接口共用这些事实。
 - `bare`：只凭代码造一个自选项（AI 接口按 id 读任意品种时用），默认把代码转成大写；代码区分大小写的数据源（链上池子的 Solana 地址）要自己实现。
 - `search`：返回候选；`notes` 说明搜不全的原因。候选的 `liquidity` 只有池子有，用来区分同一代币的多个池子。
-- `drop_search_cache`：设置窗口关闭时释放搜索缓存。
+- `drop_search_cache`：最后一个工作区关闭时释放搜索缓存。
 - `watch`：菜单栏（Windows 上是任务栏）报价的常驻任务，读取 `FeedControl` 里的 symbols、paused 和 credentials，写 `model.quotes`，用 `market::set_status` 报告状态。没有推送的数据源在这里轮询（DEX Screener 每 15 秒一轮，同花顺只在交易时段轮询）。
-- `chart_spec` / `history` / `recent_trades` / `stream`：行情窗口的能力说明、K 线翻页、最近成交和实时流。
+- `chart_spec` / `history` / `recent_trades` / `stream`：行情图的能力说明、K 线翻页、最近成交和实时流。
 
 `ProviderId::name()` 加上它（返回 `t!("common.provider.…")`），`Instrument::pair_label` 与 `row_label`（`src/model.rs`）加上对应分支。
 
@@ -41,15 +41,15 @@
 
 ### 几个容易踩错的约定
 
-- `IntervalSpec.aligned`：K 线是否与时钟对齐（`time % secs == 0`），行情窗口据此自己分桶；不对齐的周期由窗口每 30 秒或成交越界时向数据源补拉最新几根。`regular_only`：盘前盘后成交不计入该周期。
+- `IntervalSpec.aligned`：K 线是否与时钟对齐（`time % secs == 0`），行情图据此自己分桶；不对齐的周期由窗口每 30 秒或成交越界时向数据源补拉最新几根。`regular_only`：盘前盘后成交不计入该周期。
 - `history`：数据源每页上限比请求的 `limit` 小时就返回能给的（OKX 一页 300 根）；只有返回空才表示没有更早的了，窗口据此停止往前翻。
 - `ChartSpec.day_offset`：日线开盘时刻相对 UTC 的秒数，用于日期标签。
 - `ChartSpec.book_steps`：盘口可选的合并档位，从细到粗；`LiveEvent::Book.books` 按同样顺序各给一份合并好的盘口。留空表示不合并，`books` 只放一份原样的盘口。
-- `ChartSpec.book` 为 false 表示这个数据源没有盘口（链上池子），行情窗口侧栏只放成交，AI 接口的 `/v1/market` 也不等盘口；`ChartSpec.onchain` 为 true 表示统计是池子的：`Stats.volume` 为空（只有美元成交额），`Stats.onchain` 带流动性、市值、FDV 和 24 小时买卖笔数。`Stats.high` / `low` / `volume` / `change` / `change_pct` 都是 `Option`，数据源给不出的填 `None`，价格仍可展示，未知涨跌不显示胶囊。
+- `ChartSpec.book` 为 false 表示这个数据源没有盘口（链上池子），行情图侧栏只放成交，AI 接口的 `/v1/market` 也不等盘口；`ChartSpec.onchain` 为 true 表示统计是池子的：`Stats.volume` 为空（只有美元成交额），`Stats.onchain` 带流动性、市值、FDV 和 24 小时买卖笔数。`Stats.high` / `low` / `volume` / `change` / `change_pct` 都是 `Option`，数据源给不出的填 `None`，价格仍可展示，未知涨跌不显示胶囊。
 - `LiveEvent::Tick`：没有成交记录的价格（轮询到的报价），只推动正在形成的 K 线，不进成交列表。
 - `ChartSpec.volume_unit` 是成交数量的单位（池子是代币符号），与 `Stats.volume` 是否有值无关。
 - 本地盘口的价格存成 10^-18 为单位的 `u128` 整数（Bybit 的 tick 细到 10^-13，币安 BTC/IDR 价格到 15 亿），同一价格总能落到同一档；转回 `f64` 时与直接解析原字符串的结果一致。
-- `Trade.id` 必须随时间递增、对同一笔成交稳定（查询和推送会各来一次，行情窗口按 id 去重），而且小于 2^53，否则按 JSON 读到的数字会把相邻的 id 并成一个。
+- `Trade.id` 必须随时间递增、对同一笔成交稳定（查询和推送会各来一次，行情图按 id 去重），而且小于 2^53，否则按 JSON 读到的数字会把相邻的 id 并成一个。
 - 需要账户的数据源：凭证放在 `credentials.rs` 管理的 `credentials.json`（0600），缺凭证时用 `Status::NoCredentials` 提示，不要重试空转。
 - `Quote.open` 是涨跌幅的参考价：币是 24 小时前的价格，股票是最近一次收盘价；`Quote.session` 标注盘前、盘后、夜盘。
 - 菜单栏每秒最多重绘一次：OKX 每个币对每秒最多推 10 次，币安是每秒一批。
@@ -57,14 +57,14 @@
 
 ## 已接入
 
-三家交易所都是公开行情，不需要账号。菜单栏一条 WS 订阅所有自选币对的 ticker；行情窗口一条 WS 订阅成交、盘口和 ticker。涨跌幅都相对 24 小时前的价格，日线都从 UTC 0 点开始。
+三家交易所都是公开行情，不需要账号。菜单栏一条 WS 订阅所有自选币对的 ticker；行情图一条 WS 订阅成交、盘口和 ticker。涨跌幅都相对 24 小时前的价格，日线都从 UTC 0 点开始。
 
 ### 币安
 
 - REST：`api.binance.com`，备用 `data-api.binance.vision`；WS：`stream.binance.com`，备用 `data-stream.binance.vision`。服务器每 20 秒发一次 ping，tungstenite 自动回 pong。
-- 订阅写在 URL 里（`/stream?streams=…`）。菜单栏用 `<symbol>@miniTicker`；行情窗口用 `@aggTrade`、`@depth`（增量，每秒一次）、`@ticker`，连上后用 REST 补一次 24hr 统计。
+- 订阅写在 URL 里（`/stream?streams=…`）。菜单栏用 `<symbol>@miniTicker`；行情图用 `@aggTrade`、`@depth`（增量，每秒一次）、`@ticker`，连上后用 REST 补一次 24hr 统计。
 - 盘口按币安的 "How to manage a local order book correctly" 在本地维护：`/api/v3/depth?limit=5000`（权重 250）做快照，增量按 `U`/`u` 衔接，断档后退避重拉。快照之外的价位只有变动时才知道，所以合并时每边只算到快照覆盖的范围，价格走到快照边缘也重拉。合并档位是 tick 的 1、10、100、1000 倍（三家相同）。
-- K 线一页 1000 根，周期 1 秒到 1 天；交易对列表来自 `exchangeInfo`（数 MB），只在搜索时下载，设置窗口关闭即释放（三家相同）。
+- K 线一页 1000 根，周期 1 秒到 1 天；交易对列表来自 `exchangeInfo`（数 MB），只在搜索时下载，最后一个工作区关闭即释放（三家相同）。
 
 ### Bybit（V5 API，`src/market/bybit.rs`）
 
@@ -148,7 +148,7 @@ WS 帧（大端）：首字节低 4 位为类型（1 请求、2 响应、3 推�
 | 股票 `a-share` | `/api/a-share/prices/snapshot?thscodes=a,b`，一次多个，混进别的类型会被静默略去 | `/api/a-share/prices/historical`，`adjust=forward`，一次最多跨 10 年，能翻到上市之初 |
 | 指数 `a-share-index` | `/api/a-share-index/prices/snapshot?thscodes=`，一次多个，一个指数都没有时返回 3001；`.CSI` 后缀的中证指数报 1002，所以不收 | `/api/a-share-index/prices/historical`，只有近 5 年 |
 | ETF `fund-etf` | `/api/fund/market/snapshot?thscode=`，一次一个 | `/api/fund/market/historical`，前复权，只有近 5 年 |
-| LOF `fund-lof` | 同 ETF | 没有（3004），行情窗口显示「暂无 K 线数据」 |
+| LOF `fund-lof` | 同 ETF | 没有（3004），行情图显示「暂无 K 线数据」 |
 
 - 快照字段：`last_price`、`prev_price`（昨收）、`open_price`、`high_price`、`low_price`、`volume`（股；基金是份，指数是成分股合计的股数）、`turnover`（元）。指数的 `ticker` 是同花顺的内部码（上证指数是 `1A0001`），只用 `thscode`。
 - 「近 5 年」是硬边界：起点早于 5 年前的请求整段返回空，哪怕终点在 5 年之内。所以请求的起点钳在边界内（`Kind::reach`），翻页越过边界就不再发请求。
@@ -159,10 +159,10 @@ WS 帧（大端）：首字节低 4 位为类型（1 请求、2 响应、3 推�
 
 轮询（`session.rs`）：
 
-- 交易时段 9:15–11:30、13:00–15:00（各多留 5 分钟等收盘价落定），菜单栏和行情窗口各自每 3 秒读一次快照：沪深交易所的 L1 快照每 3 秒发布一次，读得再快也是同一份。
+- 交易时段 9:15–11:30、13:00–15:00（各多留 5 分钟等收盘价落定），菜单栏和行情图各自每 3 秒读一次快照：沪深交易所的 L1 快照每 3 秒发布一次，读得再快也是同一份。
 - 休市时读一次收盘价，然后歇到下一个时段开始，最多睡 10 分钟就看一次钟（机器睡过了开盘，醒来后很快能接上）。周末不发请求；工作日先查一次交易日历，节假日整天不读行情（再隔一小时问一次日历，以防日历当天还没更新）。日历读不到时按工作日处理。
-- 行情窗口没有盘口和逐笔成交。两次快照之间成交量的增量记作一笔成交，价格取新快照的最新价，方向按价格涨跌判断（价格不变就沿用上一笔），和 L1 行情软件里的「分笔成交」一样；价格变了而成交量没变（集合竞价）只推动 K 线。成交量比上一次少一半以上视为新的一天；少得不多是落后的服务器给的旧数据，整份跳过。
-- `recent_trades` 返回空：同花顺不保存成交，打开行情窗口后成交从第一笔增量开始出现。
+- 行情图没有盘口和逐笔成交。两次快照之间成交量的增量记作一笔成交，价格取新快照的最新价，方向按价格涨跌判断（价格不变就沿用上一笔），和 L1 行情软件里的「分笔成交」一样；价格变了而成交量没变（集合竞价）只推动 K 线。成交量比上一次少一半以上视为新的一天；少得不多是落后的服务器给的旧数据，整份跳过。
+- `recent_trades` 返回空：同花顺不保存成交，打开行情图后成交从第一笔增量开始出现。
 
 条款：文档站没有单独的使用条款页；Key 与同花顺账号绑定，签发数量有上限。应用只作为用户自带 Key 的客户端。
 
@@ -179,7 +179,7 @@ WS 帧（大端）：首字节低 4 位为类型（1 请求、2 响应、3 推�
 - 读取：先 `auth {session_dir}` 恢复会话，再 `get_account_watchlist`（「我的自选」，`securities: [{code, market}]`）和 `get_account_watchlist_groups`（`{group_order, groups: {id: {name, securities}}}`，`group_order` 里 id 会重复）。市场是同花顺客户端的写法：`USHA`、`USZA` 是沪深 A 股，`USHJ`、`USZJ` 是沪深基金。每 10 分钟读一次，失败后按 1、2、4、8 分钟重试。
 - 对应到数据 API 的代码：自选里是同花顺自己的代码（上证指数是 `1A0001`）。代码表 `/api/meta/tickers/list?asset_type=…&limit=10000` 一次给全（约 9,100 条，1.9 MB），它的 `ticker` 就是同花顺的代码，全表不重复，按它对上；市场以 `USH`、`USZ` 开头时先按 `代码.SH`、`代码.SZ` 找，以防写的是交易所代码。只有出现没见过的条目时才下载代码表，用完即放；港股、美股、期货等对不上的只计数。实测一个账号的 7 项自选和 11 个分组 60 多项全部对上。
 - 报价：这些代码交给菜单栏的报价轮询（`quotes.rs`），交易时段每 30 秒一轮，打开下拉菜单时立即一轮，休市时只在收盘后读一次。股票和指数每 50 个一批。
-- 行情窗口能打开不在自选里的品种：`Model::instrument` 先找自选，再找同步来的同花顺自选和分组。
+- 行情图能打开任何品种：工作区把整个 `Instrument` 交给行情图，不要求它在自选、登记持仓或同花顺自选里。
 
 ## 持仓（交易所 API Key）
 
@@ -188,8 +188,8 @@ WS 帧（大端）：首字节低 4 位为类型（1 请求、2 响应、3 推�
 ### 结构
 
 - 凭证：`credentials.json` 的 `exchanges`，每家一组 `ApiKey`（OKX 多一个 passphrase）。设置页保存前先调 `Account::check`，只确认 Key 能用，不限制它的权限：应用只读取，从不下单或提币，用不着让用户为此另建 Key。
-- 读取：每家实现 `crypto::account::Account` 的三个方法：`check`；`trading`，即交易会改变的余额（现货、交易账户、合约账户）和合约仓位；`savings`，即资金账户和理财。`account::run` 是每家一个的常驻任务：平时两分钟刷新一次，持仓窗口打开时十秒一次，打开下拉菜单时刷新超过 15 秒的数据；`savings` 最多五分钟一次（币安理财接口权重 150）；屏幕关闭时暂停。某一部分被交易所拒绝（Key 没有理财权限、没有合约账户），其余照常显示；没读成（网络、超时、5xx，见 `market::Error::transient`）则整份 `savings` 算失败，沿用上一次读到的，下一轮再读，这样一次抖动不会让理财余额从总资产里消失。第一次就没读成时，账户带上错误说明，表示总额缺了这一块。
-- 估值：`portfolio.rs`。价格用 `quotes::snapshot` 取：开一条短连接 WS，订阅持仓币种的 `{币}/USDT` ticker，每个币对拿到第一帧就够，最多等 3 秒。没回应的币对保留上次的价格；连续两次没回应、而且两次都是连接撑到最后、别的币对都答了，才视为未上架，1 小时内不再问（`Kept::take`）。连接断了或一个都没答，是网络的问题，不算数。持仓窗口打开期间改为常驻一条 ticker 订阅（`account::Live`）：余额和仓位仍每 10 秒拉一次，价格逐笔到达后按 1 秒合并重新估值，总资产随行情跳动；窗口关闭即断开。拉全表 REST ticker 太大（币安约 1 MB，OKX 约 360 KB），不适合常驻轮询。没有 USDT 交易对的币用交易所自己给的 USD 估值（Bybit `usdValue`、OKX `eqUsd`），再没有就不计价。
+- 读取：每家实现 `crypto::account::Account` 的三个方法：`check`；`trading`，即交易会改变的余额（现货、交易账户、合约账户）和合约仓位；`savings`，即资金账户和理财。`account::run` 是每家一个的常驻任务：平时两分钟刷新一次，工作区显示持仓时十秒一次，打开下拉菜单时刷新超过 15 秒的数据；`savings` 最多五分钟一次（币安理财接口权重 150）；屏幕关闭时暂停。某一部分被交易所拒绝（Key 没有理财权限、没有合约账户），其余照常显示；没读成（网络、超时、5xx，见 `market::Error::transient`）则整份 `savings` 算失败，沿用上一次读到的，下一轮再读，这样一次抖动不会让理财余额从总资产里消失。第一次就没读成时，账户带上错误说明，表示总额缺了这一块。
+- 估值：`portfolio.rs`。价格用 `quotes::snapshot` 取：开一条短连接 WS，订阅持仓币种的 `{币}/USDT` ticker，每个币对拿到第一帧就够，最多等 3 秒。没回应的币对保留上次的价格；连续两次没回应、而且两次都是连接撑到最后、别的币对都答了，才视为未上架，1 小时内不再问（`Kept::take`）。连接断了或一个都没答，是网络的问题，不算数。工作区显示持仓期间改为常驻一条 ticker 订阅（`account::Live`）：余额和仓位仍每 10 秒拉一次，价格逐笔到达后按 1 秒合并重新估值，总资产随行情跳动；窗口关闭即断开。拉全表 REST ticker 太大（币安约 1 MB，OKX 约 360 KB），不适合常驻轮询。没有 USDT 交易对的币用交易所自己给的 USD 估值（Bybit `usdValue`、OKX `eqUsd`），再没有就不计价。
 - 口径：合约账户按含未实现盈亏的保证金余额（权益）计入总资产，仓位不再重复计入。24 小时涨跌是「持仓不变的前提下过去 24 小时价格变动带来的盈亏」：币按 `数量 × (现价 − 24h 前价格)`，仓位按 `带符号的美元敞口 × 合约自身的 24h 涨跌比例`，合约行情逐个查询（乘数合约如 `1000PEPEUSDT` 在现货里没有对应币对）。期权不计 24h 涨跌。
 - 合并：`Portfolio::of` 把各交易所的估值合成一张图——每个账户的总额与钱包分布（`AccountView`），同一资产跨交易所合并成一行（`held` 列出每个交易所的每个钱包），仓位带交易所标记。持仓窗口、下拉菜单和 AI 接口都读这一个结构。
 - 展示：下拉菜单最上面一行总资产及其二级菜单（`bar::Holdings`），持仓窗口（`src/ui/holdings/`，见 [holdings.md](holdings.md)），以及「菜单栏显示总资产」时的系统栏本身（`Settings::holdings_in_bar`）。`Settings::currency` 统一选择 CNY / USD / JPY。账户估值以 USD 为基准，USDT 交易对按 USD / USDT 1:1 口径使用；`currency.rs` 的每日 USD/CNY、USD/HKD、USD/JPY 汇率负责登记资产原币折算与组合显示金额换算。仓位原始敞口 `exposure` 为美元口径，`pnl_value` / `exposure_value` 使用所选显示单位。
@@ -231,8 +231,8 @@ WS 帧（大端）：首字节低 4 位为类型（1 请求、2 响应、3 推�
 | 数据 | 来源 | 接口 |
 |---|---|---|
 | 搜索 | DEX Screener | `GET /latest/dex/search?q=`，30 条，不按流动性排序（搜 `WIF` 第一条是 robinhood 链上的仿盘），所以本地按「代币符号完全匹配 > 前缀 > 其余」再按流动性排，去掉流动性低于 5,000 美元的，取 6 条。粘贴代币或池子地址也能搜到 |
-| 菜单栏报价、行情窗口统计 | DEX Screener | `GET /latest/dex/pairs/{chain}/{addr1,addr2,…}`，一次最多 30 个池子，按链分组请求；返回 `priceUsd`、`priceChange.h24`、`volume.h24`、`liquidity.usd`、`fdv`、`marketCap`、`txns.h24.{buys,sells}`。24 小时前的价格由 `priceUsd / (1 + h24/100)` 倒推；刚建的池子没有 `h24`，涨跌按 0 |
-| K 线 | GeckoTerminal | `GET /networks/{network}/pools/{addr}/ohlcv/{minute\|hour\|day}?aggregate=&limit=1000&currency=usd&include_empty_intervals=true&before_timestamp=`，倒序返回，日线从 UTC 0 点开始（实测），`include_empty_intervals` 把没有成交的区间补成平盘 K 线，和交易所一样。周期只有分钟 1/5/15、小时 1/4/12、日 1，行情窗口给 1m 5m 15m 1h 4h 1d |
+| 菜单栏报价、行情图统计 | DEX Screener | `GET /latest/dex/pairs/{chain}/{addr1,addr2,…}`，一次最多 30 个池子，按链分组请求；返回 `priceUsd`、`priceChange.h24`、`volume.h24`、`liquidity.usd`、`fdv`、`marketCap`、`txns.h24.{buys,sells}`。24 小时前的价格由 `priceUsd / (1 + h24/100)` 倒推；刚建的池子没有 `h24`，涨跌按 0 |
+| K 线 | GeckoTerminal | `GET /networks/{network}/pools/{addr}/ohlcv/{minute\|hour\|day}?aggregate=&limit=1000&currency=usd&include_empty_intervals=true&before_timestamp=`，倒序返回，日线从 UTC 0 点开始（实测），`include_empty_intervals` 把没有成交的区间补成平盘 K 线，和交易所一样。周期只有分钟 1/5/15、小时 1/4/12、日 1，行情图给 1m 5m 15m 1h 4h 1d |
 | 成交 | GeckoTerminal | `GET /networks/{network}/pools/{addr}/trades`，过去 24 小时最后 300 笔，秒级时间戳（`block_timestamp`），`kind` 是对基础代币的 buy/sell：buy 时代币在 `to` 一侧，sell 时在 `from` 一侧，价格和数量取相应一侧。id 用「秒 << 20 \| 成交 id 的 FNV 哈希低 20 位」，和长桥一样稳定且按时间递增 |
 | 24 小时最高最低 | GeckoTerminal | 两家都不直接给，用最近 25 根小时 K 线算，每 10 分钟刷一次，中间再并入看到的每个价格 |
 
@@ -241,12 +241,12 @@ WS 帧（大端）：首字节低 4 位为类型（1 请求、2 响应、3 推�
 限频，实测：
 
 - DEX Screener：文档说这几个端点 300 次/分，没碰到过。响应头 `cache-control: public, max-age=30`（搜索 60），`cf-cache-status: HIT`，也就是价格最快 30 秒一变，轮询再快也只是读缓存。
-- GeckoTerminal：文档说 30 次/分，从本机（香港出口，不经代理）实测连发 5 次后就开始 429，之后一分钟里大多是 429，偶尔放行一次；也就是实际上每分钟 5 次左右，而且可能和同一出口的其他用户共用。429 不带 `Retry-After`。所以 `gecko.rs` 收到 429 就关一道闸 30 秒（有 `Retry-After` 按它的，最长 120 秒），闸关着时请求直接本地失败、不上网，窗口 5 秒一次的历史重试就不会把配额耗在被拒绝上；成交轮询碰到闸就等闸开再问。打开行情窗口的首批请求是 3 次（当前周期的 K 线、小时 K 线、成交），切周期和往前翻页各加 1 次，紧贴这个预算；预算用光时 K 线晚几十秒出现，报价和统计不受影响（走 DEX Screener）。
+- GeckoTerminal：文档说 30 次/分，从本机（香港出口，不经代理）实测连发 5 次后就开始 429，之后一分钟里大多是 429，偶尔放行一次；也就是实际上每分钟 5 次左右，而且可能和同一出口的其他用户共用。429 不带 `Retry-After`。所以 `gecko.rs` 收到 429 就关一道闸 30 秒（有 `Retry-After` 按它的，最长 120 秒），闸关着时请求直接本地失败、不上网，窗口 5 秒一次的历史重试就不会把配额耗在被拒绝上；成交轮询碰到闸就等闸开再问。打开行情图的首批请求是 3 次（当前周期的 K 线、小时 K 线、成交），切周期和往前翻页各加 1 次，紧贴这个预算；预算用光时 K 线晚几十秒出现，报价和统计不受影响（走 DEX Screener）。
 - 两家都需要 `Accept: application/json;version=20230302`？只有 GeckoTerminal 要（锁定响应格式版本），DEX Screener 不需要头。
 
 链 id 两家不一样（`ethereum` 对 `eth`，`polygon` 对 `polygon_pos`，`avalanche` 对 `avax`，`sui` 对 `sui-network`……），`chains.rs` 存了 70 来条对照表和显示名，来自 GeckoTerminal `/networks`（2026-10-11 共 226 条，3 页）和 DEX Screener 网址里的链 slug；表里没有的链按同名传给 GeckoTerminal，显示名首字母大写。地址：EVM 的 42 位十六进制统一小写（DEX Screener 返回校验和大小写混合），其他（Solana base58 区分大小写）原样保留。
 
-条款：两家的公开 API 都没有附加条款页，也没要求署名；行情窗口的外链指向 dexscreener.com 的池子页。
+条款：两家的公开 API 都没有附加条款页，也没要求署名；行情图的外链指向 dexscreener.com 的池子页。
 
 #### CoinGecko key（可选，`gecko.rs`）
 

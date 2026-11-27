@@ -24,11 +24,14 @@ Crypto comes from Binance, Bybit or OKX public market data, no account needed; t
 
 ## Features
 
-- One instrument always in the menu bar or taskbar, and up to 30 in the dropdown
+- One instrument or your total always in the menu bar or taskbar, and up to 30 in the dropdown
+- A workspace window: holdings and the live watchlist in a sidebar you reorder by dragging and edit by right-clicking, beside a chart or your holdings; open several side by side
+- Search (⌘K, Ctrl+K on Windows) every source at once, and open any instrument's full chart without adding it
 - Crypto: Binance, Bybit or OKX, any spot pair
 - On-chain: any pool DEX Screener lists, on Solana, Ethereum, Base, BNB Chain and the rest, priced in USD; add your own CoinGecko API key and candles come on your quota, faster on a paid plan
 - Stocks: US (including pre-market, after-hours and overnight), Hong Kong and China A-shares from Longbridge, by code; China A-shares, indexes, Tonghuashun's sector boards and ETFs from Tonghuashun, by code or Chinese name
-- A chart that moves with every trade, with the order book and recent trades
+- A chart that moves with every trade, with the order book and recent trades, and your registered cost drawn on it
+- Price alerts: set a price on the chart and get one system notification when the live price reaches it
 - Chart analysis: a hover card with each candle's figures, moving averages and Bollinger Bands, and trend lines, levels, Fibonacci retracements and measurements that stay with the instrument
 - Sync exchange holdings with an API key, or register quantities and costs of stocks, ETFs, funds and gold held elsewhere; market prices and published NAVs update the combined portfolio in CNY, USD or JPY
 - Turn on AI access and Claude Code, Codex and OpenCode can read your quotes and holdings and maintain local registered holdings
@@ -47,7 +50,7 @@ Crypto comes from Binance, Bybit or OKX public market data, no account needed; t
    - Longbridge, for US, Hong Kong and China A-shares: the App Key, App Secret and Access Token from the user center at [open.longbridge.com](https://open.longbridge.com/).
    - Tonghuashun, for China A-shares, indexes, sector boards and ETFs, without a brokerage account: sign in at [fuyao.aicubes.cn](https://fuyao.aicubes.cn/admin) with a Tonghuashun account and create an API key.
 2. Paste them into Settings → Longbridge or Settings → Tonghuashun.
-3. Add stocks in the search field by code, such as AAPL, 700 or 600519, and with Tonghuashun by Chinese name too, such as 茅台.
+3. Search for stocks in a workspace by code, such as AAPL, 700 or 600519, and with Tonghuashun by Chinese name too, such as 茅台. ⌥↵ adds one to the watchlist, ↵ opens it.
 
 Tonghuashun's quotes refresh every few seconds while the market trades, and its charts have daily and weekly candles. Sign in under Settings → Tonghuashun as well (scan the code with the Tonghuashun app) and your watchlist there and its groups join the dropdown, read only.
 
@@ -55,7 +58,7 @@ Tonghuashun's quotes refresh every few seconds while the market trades, and its 
 
 1. Create an API key on the exchange; read permission is all it needs. OKX also asks for a passphrase.
 2. Paste it into Settings → Holdings.
-3. The dropdown now leads with Total and its 24h change. Its submenu sums things up: the day's PnL, each account, the largest holdings and open positions; any row opens the holdings window, where the total moves with the market while it is open.
+3. The dropdown now leads with Total and its 24h change. Its submenu sums things up: the day's PnL, each account, the largest holdings and open positions; any row opens the holdings in a workspace, where the total moves with the market while it shows.
 4. Settings → Holdings → Show total in menu bar (taskbar on Windows) puts the total there instead of a price.
 
 ## FAQ
@@ -84,11 +87,13 @@ The first build downloads thsdk's runtime (for Tonghuashun sign-in) into `thsdk/
 ## Project structure
 
 - `src/main.rs`: starts the app; GPUI draws the windows and runs the event loop, a tokio runtime does the network I/O
-- `src/ui/`: the three windows as GPUI views, the palette in `theme.rs`, and the widgets they share
+- `src/window.rs`: opening, routing and keeping track of the workspaces and the settings window
+- `src/ui/`: the GPUI views: the workspace (`workspace/`, its sidebar and search), the chart (`chart/`), the holdings (`holdings/`) and the settings (`settings/`), with the palette in `theme.rs`; see [docs/workspace.md](docs/workspace.md)
 - `src/api.rs`: what the windows call to read and change settings, keys, quotes and holdings
 - `src/platform/`: the macOS menu bar and the Windows taskbar, and the rest that differs between the two systems
 - `src/market/`: prices and holdings, one implementation per source. How to add one: [docs/market-data-providers.md](docs/market-data-providers.md)
 - `src/portfolio.rs`: what holdings are worth
+- `src/alerts.rs`: price alerts; see [docs/alerts.md](docs/alerts.md)
 - `src/agent/`: AI access, a local market/holdings API and its skill; see [docs/agent-access.md](docs/agent-access.md)
 - `locales/`: every word in English, Chinese and Japanese, one file per surface; see [docs/i18n.md](docs/i18n.md)
 
