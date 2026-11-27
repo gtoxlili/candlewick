@@ -545,10 +545,16 @@ pub fn record_quote(
         source: source_time,
         recorded_at: Some(std::time::Instant::now()),
     };
-    let changed = model.quotes.get(&id).is_none_or(|old| {
-        (old.last, old.open, old.session, old.time.source)
-            != (quote.last, quote.open, quote.session, quote.time.source)
-    });
+    // The first quote after a reconnect or a wake renews what was shown,
+    // even at the same price: the row stops reading as possibly old.
+    let renewed = model
+        .quoted_instrument(&id)
+        .is_some_and(|instrument| model.quote_predates_feed(&id, instrument.provider));
+    let changed = renewed
+        || model.quotes.get(&id).is_none_or(|old| {
+            (old.last, old.open, old.session, old.time.source)
+                != (quote.last, quote.open, quote.session, quote.time.source)
+        });
     model.quotes.insert(id, quote);
     changed
 }
