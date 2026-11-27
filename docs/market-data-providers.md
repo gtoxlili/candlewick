@@ -168,7 +168,7 @@ WS 帧（大端）：首字节低 4 位为类型（1 请求、2 响应、3 推�
 
 #### 账号自选（`account.rs`、`thsdk.rs`）
 
-在「设置 → 同花顺」扫码登录同花顺账号后，用户在同花顺里的自选和自建分组出现在下拉菜单的「同花顺自选」二级菜单里：先是「我的自选」各行，再是每个分组一个子菜单，都带报价，点一行打开它的行情图。只读，从不写回。报价走上面的数据 API，所以要先填 Key。
+在「设置 → 行情数据」的同花顺一栏扫码登录同花顺账号后，用户在同花顺里的自选和自建分组出现在下拉菜单的「同花顺自选」二级菜单里，也出现在工作区边栏里：先是「我的自选」各行，再是每个分组一个子菜单，都带报价，点一行打开它的行情图。只读，从不写回。报价走上面的数据 API，所以要先填 Key。
 
 同花顺的网页登录走不通：登录页对 curl 返回 401 和一段反爬脚本（chameleon），被 DevTools 控制的 Chrome 被拒（「Nginx forbidden」），普通浏览器能打开页面但登录不进去（2026-10-28）。所以用 thsdk 的运行组件，它走同花顺客户端自己的登录和自选同步协议。
 
@@ -250,7 +250,7 @@ WS 帧（大端）：首字节低 4 位为类型（1 请求、2 响应、3 推�
 
 #### CoinGecko key（可选，`gecko.rs`）
 
-GeckoTerminal 的数据和 CoinGecko API 的 `/onchain/*` 是同一份：路径一样（`/networks/{network}/pools/{addr}/ohlcv/…`），只是前缀和域名不同。设置 → 链上数据 可以填一个 CoinGecko 的 API key（Demo 免费，付费从 Basic 起），存在 `credentials.json` 的 `coingecko`。有 key 时 K 线、成交和 24 小时区间都走 CoinGecko，不再和同一出口的其他人共用 GeckoTerminal 的限额；DEX Screener 那边不变。调研于 2026-10-11（docs.coingecko.com，价目页）：
+GeckoTerminal 的数据和 CoinGecko API 的 `/onchain/*` 是同一份：路径一样（`/networks/{network}/pools/{addr}/ohlcv/…`），只是前缀和域名不同。「设置 → 行情数据」的 CoinGecko 一栏可以填一个 CoinGecko 的 API key（Demo 免费，付费从 Basic 起），存在 `credentials.json` 的 `coingecko`。有 key 时 K 线、成交和 24 小时区间都走 CoinGecko，不再和同一出口的其他人共用 GeckoTerminal 的限额；DEX Screener 那边不变。调研于 2026-10-11（docs.coingecko.com，价目页）：
 
 - 域名和头：Demo key 用 `https://api.coingecko.com/api/v3` 加 `x-cg-demo-api-key`；付费 key 用 `https://pro-api.coingecko.com/api/v3` 加 `x-cg-pro-api-key`。用错域名会被拒绝：10010 是付费 key 用在 Demo 域名，10011 反之。错误体是 `{"status":{"error_code":…,"error_message":"…"}}`。
 - 等级：`GET /key` 返回套餐名、每分钟限额、每月额度和本月剩余，但只对付费档开放。所以探测顺序是：先在 Demo 域名调 `/key`，返回 10005（套餐不支持）就说明这是一把有效的 Demo key；返回 10010 就到付费域名再调一次，拿到套餐；其余错误视为 key 无效。Demo 的额度（每分钟 100 次、每月 10,000 次）来自价目页，接口本身报不出来。

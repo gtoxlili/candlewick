@@ -49,17 +49,17 @@ Crypto comes from Binance, Bybit or OKX public market data, no account needed; t
 1. Get credentials from either source, or both:
    - Longbridge, for US, Hong Kong and China A-shares: the App Key, App Secret and Access Token from the user center at [open.longbridge.com](https://open.longbridge.com/).
    - Tonghuashun, for China A-shares, indexes, sector boards and ETFs, without a brokerage account: sign in at [fuyao.aicubes.cn](https://fuyao.aicubes.cn/admin) with a Tonghuashun account and create an API key.
-2. Paste them into Settings → Longbridge or Settings → Tonghuashun.
+2. Paste them into Settings → Market data, under Longbridge or Tonghuashun.
 3. Search for stocks in a workspace by code, such as AAPL, 700 or 600519, and with Tonghuashun by Chinese name too, such as 茅台. ⌥↵ adds one to the watchlist, ↵ opens it.
 
-Tonghuashun's quotes refresh every few seconds while the market trades, and its charts have daily and weekly candles. Sign in under Settings → Tonghuashun as well (scan the code with the Tonghuashun app) and your watchlist there and its groups join the dropdown, read only.
+Tonghuashun's quotes refresh every few seconds while the market trades, and its charts have daily and weekly candles. Sign in there under Tonghuashun as well (scan the code with the Tonghuashun app) and your watchlist there and its groups join the dropdown and the workspace sidebar, read only.
 
 ## Holdings
 
 1. Create an API key on the exchange; read permission is all it needs. OKX also asks for a passphrase.
-2. Paste it into Settings → Holdings.
+2. Paste it into Settings → Accounts.
 3. The dropdown now leads with Total and its 24h change. Its submenu sums things up: the day's PnL, each account, the largest holdings and open positions; any row opens the holdings in a workspace, where the total moves with the market while it shows.
-4. Settings → Holdings → Show total in menu bar (taskbar on Windows) puts the total there instead of a price.
+4. Settings → Menu bar → Show in menu bar (taskbar on Windows) → Total holdings puts the total there instead of a price.
 
 ## FAQ
 

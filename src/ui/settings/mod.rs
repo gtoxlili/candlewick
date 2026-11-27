@@ -36,7 +36,9 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         scroll::ScrollableElement,
     },
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,7 +148,7 @@ impl Render for SettingsView {
             .border_color(p.border)
             .children(Page::ALL.map(|page| {
                 let selected = page == self.page;
-                let mut button = Button::new(format!("settings-page-{}", page.id()))
+                Button::new(format!("settings-page-{}", page.id()))
                     .ghost()
                     .toggled(selected)
                     .track_focus(&self.navigation[page as usize])
@@ -165,13 +167,10 @@ impl Render for SettingsView {
                             }))
                             .child(page.title()),
                     )
+                    .when(selected, |button| button.bg(p.glow.alpha(0.12)).font_semibold())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.show_page(page, window, cx);
-                    }));
-                if selected {
-                    button = button.bg(p.glow.alpha(0.12)).font_semibold();
-                }
-                button
+                    }))
             }));
         let page = div()
             .id(format!("settings-scroll-{}", self.page.id()))

@@ -479,7 +479,10 @@ fn empty_portfolio(app: App, palette: Palette) -> gpui_kit::Div {
                 .label(t!("holdings.openSettings"))
                 .small()
                 .on_click(move |_, _, _| {
-                    let _ = crate::window::open_settings(&app);
+                    let _ = crate::window::open_settings_page(
+                        &app,
+                        crate::ui::settings::Page::Accounts,
+                    );
                 }),
         )
 }
