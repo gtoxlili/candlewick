@@ -85,6 +85,16 @@
       "latestQuote": "最新価格",
       "navChange": "%{span} 基準価額変化 %{change}"
     },
-    "costBasis": "取得単価"
+    "costBasis": "取得単価",
+    "alerts": "価格アラート",
+    "alertPrice": "価格",
+    "alertAdd": "設定",
+    "alertWhenAbove": "価格がここまで上がったら通知",
+    "alertWhenBelow": "価格がここまで下がったら通知",
+    "alertNow": "現在 %{price}",
+    "alertFired": "%{time} に到達、%{price}",
+    "alertRearm": "再設定",
+    "alertRemove": "アラートを削除",
+    "alertNote": "リアルタイム価格で一度だけ通知します。Candlewick の起動中のみ。"
   }
 }

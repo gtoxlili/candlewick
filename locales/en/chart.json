@@ -85,6 +85,16 @@
       "latestQuote": "Latest quote",
       "navChange": "%{span} NAV change %{change}"
     },
-    "costBasis": "Your cost"
+    "costBasis": "Your cost",
+    "alerts": "Price alerts",
+    "alertPrice": "Price",
+    "alertAdd": "Set",
+    "alertWhenAbove": "Notifies when the price rises to it",
+    "alertWhenBelow": "Notifies when the price falls to it",
+    "alertNow": "Now %{price}",
+    "alertFired": "Reached at %{time}, %{price}",
+    "alertRearm": "Again",
+    "alertRemove": "Remove alert",
+    "alertNote": "Fires once, on live prices only. Candlewick must be running."
   }
 }

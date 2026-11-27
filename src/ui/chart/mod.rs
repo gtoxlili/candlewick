@@ -1,6 +1,7 @@
 //! An instrument's chart: live candles or published values, the order book
 //! and trades, and the analysis drawn over them. A workspace shows it.
 
+pub mod alerts;
 pub mod analysis;
 pub mod canvas;
 pub mod geometry;
@@ -56,6 +57,7 @@ pub struct ChartView {
     stats: Entity<StatsGrid>,
     flow: Entity<FlowHeader>,
     toolbar: Entity<AnalysisBar>,
+    alerts: Entity<alerts::AlertsPanel>,
     /// The width the workspace gives the chart: below `BOOK_WIDTH` the book
     /// and trades make way, below `ONE_ROW_WIDTH` the controls take two rows.
     width: f32,
@@ -98,6 +100,7 @@ impl ChartView {
             .items_center()
             .gap_1()
             .child(div().pr_1().child(self.live.clone()))
+            .child(alerts::bell(&self.alerts, Palette::current(&self.app, cx), cx))
             .children(header::watchlist_button(&self.app, &self.model, cx))
             .child(header::link_button(&self.model, cx))
     }
@@ -124,6 +127,7 @@ impl ChartView {
         // The chart takes the keyboard while the window is up: with nothing
         // focused, a key event would never reach the window's element tree.
         window.focus(&overlay.read(cx).focus_handle(), cx);
+        let alerts_app = app.clone();
         let view = Self {
             app,
             canvas,
@@ -137,6 +141,7 @@ impl ChartView {
             stats: cx.new(|_| StatsGrid::new(model.clone())),
             flow: cx.new(|_| FlowHeader::new(model.clone())),
             toolbar: cx.new(|cx| AnalysisBar::new(model.clone(), window, cx)),
+            alerts: cx.new(|cx| alerts::AlertsPanel::new(alerts_app, model.clone(), window, cx)),
             width: f32::MAX,
             model,
             _observers: observers,

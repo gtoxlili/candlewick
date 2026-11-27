@@ -85,6 +85,16 @@
       "latestQuote": "最新报价",
       "navChange": "%{span} 净值变化 %{change}"
     },
-    "costBasis": "持仓成本"
+    "costBasis": "持仓成本",
+    "alerts": "价格提醒",
+    "alertPrice": "价格",
+    "alertAdd": "设置",
+    "alertWhenAbove": "价格涨到这里时通知",
+    "alertWhenBelow": "价格跌到这里时通知",
+    "alertNow": "现价 %{price}",
+    "alertFired": "%{time} 到达，%{price}",
+    "alertRearm": "再次提醒",
+    "alertRemove": "删除提醒",
+    "alertNote": "只按实时价格触发一次；需要 Candlewick 在运行。"
   }
 }

@@ -68,6 +68,8 @@ struct Row {
     /// The price may be old: its feed reconnects or waits for credentials.
     stale: bool,
     pinned: bool,
+    /// An alert of it waits for its price.
+    alerted: bool,
 }
 
 /// The holdings row: the total in the display currency and how it moved.
@@ -129,6 +131,7 @@ impl Sidebar {
             ui::observe(&app, Topic::Quotes, cx, |this, _| this.refresh_rows()),
             ui::observe(&app, Topic::Settings, cx, |this, _| this.refresh_rows()),
             ui::observe(&app, Topic::Ths, cx, |this, _| this.refresh_rows()),
+            ui::observe(&app, Topic::Alerts, cx, |this, _| this.refresh_rows()),
             ui::observe(&app, Topic::Locale, cx, |this, _| {
                 this.refresh_rows();
                 this.refresh_holdings();
@@ -183,6 +186,12 @@ impl Sidebar {
     }
 
     fn refresh_rows(&mut self) {
+        let alerted: std::collections::HashSet<String> = api::get_alerts(&self.app)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|alert| alert.triggered.is_none())
+            .map(|alert| alert.instrument.id())
+            .collect();
         let shared = self.app.shared();
         let model = shared.model();
         let row = |instrument: &Instrument| {
@@ -203,6 +212,7 @@ impl Sidebar {
                 session: quote.and_then(|q| q.session).map(Session::label),
                 stale: feed.is_some_and(|feed| feed.stale),
                 pinned: instrument.pinned && !model.settings.holdings_in_bar,
+                alerted: alerted.contains(&instrument.id()),
                 instrument: instrument.clone(),
             }
         };
@@ -382,6 +392,14 @@ impl Sidebar {
                                         .flex_shrink_0()
                                         .text_color(palette.faint)
                                         .child(Icon::new(IconName::Pin).size(px(11.))),
+                                )
+                            })
+                            .when(row.alerted, |name| {
+                                name.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_color(palette.amber)
+                                        .child(Icon::new(IconName::Bell).size(px(11.))),
                                 )
                             }),
                     )

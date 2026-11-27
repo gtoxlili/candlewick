@@ -1694,6 +1694,16 @@ fn palette_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyW
         window.close_dialog(cx);
     })
     .unwrap();
+    let btc = app.shared().model().settings.watchlist[0].clone();
+    crate::api::create_alert(app, btc.clone(), 90_000., None).expect("an alert above the price");
+    let below = crate::api::create_alert(app, btc, 80_000., None).expect("an alert below");
+    crate::api::remove_alert(app, &below.id).unwrap();
+    cx.update_window(workspace, |_, window, cx| window.click("chart-alerts-trigger", cx)).unwrap();
+    cx.run_until_parked();
+    for (name, dark) in [("light", false), ("dark", true)] {
+        cx.update(|cx| ui::theme::apply(app, dark, cx));
+        render_png(cx, workspace, &format!("alerts-{name}"));
+    }
     cx.update(|cx| cx.set_reduce_motion(false));
     cx.run_until_parked();
 }
