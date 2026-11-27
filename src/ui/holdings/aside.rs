@@ -7,7 +7,7 @@ use crate::{
 };
 use gpui_kit::{
     AnyElement, FontWeight, InteractiveElement as _, IntoElement as _, ParentElement, SharedString,
-    Styled, component::scroll::ScrollableElement as _, div, px,
+    StatefulInteractiveElement as _, Styled, component::scroll::ScrollableElement as _, div, px,
 };
 
 use super::summary;
@@ -59,6 +59,7 @@ pub fn aside(
     tab: super::Tab,
     several: bool,
     view: gpui_kit::Entity<super::HoldingsView>,
+    app: crate::app::App,
     palette: Palette,
 ) -> gpui_kit::Div {
     let positions_label = if portfolio.positions.is_empty() {
@@ -78,7 +79,7 @@ pub fn aside(
         },
     );
     let content = match tab {
-        super::Tab::Accounts => accounts(portfolio, palette),
+        super::Tab::Accounts => accounts(portfolio, app, palette),
         super::Tab::Positions => positions(
             &portfolio.positions,
             several,
@@ -99,11 +100,11 @@ pub fn aside(
 }
 
 /// Each exchange or manual account: its total, what the day did to it, and where it sits.
-fn accounts(portfolio: &Portfolio, palette: Palette) -> AnyElement {
+fn accounts(portfolio: &Portfolio, app: crate::app::App, palette: Palette) -> AnyElement {
     struct ManualPlatform<'a> {
         total: Option<f64>,
         change: Option<f64>,
-        items: Vec<(&'a str, f64)>,
+        items: Vec<(&'a str, Option<f64>, &'a crate::manual::Holding)>,
     }
     let decimals = portfolio.valuation.currency.decimals();
     let mut manual: std::collections::BTreeMap<&str, ManualPlatform<'_>> =
@@ -116,15 +117,15 @@ fn accounts(portfolio: &Portfolio, palette: Palette) -> AnyElement {
         });
         if let Some(value) = holding.value {
             entry.total = Some(entry.total.unwrap_or(0.) + value);
-            let label = holding
-                .holding
-                .input
-                .instrument
-                .name
-                .as_deref()
-                .unwrap_or(&holding.holding.input.instrument.base);
-            entry.items.push((label, value));
         }
+        let label = holding
+            .holding
+            .input
+            .instrument
+            .name
+            .as_deref()
+            .unwrap_or(&holding.holding.input.instrument.base);
+        entry.items.push((label, holding.value, &holding.holding));
         if let Some(change) = holding.change {
             entry.change = Some(entry.change.unwrap_or(0.) + change);
         }
@@ -268,6 +269,7 @@ fn accounts(portfolio: &Portfolio, palette: Palette) -> AnyElement {
             section
         }))
         .children(manual.into_iter().map(|(platform, group)| {
+            let app = app.clone();
             let before = match (group.total, group.change) {
                 (Some(total), Some(change)) => Some(total - change),
                 _ => None,
@@ -276,7 +278,7 @@ fn accounts(portfolio: &Portfolio, palette: Palette) -> AnyElement {
                 (Some(before), Some(change)) if before > 0. => Some(change / before * 100.),
                 _ => None,
             };
-            let widest = group.items.iter().map(|(_, v)| *v).fold(0., f64::max).max(1.);
+            let widest = group.items.iter().filter_map(|(_, v, _)| *v).fold(0., f64::max).max(1.);
             let total = group
                 .total
                 .map(|total| format::price(total, decimals))
@@ -324,12 +326,26 @@ fn accounts(portfolio: &Portfolio, palette: Palette) -> AnyElement {
             }
             if !group.items.is_empty() {
                 section = section.child(div().mt(px(8.)).flex().flex_col().gap(px(4.)).children(
-                    group.items.into_iter().map(move |(name, value)| {
+                    group.items.into_iter().map(move |(name, value, holding)| {
+                        let holding = holding.clone();
+                        let app = app.clone();
                         crate::ui::tabular(
                             div()
+                                .id(SharedString::from(format!("registered-{}", holding.id)))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
+                                .mx(px(-6.))
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .hover(move |row| row.bg(palette.fill))
+                                .on_click(move |_, window, cx| {
+                                    let target = super::registration::Target::Edit(Box::new(
+                                        holding.clone(),
+                                    ));
+                                    super::registration::open(&app, target, window, cx);
+                                })
                                 .text_size(px(10.))
                                 .child(
                                     div()
@@ -353,13 +369,14 @@ fn accounts(portfolio: &Portfolio, palette: Palette) -> AnyElement {
                                                 .bg(palette.glow)
                                                 .opacity(0.7)
                                                 .w(gpui_kit::DefiniteLength::Fraction(
-                                                    (value / widest) as f32,
+                                                    (value.unwrap_or(0.) / widest) as f32,
                                                 )),
                                         ),
                                 )
-                                .child(
-                                    div().whitespace_nowrap().child(format::price(value, decimals)),
-                                ),
+                                .child(div().whitespace_nowrap().child(value.map_or_else(
+                                    || "—".to_owned(),
+                                    |value| format::price(value, decimals),
+                                ))),
                         )
                     }),
                 ));

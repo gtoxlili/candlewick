@@ -75,6 +75,7 @@ icons! {
     PinOff => "pin-off",
     Settings => "settings",
     Star => "star",
+    StarFill => "star-fill",
     Wallet => "wallet",
 
     // Drawn by GPUI Kit components the windows use: the select, text inputs,

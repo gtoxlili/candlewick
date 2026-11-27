@@ -383,8 +383,16 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(&self.app, cx);
+        let sidebar_width = if self.sidebar_open { sidebar::WIDTH } else { 0. };
+        let width = f32::from(window.viewport_size().width) - sidebar_width;
+        match &self.detail {
+            Detail::Chart(chart) => chart.update(cx, |chart, cx| chart.set_width(width, cx)),
+            Detail::Holdings(holdings) => {
+                holdings.update(cx, |holdings, cx| holdings.set_width(width, cx))
+            }
+        }
         let detail: AnyElement = match &self.detail {
             Detail::Chart(chart) => chart.clone().into_any_element(),
             Detail::Holdings(holdings) => holdings.clone().into_any_element(),

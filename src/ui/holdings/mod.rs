@@ -27,7 +27,9 @@ use gpui_kit::{
     AppContext as _, Context, Entity, Hsla, IntoElement, ParentElement, Render, SharedString,
     Styled, Task, UniformListScrollHandle, Window,
     component::{Sizable as _, button::Button, button::ButtonVariants as _},
-    div, px,
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 
 use super::{observe, theme::Palette, widgets};
@@ -63,8 +65,15 @@ struct SmallAssets {
     value: f64,
 }
 
+/// Below this width the accounts and positions take the list's place
+/// behind a switch, instead of a column beside it.
+const ASIDE_WIDTH: f32 = 860.;
+
 pub struct HoldingsView {
     app: App,
+    width: f32,
+    /// In a narrow layout: the accounts and positions show instead of the list.
+    accounts_shown: bool,
     portfolio: std::sync::Arc<Portfolio>,
     sort: summary::Sort,
     show_small: bool,
@@ -109,6 +118,8 @@ impl HoldingsView {
         let live_dot = cx.new(|_| allocation::LiveDot::new(dot_app));
         let portfolio = std::sync::Arc::new(api::get_portfolio(&app));
         let mut view = Self {
+            width: f32::MAX,
+            accounts_shown: false,
             portfolio,
             sort: summary::Sort::Value,
             show_small: false,
@@ -251,6 +262,14 @@ impl HoldingsView {
 }
 
 impl HoldingsView {
+    /// The workspace laid the holdings out `width` wide.
+    pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if (width < ASIDE_WIDTH) != (self.width < ASIDE_WIDTH) {
+            cx.notify();
+        }
+        self.width = width;
+    }
+
     /// The freshness of the numbers and the command to register a holding,
     /// for the title bar.
     pub fn title_items(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -285,66 +304,101 @@ impl Render for HoldingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(&self.app, cx);
         let now = portfolio::now_ms();
-        let body =
-            if self.portfolio.accounts.is_empty() && self.portfolio.manual_holdings.is_empty() {
-                empty_portfolio(self.app.clone(), palette)
-            } else {
-                let view = cx.entity();
-                let toggle_small = {
-                    let view = view.clone();
-                    move |cx: &mut gpui_kit::App| {
-                        view.update(cx, |view, cx| {
-                            view.show_small = !view.show_small;
-                            view.recompute();
-                            cx.notify();
-                        });
-                    }
-                };
-                let flash = self.flash;
-                let derived = &self.derived;
-                let live = self
-                    .portfolio
-                    .accounts
-                    .iter()
-                    .filter_map(|account| account.updated)
-                    .fold(0., f64::max);
-                let live = live > 0. && now - live < LIVE_MS;
-                if self.live_dot.read(cx).live != live {
-                    self.live_dot.update(cx, |dot, cx| {
-                        dot.live = live;
+        let body = if self.portfolio.accounts.is_empty()
+            && self.portfolio.manual_holdings.is_empty()
+        {
+            empty_portfolio(self.app.clone(), palette)
+        } else {
+            let view = cx.entity();
+            let toggle_small = {
+                let view = view.clone();
+                move |cx: &mut gpui_kit::App| {
+                    view.update(cx, |view, cx| {
+                        view.show_small = !view.show_small;
+                        view.recompute();
                         cx.notify();
                     });
                 }
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .flex_col()
-                            .gap(px(12.))
-                            .pb(px(16.))
-                            .child(hero::hero(&self.portfolio, &derived.insight, flash, palette))
-                            .child(allocation::allocation(&derived.shares, &self.live_dot, palette))
-                            .child(sort_tabs(self.sort, view.clone(), palette))
-                            .child(assets::panel(
-                                &derived.rows,
-                                derived.costed,
-                                derived.small.count,
-                                derived.small.value,
-                                self.portfolio.valuation.currency,
-                                self.show_small,
-                                &self.assets_scroll,
-                                palette,
-                                toggle_small,
-                            ))
-                            .child(tiles::tiles(&self.portfolio, &derived.figures, palette)),
-                    )
-                    .child(aside::aside(&self.portfolio, self.tab, derived.several, view, palette))
             };
+            let flash = self.flash;
+            let derived = &self.derived;
+            let live = self
+                .portfolio
+                .accounts
+                .iter()
+                .filter_map(|account| account.updated)
+                .fold(0., f64::max);
+            let live = live > 0. && now - live < LIVE_MS;
+            if self.live_dot.read(cx).live != live {
+                self.live_dot.update(cx, |dot, cx| {
+                    dot.live = live;
+                    cx.notify();
+                });
+            }
+            let compact = self.width < ASIDE_WIDTH;
+            let aside = || {
+                aside::aside(
+                    &self.portfolio,
+                    self.tab,
+                    derived.several,
+                    view.clone(),
+                    self.app.clone(),
+                    palette,
+                )
+            };
+            let switch = compact.then(|| {
+                let view = view.clone();
+                widgets::pill_tabs(
+                    "holdings-switch",
+                    [
+                        SharedString::from(t!("common.holdings.assets")),
+                        SharedString::from(t!("common.holdings.accounts")),
+                    ],
+                    usize::from(self.accounts_shown),
+                    move |index, _, cx| {
+                        view.update(cx, |view, cx| {
+                            view.accounts_shown = *index == 1;
+                            cx.notify();
+                        });
+                    },
+                )
+            });
+            let main = div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .flex_col()
+                .gap(px(12.))
+                .pb(px(16.))
+                .child(hero::hero(&self.portfolio, &derived.insight, flash, palette))
+                .child(allocation::allocation(&derived.shares, &self.live_dot, palette))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .pr(px(16.))
+                        .child(sort_tabs(self.sort, view.clone(), palette))
+                        .child(div().flex_1())
+                        .children(switch),
+                );
+            let main = if compact && self.accounts_shown {
+                main.child(div().flex_1().min_h_0().mx(px(16.)).flex().child(aside()))
+            } else {
+                main.child(assets::panel(
+                    &derived.rows,
+                    derived.costed,
+                    derived.small.count,
+                    derived.small.value,
+                    self.portfolio.valuation.currency,
+                    self.show_small,
+                    &self.assets_scroll,
+                    palette,
+                    toggle_small,
+                ))
+                .child(tiles::tiles(&self.portfolio, &derived.figures, palette))
+            };
+            div().flex().flex_1().min_h_0().child(main).when(!compact, |body| body.child(aside()))
+        };
 
         div()
             .size_full()
@@ -366,7 +420,7 @@ fn sort_tabs(
     palette: Palette,
 ) -> gpui_kit::Div {
     let _ = palette;
-    div().h(px(28.)).flex().items_center().gap(px(8.)).px(px(16.)).child(widgets::pill_tabs(
+    div().h(px(28.)).flex().items_center().gap(px(8.)).pl(px(16.)).child(widgets::pill_tabs(
         "sort",
         [SharedString::from(t!("holdings.byValue")), SharedString::from(t!("holdings.byChange"))],
         if sort == summary::Sort::Value { 0 } else { 1 },

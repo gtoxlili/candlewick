@@ -442,6 +442,45 @@ impl Render for LiveBadge {
     }
 }
 
+/// The title bar's star: fills while the instrument is on the watchlist;
+/// pressing it adds or removes it.
+pub(super) fn watchlist_button(
+    app: &crate::app::App,
+    model: &Entity<ChartModel>,
+    cx: &gpui_kit::App,
+) -> Option<Button> {
+    let instrument = model.read(cx).instrument()?.clone();
+    let id = instrument.id();
+    let listed = app.shared().model().settings.instrument(&id).is_some();
+    let label =
+        if listed { t!("workspace.removeFromWatchlist") } else { t!("workspace.addToWatchlist") };
+    let palette = Palette::current(app, cx);
+    let app = app.clone();
+    Some(
+        Button::new("chart-watchlist")
+            .ghost()
+            .small()
+            .accessibility_label(label)
+            .tooltip(label)
+            .child(
+                Icon::new(if listed { IconName::StarFill } else { IconName::Star })
+                    .size(px(14.))
+                    .when(listed, |icon| icon.text_color(palette.amber)),
+            )
+            .on_click(move |_, window, cx| {
+                let result = if listed {
+                    crate::api::remove_from_watchlist(&app, &id)
+                } else {
+                    crate::api::add_to_watchlist(&app, instrument.clone())
+                };
+                if let Err(error) = result {
+                    use gpui_kit::component::{WindowExt as _, notification::Notification};
+                    window.push_notification(Notification::error(error.to_string()), cx);
+                }
+            }),
+    )
+}
+
 /// The title bar's link to the instrument's page on its provider's site.
 pub(super) fn link_button(model: &Entity<ChartModel>, cx: &gpui_kit::App) -> Button {
     let model_ref = model.read(cx);

@@ -56,8 +56,14 @@ pub struct ChartView {
     stats: Entity<StatsGrid>,
     flow: Entity<FlowHeader>,
     toolbar: Entity<AnalysisBar>,
+    /// The width the workspace gives the chart: below `BOOK_WIDTH` the book
+    /// and trades make way, below `ONE_ROW_WIDTH` the controls take two rows.
+    width: f32,
     _observers: Vec<Task<()>>,
 }
+
+const BOOK_WIDTH: f32 = 760.;
+const ONE_ROW_WIDTH: f32 = 900.;
 impl ChartView {
     pub fn new(
         app: App,
@@ -74,14 +80,25 @@ impl ChartView {
         self.model.update(cx, |model, cx| model.show(instrument, cx));
     }
 
-    /// The feed's state and the source's page, for the title bar.
+    /// The workspace laid the chart out `width` wide.
+    pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let class = |width: f32| (width < BOOK_WIDTH, width < ONE_ROW_WIDTH);
+        if class(width) != class(self.width) {
+            cx.notify();
+        }
+        self.width = width;
+    }
+
+    /// The feed's state, the watchlist toggle and the source's page, for
+    /// the title bar.
     pub fn title_items(&self, cx: &mut gpui_kit::App) -> impl IntoElement {
         div()
             .h_full()
             .flex()
             .items_center()
-            .gap_2()
-            .child(self.live.clone())
+            .gap_1()
+            .child(div().pr_1().child(self.live.clone()))
+            .children(header::watchlist_button(&self.app, &self.model, cx))
             .child(header::link_button(&self.model, cx))
     }
 
@@ -120,6 +137,7 @@ impl ChartView {
             stats: cx.new(|_| StatsGrid::new(model.clone())),
             flow: cx.new(|_| FlowHeader::new(model.clone())),
             toolbar: cx.new(|cx| AnalysisBar::new(model.clone(), window, cx)),
+            width: f32::MAX,
             model,
             _observers: observers,
         };
@@ -190,7 +208,7 @@ impl ChartView {
     }
 }
 impl Render for ChartView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(&self.app, cx);
         let model = self.model.read(cx);
         let presentation = model.presentation();
@@ -234,7 +252,8 @@ impl Render for ChartView {
             })
         };
         let controls = if presentation == Presentation::Trading {
-            controls_row(tabs, self.toolbar.clone(), self.mode.clone(), window).into_any_element()
+            controls_row(tabs, self.toolbar.clone(), self.mode.clone(), self.width < ONE_ROW_WIDTH)
+                .into_any_element()
         } else {
             div()
                 .id("asset-overview")
@@ -309,48 +328,55 @@ impl Render for ChartView {
                             )
                             .child(div().h(px(60.)).px_4().child(self.stats.clone())),
                     )
-                    .when(presentation == Presentation::Trading, |body| {
-                        body.child(
-                            div()
-                                .w(px(280.))
-                                .flex_shrink_0()
-                                .min_h_0()
-                                .border_l_1()
-                                .border_color(palette.border)
-                                .pt_2()
-                                .flex()
-                                .flex_col()
-                                .child(div().flex_shrink_0().px_3().child(if has_book {
-                                    let selected = usize::from(model.side_tab() == SideTab::Trades);
-                                    let entity = self.model.clone();
-                                    div()
-                                        .pb(px(10.))
-                                        .child(widgets::pill_tabs(
-                                            "chart-side-tab",
-                                            [t!("chart.book").into(), t!("chart.trades").into()],
-                                            selected,
-                                            move |index, _, cx| {
-                                                let tab = if *index == 0 {
-                                                    SideTab::Book
-                                                } else {
-                                                    SideTab::Trades
-                                                };
-                                                entity.update(cx, |model, cx| {
-                                                    model.set_side_tab(tab, cx)
-                                                });
-                                            },
-                                        ))
-                                        .into_any_element()
-                                } else {
-                                    self.flow.clone().into_any_element()
-                                }))
-                                .child(div().flex_1().min_h_0().child(if show_book {
-                                    self.order_book.clone().into_any_element()
-                                } else {
-                                    self.trades.clone().into_any_element()
-                                })),
-                        )
-                    }),
+                    .when(
+                        presentation == Presentation::Trading && self.width >= BOOK_WIDTH,
+                        |body| {
+                            body.child(
+                                div()
+                                    .w(px(280.))
+                                    .flex_shrink_0()
+                                    .min_h_0()
+                                    .border_l_1()
+                                    .border_color(palette.border)
+                                    .pt_2()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().flex_shrink_0().px_3().child(if has_book {
+                                        let selected =
+                                            usize::from(model.side_tab() == SideTab::Trades);
+                                        let entity = self.model.clone();
+                                        div()
+                                            .pb(px(10.))
+                                            .child(widgets::pill_tabs(
+                                                "chart-side-tab",
+                                                [
+                                                    t!("chart.book").into(),
+                                                    t!("chart.trades").into(),
+                                                ],
+                                                selected,
+                                                move |index, _, cx| {
+                                                    let tab = if *index == 0 {
+                                                        SideTab::Book
+                                                    } else {
+                                                        SideTab::Trades
+                                                    };
+                                                    entity.update(cx, |model, cx| {
+                                                        model.set_side_tab(tab, cx)
+                                                    });
+                                                },
+                                            ))
+                                            .into_any_element()
+                                    } else {
+                                        self.flow.clone().into_any_element()
+                                    }))
+                                    .child(div().flex_1().min_h_0().child(if show_book {
+                                        self.order_book.clone().into_any_element()
+                                    } else {
+                                        self.trades.clone().into_any_element()
+                                    })),
+                            )
+                        },
+                    ),
             )
     }
 }
@@ -386,11 +412,11 @@ fn controls_row(
     tabs: Option<gpui_kit::component::tab::TabBar>,
     toolbar: Entity<AnalysisBar>,
     mode: Entity<ModeToggle>,
-    window: &Window,
+    two_rows: bool,
 ) -> gpui_kit::Div {
     let toolbar = || div().h_full().flex_shrink_0().child(toolbar.clone());
     let mode = || div().w(px(70.)).h_full().flex_shrink_0().child(mode.clone());
-    if window.viewport_size().width < px(900.) {
+    if two_rows {
         div()
             .flex()
             .flex_col()

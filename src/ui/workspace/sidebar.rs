@@ -683,27 +683,39 @@ impl Render for Sidebar {
             .child(search)
             .child(div().h_2())
             .child(list)
-            .when(!self.caption.is_empty(), |sidebar| {
-                sidebar.child(
-                    div()
-                        .px_4()
-                        .py_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(palette.border)
-                        .text_size(px(11.))
-                        .text_color(palette.muted)
-                        .child(ui::widgets::status_dot(ui::widgets::Status::Busy, palette))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .whitespace_normal()
-                                .child(self.caption.clone()),
-                        ),
-                )
-            })
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .text_size(px(11.))
+                    .text_color(palette.muted)
+                    .child(div().flex_1().min_w_0().flex().items_center().gap_2().px_2().when(
+                        !self.caption.is_empty(),
+                        |status| {
+                            status
+                                .child(ui::widgets::status_dot(ui::widgets::Status::Busy, palette))
+                                .child(
+                                    div().flex_1().min_w_0().truncate().child(self.caption.clone()),
+                                )
+                        },
+                    ))
+                    .child({
+                        let app = self.app.clone();
+                        Button::new("open-settings")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Settings)
+                            .accessibility_label(t!("tray.settings"))
+                            .tooltip(t!("tray.settings"))
+                            .on_click(move |_, _, _| {
+                                let _ = crate::window::open_settings(&app);
+                            })
+                    }),
+            )
     }
 }
