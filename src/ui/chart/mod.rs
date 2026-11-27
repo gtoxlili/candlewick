@@ -32,7 +32,7 @@ use header::{Hero, LiveBadge, ModeToggle};
 use model::DrawingKind;
 use model_state::ChartModel;
 use overlay::Overlay;
-use panels::{FlowHeader, HoverCard, OrderBookPanel, StatsGrid, TradesPanel};
+use panels::{FlowHeader, HoverCard, OrderBookPanel, ProfilePanel, StatsGrid, TradesPanel};
 use toolbar::AnalysisBar;
 
 /// What the chart window's keys do, whatever element has focus.
@@ -57,6 +57,7 @@ pub struct ChartView {
     stats: Entity<StatsGrid>,
     flow: Entity<FlowHeader>,
     toolbar: Entity<AnalysisBar>,
+    profile: Entity<ProfilePanel>,
     alerts: Entity<alerts::AlertsPanel>,
     /// The width the workspace gives the chart: below `BOOK_WIDTH` the book
     /// and trades make way, below `ONE_ROW_WIDTH` the controls take two rows.
@@ -141,6 +142,7 @@ impl ChartView {
             stats: cx.new(|_| StatsGrid::new(model.clone())),
             flow: cx.new(|_| FlowHeader::new(model.clone())),
             toolbar: cx.new(|cx| AnalysisBar::new(model.clone(), window, cx)),
+            profile: cx.new(|_| ProfilePanel::new(model.clone())),
             alerts: cx.new(|cx| alerts::AlertsPanel::new(alerts_app, model.clone(), window, cx)),
             width: f32::MAX,
             model,
@@ -160,6 +162,7 @@ impl ChartView {
         self.hero.update(cx, |_, cx| cx.notify());
         self.mode.update(cx, |_, cx| cx.notify());
         self.live.update(cx, |_, cx| cx.notify());
+        self.profile.update(cx, |_, cx| cx.notify());
         self.stats.update(cx, |_, cx| cx.notify());
     }
     fn cancel(&mut self, _: &actions::Cancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -218,6 +221,16 @@ impl Render for ChartView {
         let model = self.model.read(cx);
         let presentation = model.presentation();
         let has_book = model.spec().is_none_or(|s| s.book);
+        // A tape and a book are what a crypto pair, a pool and a share with a
+        // book are about; the rest show their own facts beside the chart.
+        let profile = model.instrument().is_some_and(|instrument| {
+            use crate::market::AssetClass;
+            match instrument.metadata().asset_class {
+                AssetClass::Crypto | AssetClass::Token => false,
+                AssetClass::Stock | AssetClass::ListedFund => !has_book,
+                AssetClass::Index | AssetClass::Fund | AssetClass::Gold => true,
+            }
+        });
         let show_book = has_book && model.side_tab() == SideTab::Book;
         let tabs = if presentation != Presentation::Trading {
             let ranges = [
@@ -333,8 +346,22 @@ impl Render for ChartView {
                             )
                             .child(div().h(px(60.)).px_4().child(self.stats.clone())),
                     )
+                    .when(profile && self.width >= BOOK_WIDTH, |body| {
+                        body.child(
+                            div()
+                                .w(px(280.))
+                                .flex_shrink_0()
+                                .min_h_0()
+                                .border_l_1()
+                                .border_color(palette.border)
+                                .pt_2()
+                                .child(self.profile.clone()),
+                        )
+                    })
                     .when(
-                        presentation == Presentation::Trading && self.width >= BOOK_WIDTH,
+                        !profile
+                            && presentation == Presentation::Trading
+                            && self.width >= BOOK_WIDTH,
                         |body| {
                             body.child(
                                 div()

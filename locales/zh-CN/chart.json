@@ -95,6 +95,36 @@
     "alertFired": "%{time} 到达，%{price}",
     "alertRearm": "再次提醒",
     "alertRemove": "删除提醒",
-    "alertNote": "只按实时价格触发一次；需要 Candlewick 在运行。"
+    "alertNote": "只按实时价格触发一次；需要 Candlewick 在运行。",
+    "class": {
+      "crypto": "加密货币",
+      "token": "链上代币",
+      "stock": "股票",
+      "listedFund": "场内基金",
+      "index": "指数",
+      "fund": "场外基金",
+      "gold": "黄金"
+    },
+    "profile": {
+      "month": "近 1 月",
+      "quarter": "近 3 月",
+      "halfYear": "近 6 月",
+      "year": "近 1 年",
+      "drawdown": "区间最大回撤",
+      "navNote": "按单位净值计算，不含分红再投资；超出已加载区间的显示 —。",
+      "unit": "计价",
+      "perGram": "元 / 克",
+      "dayHigh": "今日最高",
+      "dayLow": "今日最低",
+      "amplitude": "今日振幅",
+      "turnover": "成交额",
+      "indexNote": "指数是度量而非持有物，没有盘口和成交。",
+      "yours": "我的持仓",
+      "quantity": "数量",
+      "value": "市值",
+      "cost": "成本单价",
+      "pnl": "浮动盈亏",
+      "previousClose": "昨收"
+    }
   }
 }

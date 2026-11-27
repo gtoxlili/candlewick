@@ -157,6 +157,7 @@ pub trait Provider: Send + Sync {
     fn instrument_meta(&self, instrument: &Instrument) -> InstrumentMeta {
         InstrumentMeta {
             asset_id: instrument.id(),
+            asset_class: AssetClass::Stock,
             quantity_unit: QuantityUnit::Units,
             price_kind: PriceKind::Market,
             usd_conversion: None,
@@ -222,9 +223,32 @@ pub trait Provider: Send + Sync {
 #[serde(rename_all = "camelCase")]
 pub struct InstrumentMeta {
     pub asset_id: String,
+    /// What kind of investment it is, which decides what its page shows.
+    pub asset_class: AssetClass,
     pub quantity_unit: QuantityUnit,
     pub price_kind: PriceKind,
     pub usd_conversion: Option<Instrument>,
+}
+
+/// What an instrument is, as an investor tells them apart: each has its own
+/// page, because what matters about it differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AssetClass {
+    /// A pair on a crypto exchange: around the clock, a book and a tape.
+    Crypto,
+    /// A token priced by its on-chain pool: liquidity and swaps, no book.
+    Token,
+    /// A listed share, in sessions, against yesterday's close.
+    Stock,
+    /// A fund that trades on an exchange (ETF, LOF), quoted like a share.
+    ListedFund,
+    /// An index or a sector board: points, not something one holds.
+    Index,
+    /// An open-ended fund valued once a day at its published NAV.
+    Fund,
+    /// Physical gold quoted per gram.
+    Gold,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

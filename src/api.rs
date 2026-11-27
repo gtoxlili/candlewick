@@ -348,6 +348,18 @@ pub fn get_portfolio(app: &App) -> Portfolio {
     shared.model().portfolio()
 }
 
+/// What the user holds of `instrument`, synced and registered together, in
+/// the portfolio's display currency; none when they hold none.
+pub fn position(
+    app: &App,
+    instrument: &Instrument,
+) -> Option<(crate::portfolio::Asset, crate::currency::Currency)> {
+    let asset_id = instrument.metadata().asset_id;
+    let portfolio = app.shared().model().portfolio();
+    let currency = portfolio.valuation.currency;
+    portfolio.assets.into_iter().find(|asset| asset.id == asset_id).map(|asset| (asset, currency))
+}
+
 /// The registered unit cost of `instrument`, weighted by quantity across
 /// its records, in the instrument's own quote currency; none unless every
 /// record of it states a cost.

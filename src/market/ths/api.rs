@@ -50,6 +50,11 @@ fn kinds() -> MutexGuard<'static, HashMap<String, Option<Kind>>> {
     KINDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What a search or an earlier lookup said `symbol` is, without asking.
+pub fn known_kind(symbol: &str) -> Option<Kind> {
+    kinds().get(symbol).copied().flatten()
+}
+
 #[derive(Deserialize)]
 struct Envelope<T> {
     code: i64,

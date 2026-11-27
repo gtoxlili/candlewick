@@ -56,6 +56,7 @@ impl Provider for Longbridge {
     fn instrument_meta(&self, instrument: &Instrument) -> super::InstrumentMeta {
         super::InstrumentMeta {
             asset_id: format!("stock:{}", instrument.symbol),
+            asset_class: super::AssetClass::Stock,
             quantity_unit: super::QuantityUnit::Shares,
             price_kind: super::PriceKind::Market,
             usd_conversion: None,

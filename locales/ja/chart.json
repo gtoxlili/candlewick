@@ -95,6 +95,36 @@
     "alertFired": "%{time} に到達、%{price}",
     "alertRearm": "再設定",
     "alertRemove": "アラートを削除",
-    "alertNote": "リアルタイム価格で一度だけ通知します。Candlewick の起動中のみ。"
+    "alertNote": "リアルタイム価格で一度だけ通知します。Candlewick の起動中のみ。",
+    "class": {
+      "crypto": "暗号資産",
+      "token": "オンチェーントークン",
+      "stock": "株式",
+      "listedFund": "上場投信",
+      "index": "指数",
+      "fund": "投資信託",
+      "gold": "金"
+    },
+    "profile": {
+      "month": "1 か月",
+      "quarter": "3 か月",
+      "halfYear": "6 か月",
+      "year": "1 年",
+      "drawdown": "表示期間の最大下落率",
+      "navNote": "基準価額で計算し、分配金は再投資しません。読み込み範囲外の期間は — です。",
+      "unit": "単位",
+      "perGram": "人民元 / グラム",
+      "dayHigh": "本日高値",
+      "dayLow": "本日安値",
+      "amplitude": "本日の値幅",
+      "turnover": "売買代金",
+      "indexNote": "指数は保有するものではなく、板と歩み値はありません。",
+      "yours": "保有",
+      "quantity": "数量",
+      "value": "評価額",
+      "cost": "取得単価",
+      "pnl": "評価損益",
+      "previousClose": "前日終値"
+    }
   }
 }

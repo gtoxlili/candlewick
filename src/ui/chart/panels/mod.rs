@@ -5,11 +5,13 @@
 
 mod hover;
 mod order_book;
+pub mod profile;
 mod stats;
 mod trades;
 
 pub use hover::HoverCard;
 pub use order_book::OrderBookPanel;
+pub use profile::ProfilePanel;
 pub use stats::{FlowHeader, StatsGrid};
 pub use trades::TradesPanel;
 

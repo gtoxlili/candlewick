@@ -91,6 +91,28 @@ enum Kind {
     Lof,
 }
 
+/// What a code is: as Tonghuashun's search said when it was looked up, else
+/// as the exchanges number them (`.TI` boards; Shanghai `000` and Shenzhen
+/// `399` indexes; Shanghai `5x` and Shenzhen `15`/`16` funds).
+fn asset_class(symbol: &str) -> super::AssetClass {
+    use super::AssetClass;
+    let kind = api::known_kind(symbol);
+    let (code, market) = symbol.split_once('.').unwrap_or((symbol, ""));
+    let kind = kind.unwrap_or_else(|| match market {
+        "TI" => Kind::Index,
+        "SH" if code.starts_with("000") => Kind::Index,
+        "SZ" if code.starts_with("399") => Kind::Index,
+        "SH" if code.starts_with('5') => Kind::Etf,
+        "SZ" if code.starts_with("15") || code.starts_with("16") => Kind::Etf,
+        _ => Kind::Stock,
+    });
+    match kind {
+        Kind::Stock => AssetClass::Stock,
+        Kind::Index => AssetClass::Index,
+        Kind::Etf | Kind::Lof => AssetClass::ListedFund,
+    }
+}
+
 impl Kind {
     /// From the `asset_type` Tonghuashun gives.
     fn of(asset_type: &str) -> Option<Self> {
@@ -138,6 +160,7 @@ impl Provider for Ths {
     fn instrument_meta(&self, instrument: &Instrument) -> super::InstrumentMeta {
         super::InstrumentMeta {
             asset_id: format!("stock:{}", instrument.symbol),
+            asset_class: asset_class(&instrument.symbol),
             quantity_unit: super::QuantityUnit::Shares,
             price_kind: super::PriceKind::Market,
             usd_conversion: None,

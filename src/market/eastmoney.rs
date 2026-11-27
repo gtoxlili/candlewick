@@ -107,6 +107,7 @@ impl Provider for Eastmoney {
         let fund = matches!(Symbol::parse(&instrument.symbol), Some(Symbol::Fund(_)));
         super::InstrumentMeta {
             asset_id: instrument.id(),
+            asset_class: if fund { super::AssetClass::Fund } else { super::AssetClass::Gold },
             quantity_unit: if fund {
                 super::QuantityUnit::FundUnits
             } else {

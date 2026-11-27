@@ -135,6 +135,7 @@ impl<E: Exchange> Provider for E {
                 })
             };
         super::InstrumentMeta {
+            asset_class: super::AssetClass::Crypto,
             asset_id: format!("crypto:{}", instrument.base),
             quantity_unit: super::QuantityUnit::Tokens,
             price_kind: super::PriceKind::Market,

@@ -81,6 +81,7 @@ impl Provider for DexScreener {
 
     fn instrument_meta(&self, instrument: &Instrument) -> super::InstrumentMeta {
         super::InstrumentMeta {
+            asset_class: super::AssetClass::Token,
             asset_id: instrument.id(),
             quantity_unit: super::QuantityUnit::Tokens,
             price_kind: super::PriceKind::Market,

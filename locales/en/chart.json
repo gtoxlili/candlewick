@@ -95,6 +95,36 @@
     "alertFired": "Reached at %{time}, %{price}",
     "alertRearm": "Again",
     "alertRemove": "Remove alert",
-    "alertNote": "Fires once, on live prices only. Candlewick must be running."
+    "alertNote": "Fires once, on live prices only. Candlewick must be running.",
+    "class": {
+      "crypto": "Crypto pair",
+      "token": "On-chain token",
+      "stock": "Stock",
+      "listedFund": "Exchange-traded fund",
+      "index": "Index",
+      "fund": "Mutual fund",
+      "gold": "Gold"
+    },
+    "profile": {
+      "month": "1 month",
+      "quarter": "3 months",
+      "halfYear": "6 months",
+      "year": "1 year",
+      "drawdown": "Largest fall in view",
+      "navNote": "From unit NAVs; dividends are not reinvested. Periods beyond the loaded range show —.",
+      "unit": "Quoted",
+      "perGram": "CNY per gram",
+      "dayHigh": "Day high",
+      "dayLow": "Day low",
+      "amplitude": "Day range",
+      "turnover": "Turnover",
+      "indexNote": "An index is a measure, not a holding: it has no book or trades.",
+      "yours": "Your holding",
+      "quantity": "Quantity",
+      "value": "Value",
+      "cost": "Unit cost",
+      "pnl": "Profit and loss",
+      "previousClose": "Previous close"
+    }
   }
 }
