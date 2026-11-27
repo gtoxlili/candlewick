@@ -8,22 +8,123 @@ use crate::{
     model::{ColorScheme, Settings},
     ui::{self, theme::Palette},
 };
-use gpui_kit::{Context, IntoElement, ParentElement, Render, Styled, Task, Window, div};
+use gpui_kit::{
+    AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
+    Subscription, Task, Window,
+    component::{
+        IndexPath,
+        select::{Select, SelectEvent, SelectItem, SelectState},
+    },
+    div, px,
+};
+
+#[derive(Clone, PartialEq, Eq)]
+enum BarSource {
+    None,
+    Holdings,
+    Instrument(String),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct BarChoice {
+    label: SharedString,
+    source: BarSource,
+}
+
+impl SelectItem for BarChoice {
+    type Value = BarSource;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &BarSource {
+        &self.source
+    }
+}
+
+fn bar_choices(app: &App) -> (Vec<BarChoice>, BarSource) {
+    let model = app.shared().model();
+    let mut choices =
+        vec![BarChoice { label: t!("settings.display.none").into(), source: BarSource::None }];
+    let has_holdings = model.has_holdings();
+    if has_holdings {
+        choices.push(BarChoice {
+            label: t!("settings.display.totalHoldings").into(),
+            source: BarSource::Holdings,
+        });
+    }
+    choices.extend(model.settings.watchlist.iter().map(|instrument| BarChoice {
+        label: format!("{} · {}", instrument.pair_label(), instrument.provider.name()).into(),
+        source: BarSource::Instrument(instrument.id()),
+    }));
+    let selected = if model.settings.holdings_in_bar && has_holdings {
+        BarSource::Holdings
+    } else {
+        model.settings.pinned().map_or(BarSource::None, |item| BarSource::Instrument(item.id()))
+    };
+    (choices, selected)
+}
 
 pub struct DisplaySection {
     app: App,
+    source: Entity<SelectState<Vec<BarChoice>>>,
+    choices: Vec<BarChoice>,
+    _subscription: Subscription,
     /// Why a change was refused, as the last save reported it.
     error: Option<String>,
     _observers: Vec<Task<()>>,
 }
 
 impl DisplaySection {
-    pub fn new(app: App, _: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(app: App, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (choices, selected) = bar_choices(&app);
+        let index = choices.iter().position(|choice| choice.source == selected);
+        let source =
+            cx.new(|cx| SelectState::new(choices.clone(), index.map(IndexPath::new), window, cx));
+        let subscription = cx.subscribe_in(
+            &source,
+            window,
+            |this, _, event: &SelectEvent<Vec<BarChoice>>, window, cx| {
+                if let SelectEvent::Confirm(Some(source)) = event {
+                    this.set(
+                        |settings| {
+                            settings.holdings_in_bar = *source == BarSource::Holdings;
+                            for item in &mut settings.watchlist {
+                                item.pinned =
+                                    matches!(source, BarSource::Instrument(id) if item.id() == *id);
+                            }
+                        },
+                        cx,
+                    );
+                    this.sync_source(window, cx);
+                }
+            },
+        );
         let observers = vec![
-            ui::observe(&app, Topic::Locale, cx, |_, _| {}),
-            ui::observe(&app, Topic::Settings, cx, |_, _| {}),
+            ui::observe_in(&app, Topic::Locale, window, cx, Self::sync_source),
+            ui::observe_in(&app, Topic::Settings, window, cx, Self::sync_source),
+            ui::observe_in(&app, Topic::Portfolio, window, cx, Self::sync_source),
         ];
-        Self { app, error: None, _observers: observers }
+        Self {
+            app,
+            source,
+            choices,
+            error: None,
+            _subscription: subscription,
+            _observers: observers,
+        }
+    }
+
+    fn sync_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (choices, selected) = bar_choices(&self.app);
+        if choices != self.choices {
+            self.source.update(cx, |select, cx| select.set_items(choices.clone(), window, cx));
+            self.choices = choices;
+        }
+        if self.source.read(cx).selected_value() != Some(&selected) {
+            self.source.update(cx, |select, cx| select.set_selected_value(&selected, window, cx));
+        }
     }
 
     fn set(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
@@ -42,6 +143,18 @@ impl Render for DisplaySection {
         let settings = api::get_settings(&self.app);
         let p = Palette::current(&self.app, cx);
         let this = cx.entity().downgrade();
+
+        let label = t!("settings.display.source");
+        let source = parts::picker_row(
+            label,
+            ui::tabular(
+                Select::new(&self.source)
+                    .id("bar-source")
+                    .accessibility_label(label)
+                    .w(px(244.))
+                    .menu_width(px(304.)),
+            ),
+        );
 
         let currency = {
             let this = this.clone();
@@ -104,22 +217,20 @@ impl Render for DisplaySection {
 
         let divider = |row| div().border_t_1().border_color(p.border).child(row);
         let mut group = parts::group(&self.app, cx)
-            .child(currency)
+            .child(source)
             .child(divider(symbol))
             .child(divider(change))
-            .child(divider(colors));
+            .child(divider(colors))
+            .child(divider(currency));
         if let Some(error) = &self.error {
             group = group
                 .child(div().px_3().pb_2().child(parts::problem("display-problem", error.clone())));
         }
-        parts::section(t!("settings.display.title"), &self.app, cx).child(group)
+        group
     }
 }
 
-/// Images of the Display section alone and inside the settings window, for
-/// the offscreen renderer: two setting combinations and a refused save, in
-/// both themes and both checked languages. `render` draws and saves one
-/// frame.
+/// The bar settings with reversed colors and a failed save.
 #[cfg(all(target_os = "macos", feature = "test-support"))]
 pub fn samples(
     cx: &mut gpui_kit::HeadlessAppContext,
@@ -127,148 +238,37 @@ pub fn samples(
     render: &dyn Fn(&mut gpui_kit::HeadlessAppContext, gpui_kit::AnyWindowHandle, &str),
 ) {
     use crate::i18n::Locale;
-    use gpui_kit::{
-        AppContext, Bounds, Entity, IntoElement, ParentElement, Render, Styled, Window,
-        WindowBounds, WindowOptions, div, px, size,
-    };
-
-    struct Stage {
-        app: App,
-        section: Entity<DisplaySection>,
-    }
-    impl Render for Stage {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let p = Palette::current(&self.app, cx);
-            div()
-                .size_full()
-                .bg(p.background)
-                .p_5()
-                .text_color(p.foreground)
-                .child(self.section.clone())
-        }
-    }
-    struct SettingsWindow {
-        app: App,
-        view: Entity<super::SettingsView>,
-    }
-    impl Render for SettingsWindow {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .bg(Palette::current(&self.app, cx).background)
-                .child(self.view.clone())
-        }
-    }
-
-    let stage_window = |cx: &mut gpui_kit::HeadlessAppContext| {
-        let handle = app.clone();
-        let mut section = None;
-        let window = cx.update(|cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Default::default(),
-                    size: size(px(460.), px(640.)),
-                })),
-                focus: false,
-                show: false,
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| DisplaySection::new(handle.clone(), window, cx));
-                section = Some(view.clone());
-                cx.new(|_| Stage { app: handle.clone(), section: view })
-            })
-            .unwrap()
-            .0
-        });
-        (window, section.unwrap())
-    };
-    // Taller than the real window only so the section, last but one in the
-    // scroll area, is in the picture at the real 460-pixel width.
-    let settings_window = |cx: &mut gpui_kit::HeadlessAppContext| {
-        let handle = app.clone();
-        let mut section = None;
-        let window = cx.update(|cx| {
-            let mut options = crate::window::window_options(
-                cx,
-                crate::window::Kind::Settings,
-                t!("window.settings").to_owned(),
-            );
-            options.window_bounds = Some(WindowBounds::Windowed(Bounds {
-                origin: Default::default(),
-                size: size(px(460.), px(1800.)),
-            }));
-            options.focus = false;
-            options.show = false;
-            let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| super::SettingsView::new(handle.clone(), window, cx));
-                section = Some(view.read(cx).display());
-                cx.new(|_| SettingsWindow { app: handle.clone(), view })
-            })
-            .unwrap();
-            window
-        });
-        (window, section.unwrap())
-    };
 
     let original = api::get_settings(app);
-    let (stage, stage_section) = stage_window(cx);
-    let (window, window_section) = settings_window(cx);
-    let sections = [&stage_section, &window_section];
-    let set = |cx: &mut gpui_kit::HeadlessAppContext,
-               symbol: bool,
-               change: bool,
-               scheme: ColorScheme,
-               problem: Option<&str>| {
-        {
-            let mut model = app.shared().model();
-            model.settings.show_symbol = symbol;
-            model.settings.show_change = change;
-            model.settings.color_scheme = scheme;
-        }
-        app.notify(Topic::Settings);
-        cx.run_until_parked();
-        for section in sections {
-            section.update(cx, |section, cx| {
-                section.error = problem.map(str::to_owned);
-                cx.notify();
-            });
-        }
-        cx.run_until_parked();
-    };
-
-    let states = [
-        ("default", true, false, ColorScheme::GreenUp, None),
-        ("reversed", false, true, ColorScheme::RedUp, None),
-        (
-            "problem",
-            true,
-            true,
-            ColorScheme::RedUp,
-            Some("Couldn't save settings: Permission denied (os error 13)"),
-        ),
-    ];
-    for (tag, locale) in [("en", Locale::En), ("ja", Locale::Ja)] {
-        cx.update(|_| crate::i18n::set(locale));
-        app.notify(Topic::Locale);
-        cx.run_until_parked();
-        for (name, symbol, change, scheme, problem) in states {
-            set(cx, symbol, change, scheme, problem);
-            for (theme, dark) in [("light", false), ("dark", true)] {
-                cx.update(|cx| ui::theme::apply(app, dark, cx));
-                render(cx, stage, &format!("display-{name}-{theme}-{tag}"));
-                render(cx, window, &format!("settings-display-{name}-{theme}-{tag}"));
-            }
-        }
-    }
+    let (window, view) = super::samples::open(cx, app, 680., 480.);
+    super::samples::navigate(cx, window, &view, super::Page::MenuBar);
+    let section = cx.update(|cx| view.read(cx).display.clone());
     {
         let mut model = app.shared().model();
-        model.settings = original;
+        model.settings.show_symbol = false;
+        model.settings.show_change = true;
+        model.settings.color_scheme = ColorScheme::RedUp;
     }
     app.notify(Topic::Settings);
-    cx.update(|_| crate::i18n::set(Locale::En));
-    app.notify(Topic::Locale);
     cx.run_until_parked();
+    for (tag, locale) in [("en", Locale::En), ("zh-CN", Locale::ZhCn), ("ja", Locale::Ja)] {
+        super::samples::locale(cx, app, locale);
+        section.update(cx, |section, cx| {
+            section.error = Some(t!("settings.display.currencyUnavailable").into());
+            cx.notify();
+        });
+        super::samples::themes(
+            cx,
+            app,
+            window,
+            &format!("settings-menu-bar-problem-{tag}"),
+            render,
+        );
+    }
+    app.shared().model().settings = original;
+    app.notify(Topic::Settings);
+    super::samples::locale(cx, app, Locale::En);
+    cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
 }
 
 #[cfg(test)]

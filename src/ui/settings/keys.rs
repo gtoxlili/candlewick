@@ -11,10 +11,10 @@ use crate::{
     ui,
 };
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, Task, Window,
+    AppContext as _, Context, Div, Entity, Focusable as _, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, Task, Window,
     component::input::{InputEvent, InputState},
-    div, px,
+    div,
 };
 
 /// Which part of an API key an input edits.
@@ -93,8 +93,6 @@ pub struct ApiKeysSection {
     save_task: Option<Task<()>>,
     /// Why the exchange refused a key, or could not remove it.
     key_problem: Option<(ProviderId, SharedString)>,
-    /// Why the holdings switch or window could not be saved or opened.
-    holdings_problem: Option<SharedString>,
     _observers: Vec<Task<()>>,
 }
 
@@ -116,7 +114,6 @@ impl ApiKeysSection {
             saving: false,
             save_task: None,
             key_problem: None,
-            holdings_problem: None,
             _observers: observers,
         }
     }
@@ -142,6 +139,9 @@ impl ApiKeysSection {
                 (field.part, input)
             })
             .collect();
+        if let Some((_, input)) = self.inputs.first() {
+            input.read(cx).focus_handle(cx).focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -192,14 +192,6 @@ impl ApiKeysSection {
                 cx.notify();
             });
         }));
-    }
-
-    fn set_holdings_in_bar(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.holdings_problem =
-            parts::update_settings(&self.app, |settings| settings.holdings_in_bar = on)
-                .err()
-                .map(SharedString::from);
-        cx.notify();
     }
 
     /// One exchange's row: its name and masked key, and its editor.
@@ -262,83 +254,6 @@ impl ApiKeysSection {
         .render(&self.app, cx)
     }
 
-    /// The show-total switch, with its explanatory line under the row so the
-    /// line has the full width in every language.
-    fn holdings_row(&self, checked: bool, cx: &mut Context<Self>) -> Div {
-        use gpui_kit::component::switch::Switch;
-        let p = crate::ui::theme::Palette::current(&self.app, cx);
-        let weak = cx.entity().downgrade();
-        let label = t!("settings.holdings.inBar");
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_3()
-            .py_2()
-            .min_h(px(40.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(label))
-                    .child(
-                        Switch::new("holdings-in-bar")
-                            .accessibility_label(label)
-                            .checked(checked)
-                            .on_change(move |on, _, cx| {
-                                let _ =
-                                    weak.update(cx, |this, cx| this.set_holdings_in_bar(*on, cx));
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(t!("settings.holdings.inBarDetail")),
-            )
-    }
-
-    /// The row that opens the holdings window.
-    fn open_row(&self, cx: &mut Context<Self>) -> Div {
-        use gpui_kit::component::{button::Button, button::ButtonVariants as _};
-        let app = self.app.clone();
-        let weak = cx.entity().downgrade();
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .px_3()
-            .py_2()
-            .min_h(px(40.))
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(t!("settings.holdings.window")),
-            )
-            .child(
-                Button::new("open-holdings").label(t!("settings.holdings.open")).ghost().on_click(
-                    move |_, _, cx| {
-                        if let Err(error) =
-                            crate::window::show(&app, crate::window::Route::Portfolio)
-                        {
-                            let _ = weak.update(cx, |this, cx| {
-                                this.holdings_problem = Some(error.to_string().into());
-                                cx.notify();
-                            });
-                        }
-                    },
-                ),
-            )
-    }
-
     /// Put the section into a given editing, busy and problem state; for
     /// offscreen renders.
     #[cfg(all(target_os = "macos", feature = "test-support"))]
@@ -352,6 +267,17 @@ impl ApiKeysSection {
     ) {
         if let Some(exchange) = editing {
             self.begin_edit(exchange, window, cx);
+            if saving || problem.is_some() {
+                for (part, state) in &self.inputs {
+                    let value = match part {
+                        KeyPart::Key => "example-key",
+                        KeyPart::Secret | KeyPart::Passphrase => "fixture-secret",
+                    };
+                    state.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+            }
+        } else {
+            self.cancel_edit(cx);
         }
         self.saving = saving;
         self.key_problem = problem.map(|message| (editing.unwrap_or(ProviderId::Binance), message));
@@ -362,22 +288,17 @@ impl ApiKeysSection {
 impl Render for ApiKeysSection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let locale = api::get_locale();
-        let settings = api::get_settings(&self.app);
-        let configured = self.keys.iter().any(|entry| entry.key.is_some());
+        let p = crate::ui::theme::Palette::current(&self.app, cx);
         let mut group = parts::group(&self.app, cx);
         let entries: Vec<(ProviderId, Option<String>)> =
             self.keys.iter().map(|entry| (entry.exchange, entry.key.clone())).collect();
-        for (exchange, saved) in entries {
-            group = group.child(self.exchange_field(exchange, saved, locale, cx));
+        for (index, (exchange, saved)) in entries.into_iter().enumerate() {
+            let mut row = div();
+            if index > 0 {
+                row = row.border_t_1().border_color(p.border);
+            }
+            group = group.child(row.child(self.exchange_field(exchange, saved, locale, cx)));
         }
-        if configured || self.app.shared().model().has_holdings() {
-            group = group.child(self.holdings_row(settings.holdings_in_bar, cx));
-        }
-        group = group.child(self.open_row(cx));
-        if let Some(error) = self.holdings_problem.clone() {
-            group = group.child(parts::problem("holdings-problem", error));
-        }
-        let p = crate::ui::theme::Palette::current(&self.app, cx);
         parts::section(t!("settings.holdings.title"), &self.app, cx).child(group).child(
             div()
                 .flex()
@@ -385,16 +306,10 @@ impl Render for ApiKeysSection {
                 .px_1()
                 .text_xs()
                 .text_color(p.muted)
-                .child(footnote_line(t!("settings.holdings.footnote")))
-                .child(footnote_line(t!("settings.holdings.footnoteKeys"))),
+                .child(t!("settings.holdings.footnote"))
+                .child(t!("settings.holdings.footnoteKeys")),
         )
     }
-}
-
-/// One deliberate line of the footnote: it must not wrap when the window is
-/// as narrow as it gets.
-fn footnote_line(text: &'static str) -> Div {
-    div().whitespace_nowrap().overflow_hidden().child(text)
 }
 
 #[cfg(test)]

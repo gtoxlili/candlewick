@@ -1,6 +1,6 @@
-//! The General group's rows and the settings footer.
+//! General preferences and update status.
 
-use super::parts;
+use super::{language::LanguageRow, parts};
 use crate::{
     agent::AgentStatus,
     api,
@@ -11,18 +11,18 @@ use crate::{
     update::{UpdateState, UpdateView},
 };
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, Render, SharedString, Styled, Task, Window,
+    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
+    Styled, Task, Window,
     component::{
         Sizable as _, button::Button, button::ButtonVariants as _, spinner::Spinner, switch::Switch,
     },
     div, px,
 };
 
-/// The General group's rows under the language: opening at login, automatic
-/// updates, and agent access with the line about who can read the app's
-/// data.
-pub struct AgentNote {
+pub struct GeneralPage {
     app: App,
+    language: Entity<LanguageRow>,
+    update: Entity<UpdateRow>,
     /// The login item as the system reports it, or as just asked for while
     /// the call that changes it runs.
     login_item: bool,
@@ -37,8 +37,8 @@ pub struct AgentNote {
     _observers: Vec<Task<()>>,
 }
 
-impl AgentNote {
-    pub fn new(app: App, _: &mut Window, cx: &mut Context<Self>) -> Self {
+impl GeneralPage {
+    pub fn new(app: App, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let login_item = api::get_login_item();
         let observers = vec![
             ui::observe(&app, Topic::Locale, cx, |_, _| {}),
@@ -46,6 +46,8 @@ impl AgentNote {
             ui::observe(&app, Topic::Settings, cx, |_, _| {}),
         ];
         Self {
+            language: cx.new(|cx| LanguageRow::new(app.clone(), window, cx)),
+            update: cx.new(|cx| UpdateRow::new(app.clone(), window, cx)),
             app,
             login_item,
             login_busy: false,
@@ -97,7 +99,7 @@ impl AgentNote {
     }
 }
 
-impl Render for AgentNote {
+impl Render for GeneralPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = api::get_settings(&self.app);
         let p = Palette::current(&self.app, cx);
@@ -158,21 +160,28 @@ impl Render for AgentNote {
                         .justify_between()
                         .gap_4()
                         .min_h(px(24.))
-                        .child(div().min_w_0().whitespace_nowrap().overflow_hidden().child(label))
+                        .child(label)
                         .child(switch),
                 )
                 .children(agents)
         };
 
-        let divider = |row: AnyElement| {
-            div().border_t_1().border_color(p.border).child(row).into_any_element()
-        };
+        let divider = |row: AnyElement| div().border_t_1().border_color(p.border).child(row);
         let mut rows = div()
             .flex()
             .flex_col()
-            .child(divider(login.into_any_element()))
-            .child(divider(auto_update.into_any_element()))
-            .child(divider(access.into_any_element()));
+            .gap_4()
+            .child(
+                parts::group(&self.app, cx)
+                    .child(self.language.clone())
+                    .child(divider(login.into_any_element())),
+            )
+            .child(
+                parts::group(&self.app, cx)
+                    .child(auto_update)
+                    .child(divider(self.update.clone().into_any_element())),
+            )
+            .child(parts::group(&self.app, cx).child(access));
         if let Some(error) = &self.error {
             rows = rows
                 .child(div().px_3().pb_2().child(parts::problem("general-problem", error.clone())));
@@ -194,13 +203,7 @@ fn agent_note(status: &AgentStatus, p: &Palette) -> AnyElement {
             p.muted,
         ),
     };
-    div()
-        .text_xs()
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .text_color(color)
-        .child(text)
-        .into_any_element()
+    div().text_xs().text_color(color).child(text).into_any_element()
 }
 
 /// The agents with the skill as one phrase: "Claude Code, Codex, and
@@ -221,11 +224,8 @@ fn agent_list(agents: &[&'static str], locale: Locale) -> String {
     }
 }
 
-/// The footer under the scroll area: the running version, the update state
-/// as the button that acts on it, and the line that explains the state. The
-/// line keeps its height whether or not it has something to say, so the
-/// footer never moves.
-pub struct AppFooter {
+/// Running version, update status and its available action.
+struct UpdateRow {
     app: App,
     /// The update view the offscreen renderer shows instead of the app's.
     #[cfg(all(target_os = "macos", feature = "test-support"))]
@@ -233,7 +233,7 @@ pub struct AppFooter {
     _observers: Vec<Task<()>>,
 }
 
-impl AppFooter {
+impl UpdateRow {
     pub fn new(app: App, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let observers = vec![
             ui::observe(&app, Topic::Update, cx, |_, _| {}),
@@ -256,7 +256,7 @@ impl AppFooter {
     }
 }
 
-impl Render for AppFooter {
+impl Render for UpdateRow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(&self.app, cx);
         let view = self.view();
@@ -300,10 +300,12 @@ impl Render for AppFooter {
         div()
             .flex()
             .flex_col()
-            .text_size(px(FOOTER_TEXT))
+            .px_3()
+            .py_2()
+            .gap_1()
             .child(
                 div()
-                    .h(px(FOOTER_ROW))
+                    .min_h(px(24.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -312,20 +314,17 @@ impl Render for AppFooter {
                         div()
                             .flex()
                             .items_baseline()
-                            .gap_1()
-                            .whitespace_nowrap()
-                            .child("Candlewick")
+                            .gap_2()
+                            .child(t!("settings.update.version"))
                             .child(version),
                     )
                     .child(div().flex_shrink_0().child(action)),
             )
-            .children(note.map(|note| {
-                div().pb_2().whitespace_nowrap().overflow_hidden().text_color(p.muted).child(note)
-            }))
+            .children(note.map(|note| ui::tabular(div()).text_xs().text_color(p.muted).child(note)))
     }
 }
 
-/// The footer's one action: a ready update restarts into it, anything else
+/// The update action: a ready update restarts into it, anything else
 /// checks. The outcome arrives as `Topic::Update`.
 fn act(app: &App, state: &UpdateState) {
     if matches!(state, UpdateState::Ready { .. }) {
@@ -335,12 +334,7 @@ fn act(app: &App, state: &UpdateState) {
     }
 }
 
-/// The footer's single row, a line under which the border makes 32px; the
-/// small type of a status line (12px on Windows, as there).
-const FOOTER_ROW: f32 = 31.;
-const FOOTER_TEXT: f32 = if cfg!(target_os = "windows") { 12. } else { 11. };
-
-/// What the footer's button says for each update state.
+/// What the update button says for each update state.
 fn update_label(state: &UpdateState) -> SharedString {
     match state {
         UpdateState::Disabled => t!("settings.update.unavailable").into(),
@@ -355,7 +349,7 @@ fn update_label(state: &UpdateState) -> SharedString {
     }
 }
 
-/// What the footer says about the update state, under the version line, for
+/// What the row says about the update state, under the version line, for
 /// the states whose button cannot say it all: which release is on its way,
 /// why a check failed, or that this copy never updates itself. Up to date,
 /// checking and restarting are their button's own words, and say nothing
@@ -375,7 +369,7 @@ fn update_note(state: &UpdateState) -> Option<String> {
     }
 }
 
-/// Every state the footer draws, with the name its sample images use.
+/// Every state the row draws, with the name its sample images use.
 #[cfg(any(test, all(target_os = "macos", feature = "test-support")))]
 fn update_states() -> Vec<(&'static str, UpdateState)> {
     use UpdateState::*;
@@ -392,157 +386,50 @@ fn update_states() -> Vec<(&'static str, UpdateState)> {
     ]
 }
 
-/// Images of the settings window with every update state, and of the
-/// General group with the agent note, for the offscreen renderer. `render`
-/// draws and saves one frame.
+/// Update states and the longest assistant status in the real General page.
 #[cfg(all(target_os = "macos", feature = "test-support"))]
 pub fn samples(
     cx: &mut gpui_kit::HeadlessAppContext,
     app: &App,
     render: &dyn Fn(&mut gpui_kit::HeadlessAppContext, gpui_kit::AnyWindowHandle, &str),
 ) {
-    use gpui_kit::{AppContext, Bounds, Entity, WindowBounds, WindowOptions, size};
-    use std::{cell::RefCell, rc::Rc};
-
-    let original = crate::i18n::current();
-
-    struct SettingsWindow {
-        app: App,
-        view: Entity<super::SettingsView>,
-    }
-    impl Render for SettingsWindow {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .bg(Palette::current(&self.app, cx).background)
-                .child(self.view.clone())
-        }
-    }
-    struct GeneralGroup {
-        app: App,
-        note: Entity<AgentNote>,
-    }
-    impl Render for GeneralGroup {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let p = Palette::current(&self.app, cx);
-            div().size_full().bg(p.background).p_5().text_color(p.foreground).child(
-                parts::section(t!("settings.general.title"), &self.app, cx)
-                    .child(parts::group(&self.app, cx).child(self.note.clone())),
-            )
-        }
-    }
-
-    let settings_window = |cx: &mut gpui_kit::HeadlessAppContext| {
-        let app = app.clone();
-        let created: Rc<RefCell<Option<Entity<super::SettingsView>>>> = Rc::new(RefCell::new(None));
-        let slot = created.clone();
-        let window = cx.update(|cx| {
-            let mut options = crate::window::window_options(
-                cx,
-                crate::window::Kind::Settings,
-                t!("window.settings").to_owned(),
-            );
-            options.focus = false;
-            options.show = false;
-            gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| super::SettingsView::new(app.clone(), window, cx));
-                *slot.borrow_mut() = Some(view.clone());
-                cx.new(|_| SettingsWindow { app: app.clone(), view })
-            })
-            .unwrap()
-            .0
-        });
-        (window, created.borrow_mut().take().unwrap())
-    };
-    let row_window = |cx: &mut gpui_kit::HeadlessAppContext| {
-        let app = app.clone();
-        let created: Rc<RefCell<Option<Entity<AgentNote>>>> = Rc::new(RefCell::new(None));
-        let slot = created.clone();
-        let window = cx.update(|cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Default::default(),
-                    size: size(px(460.), px(300.)),
-                })),
-                focus: false,
-                show: false,
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                let note = cx.new(|cx| AgentNote::new(app.clone(), window, cx));
-                *slot.borrow_mut() = Some(note.clone());
-                cx.new(|_| GeneralGroup { app: app.clone(), note })
-            })
-            .unwrap()
-            .0
-        });
-        (window, created.borrow_mut().take().unwrap())
-    };
-    let show =
-        |cx: &mut gpui_kit::HeadlessAppContext, window: gpui_kit::AnyWindowHandle, name: &str| {
-            for (theme, dark) in [("light", false), ("dark", true)] {
-                cx.update(|cx| ui::theme::apply(app, dark, cx));
-                render(cx, window, &format!("{name}-{theme}"));
-            }
-        };
-    let locale = |cx: &mut gpui_kit::HeadlessAppContext, locale: Locale| {
-        cx.update(|_| crate::i18n::set(locale));
-        app.notify(Topic::Locale);
-        cx.run_until_parked();
-    };
-
-    let (window, view) = settings_window(cx);
-    let version = env!("CARGO_PKG_VERSION").to_owned();
-    for (tag, tag_locale) in [("en", Locale::En), ("ja", Locale::Ja)] {
-        locale(cx, tag_locale);
-        for (name, state) in update_states() {
-            view.update(cx, |view, cx| {
-                view.footer.update(cx, |footer, cx| {
-                    footer.preview =
-                        Some(UpdateView { current: version.clone(), state: state.clone() });
-                    cx.notify();
-                });
+    let original = app.shared().model().settings.agent_access;
+    app.shared().model().settings.agent_access = true;
+    let (window, view) = super::samples::open(cx, app, 680., 480.);
+    let (general, update) = cx.update(|cx| {
+        let general = view.read(cx).general.clone();
+        (general.clone(), general.read(cx).update.clone())
+    });
+    cx.update(|cx| {
+        general.update(cx, |general, cx| {
+            general.status = Some(AgentStatus {
+                on: true,
+                agents: vec!["Claude Code", "Codex", "OpenCode"],
+                error: None,
             });
-            show(cx, window, &format!("settings-update-{name}-{tag}"));
-        }
-    }
-    view.update(cx, |view, cx| {
-        view.footer.update(cx, |footer, cx| {
-            footer.preview = None;
             cx.notify();
         });
     });
-
-    // The agent note says who has the skill; its longest line fills the row.
-    app.shared().model().settings.agent_access = true;
-    let (window, note) = row_window(cx);
-    let installed =
-        AgentStatus { on: true, agents: vec!["Claude Code", "Codex", "OpenCode"], error: None };
-    let failed = AgentStatus {
-        on: true,
-        agents: Vec::new(),
-        error: Some("The operation couldn't be completed. (SMAppService error 1.)".to_owned()),
-    };
-    let unsaved = "Couldn't save settings: Permission denied (os error 13)".to_owned();
-    for (tag, tag_locale) in [("en", Locale::En), ("ja", Locale::Ja)] {
-        locale(cx, tag_locale);
-        for (name, status, error) in [
-            ("agents", &installed, None),
-            ("failed", &failed, None),
-            ("problem", &installed, Some(unsaved.clone())),
-        ] {
-            note.update(cx, |note, cx| {
-                note.status = Some(status.clone());
-                note.error = error.clone();
+    for (tag, locale) in [("en", Locale::En), ("zh-CN", Locale::ZhCn), ("ja", Locale::Ja)] {
+        super::samples::locale(cx, app, locale);
+        for (name, state) in update_states() {
+            update.update(cx, |update, cx| {
+                update.preview =
+                    Some(UpdateView { current: env!("CARGO_PKG_VERSION").into(), state });
                 cx.notify();
             });
-            show(cx, window, &format!("settings-general-{name}-{tag}"));
+            super::samples::themes(
+                cx,
+                app,
+                window,
+                &format!("settings-update-{name}-{tag}"),
+                render,
+            );
         }
     }
-    app.shared().model().settings.agent_access = false;
-    cx.update(|_| crate::i18n::set(original));
-    app.notify(Topic::Locale);
-    cx.run_until_parked();
+    app.shared().model().settings.agent_access = original;
+    super::samples::locale(cx, app, Locale::En);
+    cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
 }
 
 #[cfg(test)]

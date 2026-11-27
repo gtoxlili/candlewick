@@ -10,8 +10,8 @@ use crate::{
     ui::{self, theme::Palette},
 };
 use gpui_kit::{
-    AppContext as _, Context, Div, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, Task, Window,
+    AppContext as _, Context, Div, Entity, Focusable as _, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, Task, Window,
     component::{
         Sizable, Size,
         input::{InputEvent, InputState},
@@ -139,7 +139,7 @@ impl CoinGeckoSection {
         let remove = edit.clone();
         CredentialField {
             id: "coingecko-key",
-            label: t!("settings.onchain.key").into(),
+            label: t!("settings.onchain.field").into(),
             saved: self.view.key.clone().map(Into::into),
             editing: self.editing,
             busy: self.busy,
@@ -148,10 +148,14 @@ impl CoinGeckoSection {
                 state: self.key.clone(),
             }],
             error: None,
-            link: None,
-            on_edit: Box::new(move |_, cx| {
+            link: Some(parts::CredentialLink {
+                label: t!("settings.onchain.getKey").into(),
+                url: DASHBOARD.to_owned(),
+            }),
+            on_edit: Box::new(move |window, cx| {
                 let _ = edit.update(cx, |this, cx| {
                     this.editing = true;
+                    this.key.read(cx).focus_handle(cx).focus(window, cx);
                     cx.notify();
                 });
             }),
@@ -217,23 +221,11 @@ impl Render for CoinGeckoSection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(&self.app, cx);
         let configured = !self.editing && self.view.key.is_some();
-        let group = parts::group(&self.app, cx);
-        let group = if configured {
-            group.child(self.credential(cx).render(&self.app, cx)).child(self.status(p, cx))
-        } else {
-            group
-                .child(
-                    div().px_3().pt_2().child(
-                        Link::new("coingecko-get-key")
-                            .href(DASHBOARD)
-                            .text_xs()
-                            .text_color(p.muted)
-                            .whitespace_nowrap()
-                            .child(t!("settings.onchain.getKey")),
-                    ),
-                )
-                .child(self.credential(cx).render(&self.app, cx))
-        };
+        let mut group =
+            parts::group(&self.app, cx).child(self.credential(cx).render(&self.app, cx));
+        if configured {
+            group = group.child(self.status(p, cx));
+        }
         let mut section = parts::section(t!("settings.onchain.title"), &self.app, cx).child(group);
         if let Some(error) = self.error.clone() {
             section = section.child(parts::problem("coingecko-error", error));
@@ -247,18 +239,8 @@ impl Render for CoinGeckoSection {
                     .gap_1()
                     .text_xs()
                     .text_color(p.muted)
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(t!("settings.onchain.footnote")),
-                    )
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .child(t!("settings.onchain.footnote2")),
-                    ),
+                    .child(t!("settings.onchain.footnote"))
+                    .child(t!("settings.onchain.footnote2")),
             );
         }
         section

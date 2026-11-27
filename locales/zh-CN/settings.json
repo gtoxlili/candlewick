@@ -6,43 +6,27 @@
     "add": "添加",
     "remove": "移除",
     "watchlist": {
-      "title": "自选",
-      "footnote": "点菜单栏菜单里的名称，可打开行情图。",
-      "footnote_windows": "点任务栏菜单里的名称，可打开行情图。",
-      "empty": "还没有自选，在上方搜索并添加",
-      "bar": "菜单栏",
-      "bar_windows": "任务栏",
-      "moveUp": "上移",
-      "moveDown": "下移",
-      "remove": "删除 %{name}",
-      "full": "最多 %{max} 个",
-      "search": "搜索币种、股票或链上代币，如 SOL、AAPL、茅台、WIF",
       "searching": "正在搜索…",
       "noResults": "没有找到",
-      "added": "已添加",
       "manual": "手动添加",
       "liquidity": "流动性 %{value}"
     },
     "crypto": {
-      "title": "加密货币",
       "footnote": "切换后，原交易所的币对会从自选中移除。",
-      "exchange": "交易所"
+      "exchange": "加密货币交易所",
+      "page": "行情数据"
     },
     "holdings": {
-      "title": "持仓",
+      "title": "持仓同步",
       "notSet": "未填写",
       "apiKey": "API Key",
       "apiSecret": "API Secret",
       "secretKey": "Secret Key",
       "passphrase": "Passphrase",
       "create": "在%{exchange}创建 API Key",
-      "inBar": "菜单栏显示总资产",
-      "inBar_windows": "任务栏显示总资产",
-      "inBarDetail": "代替自选的价格；也可在自选里重新置顶一个。",
-      "window": "持仓窗口",
-      "open": "打开",
-      "footnote": "只用于读取持仓，不会下单。",
-      "footnoteKeys": "Key 只保存在本机。"
+      "footnote": "请使用仅具备读取权限的 API 密钥。",
+      "footnoteKeys": "Key 只保存在本机。",
+      "page": "账户"
     },
     "stocks": {
       "footnote": "填写后可添加美股、港股和 A 股。",
@@ -77,11 +61,10 @@
       "groupsOne": "%{count} 个分组"
     },
     "onchain": {
-      "title": "链上数据",
+      "title": "CoinGecko",
       "footnote": "可选。链上 K 线和成交走你自己的 CoinGecko 额度。",
       "footnote2": "付费套餐刷新更快。",
-      "getKey": "到 CoinGecko 开发者后台获取 Key",
-      "key": "CoinGecko API Key",
+      "getKey": "获取 CoinGecko API Key",
       "field": "API Key",
       "checking": "正在验证 Key…",
       "check": "重新验证",
@@ -96,12 +79,15 @@
     "display": {
       "currencyUnavailable": "暂时无法切换货币，请稍后再试。",
       "currency": "资产计价货币",
-      "title": "显示",
-      "showSymbol": "菜单栏显示名称",
-      "showSymbol_windows": "任务栏显示名称",
-      "showChange": "菜单栏显示涨跌幅",
-      "showChange_windows": "任务栏显示涨跌幅",
-      "redUp": "红涨绿跌"
+      "title": "菜单栏",
+      "showSymbol": "显示名称",
+      "showChange": "显示涨跌幅",
+      "redUp": "红涨绿跌",
+      "title_windows": "任务栏",
+      "source": "菜单栏显示",
+      "source_windows": "任务栏显示",
+      "none": "不显示行情",
+      "totalHoldings": "总资产"
     },
     "general": {
       "title": "通用",
@@ -110,7 +96,7 @@
       "loginItem": "登录时启动",
       "loginItem_windows": "开机时启动",
       "autoUpdate": "自动更新",
-      "agentAccess": "AI 助手接入",
+      "agentAccess": "AI 助手访问",
       "agentsCanRead": "%{agents} 可以读取行情并维护登记持仓",
       "noAgents": "没有找到 Claude Code、Codex 或 OpenCode",
       "english": "English",
@@ -133,7 +119,8 @@
       "noteUnreachable": "暂时无法检查更新，请稍后重试",
       "noteDownloading": "正在下载 %{version}…",
       "noteReady": "%{version} 已下载，重新启动后生效",
-      "noteFailed": "%{version} 更新失败，请重试"
+      "noteFailed": "%{version} 更新失败，请重试",
+      "version": "版本"
     }
   }
 }

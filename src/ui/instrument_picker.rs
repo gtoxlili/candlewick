@@ -1,4 +1,4 @@
-//! One instrument picker for self-selected watchlists and registered holdings.
+//! Instrument picker for registered holdings.
 //! Owns debouncing, cancellation, stale-result rejection and keyboard selection.
 
 use crate::{
@@ -21,9 +21,9 @@ use gpui_kit::{
     },
     div, px,
 };
-use std::{collections::HashSet, time::Duration};
+use std::time::Duration;
 
-pub struct Selected(pub Instrument);
+pub struct Selected;
 
 #[derive(Default)]
 struct SearchGeneration(u64);
@@ -50,8 +50,6 @@ pub struct InstrumentPicker {
     input: Entity<InputState>,
     query: String,
     selected: Option<Instrument>,
-    existing: HashSet<String>,
-    disabled: bool,
     results: Option<Search>,
     loading: bool,
     active: Option<usize>,
@@ -108,8 +106,6 @@ impl InstrumentPicker {
             input,
             query: String::new(),
             selected: None,
-            existing: HashSet::new(),
-            disabled: false,
             results: None,
             loading: false,
             active: None,
@@ -122,20 +118,6 @@ impl InstrumentPicker {
 
     pub fn selection(&self) -> Option<&Instrument> {
         self.selected.as_ref()
-    }
-
-    pub fn configure(
-        &mut self,
-        existing: impl Iterator<Item = String>,
-        disabled: bool,
-        placeholder: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.existing = existing.collect();
-        self.disabled = disabled;
-        self.input.update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
-        cx.notify();
     }
 
     pub fn set_selection(
@@ -160,7 +142,7 @@ impl InstrumentPicker {
         self.search_task = None;
         self.results = None;
         self.active = None;
-        self.loading = !self.disabled && !self.query.trim().is_empty();
+        self.loading = !self.query.trim().is_empty();
         if !self.loading {
             cx.notify();
             return;
@@ -189,21 +171,12 @@ impl InstrumentPicker {
     }
 
     fn choose(&mut self, instrument: Instrument, window: &mut Window, cx: &mut Context<Self>) {
-        if self.disabled || self.existing.contains(&instrument.id()) {
-            return;
-        }
-        self.set_selection(Some(instrument.clone()), window, cx);
-        cx.emit(Selected(instrument));
+        self.set_selection(Some(instrument), window, cx);
+        cx.emit(Selected);
     }
 
     fn active(&self) -> Option<usize> {
-        self.active.or_else(|| {
-            self.results
-                .as_ref()?
-                .candidates
-                .iter()
-                .position(|candidate| !self.existing.contains(&candidate.instrument.id()))
-        })
+        self.active.or_else(|| self.results.as_ref()?.candidates.first().map(|_| 0))
     }
 
     fn key(&mut self, event: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,27 +202,19 @@ impl InstrumentPicker {
                 }
             }
             "down" | "up" => {
-                let indices: Vec<_> = self
+                let Some(last) = self
                     .results
                     .as_ref()
-                    .into_iter()
-                    .flat_map(|results| results.candidates.iter().enumerate())
-                    .filter(|(_, candidate)| !self.existing.contains(&candidate.instrument.id()))
-                    .map(|(index, _)| index)
-                    .collect();
-                if indices.is_empty() {
+                    .and_then(|results| results.candidates.len().checked_sub(1))
+                else {
                     return;
-                }
-                let at = self
-                    .active()
-                    .and_then(|active| indices.iter().position(|index| *index == active))
-                    .unwrap_or(0);
-                let next = if event.keystroke.key == "down" {
-                    (at + 1).min(indices.len() - 1)
+                };
+                let at = self.active.unwrap_or(0);
+                self.active = Some(if event.keystroke.key == "down" {
+                    (at + 1).min(last)
                 } else {
                     at.saturating_sub(1)
-                };
-                self.active = Some(indices[next]);
+                });
                 cx.notify();
             }
             _ => return,
@@ -279,10 +244,7 @@ impl InstrumentPicker {
             for (index, candidate) in results.candidates.iter().enumerate() {
                 let item = candidate.instrument.clone();
                 let id = item.id();
-                let added = self.existing.contains(&id);
-                let detail = if added {
-                    Some(t!("settings.watchlist.added").to_owned())
-                } else if candidate.manual {
+                let detail = if candidate.manual {
                     Some(t!("settings.watchlist.manual").to_owned())
                 } else {
                     candidate.liquidity.map(|value| {
@@ -292,8 +254,7 @@ impl InstrumentPicker {
                 let (name, sub) = candidate_labels(&item);
                 list = list.child(
                     ListItem::new(SharedString::from(format!("{}-pick-{id}", self.prefix)))
-                        .selected(self.active() == Some(index) && !added)
-                        .disabled(added)
+                        .selected(self.active() == Some(index))
                         .px(px(8.))
                         .py(px(6.))
                         .rounded(px(6.))
@@ -398,7 +359,7 @@ fn candidate_labels(item: &Instrument) -> (String, String) {
 impl Render for InstrumentPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::current(&self.app, cx);
-        let open = self.selected.is_none() && !self.query.trim().is_empty() && !self.disabled;
+        let open = self.selected.is_none() && !self.query.trim().is_empty();
         let view = cx.entity();
         let dismiss = cx.entity();
         let body = Popover::new("instrument-results")
@@ -408,7 +369,7 @@ impl Render for InstrumentPicker {
             .mouse_button(gpui_kit::MouseButton::Middle)
             .overlay_closable(false)
             .track_focus(&self.input.read(cx).focus_handle(cx))
-            .trigger(Input::new(&self.input).cleanable(true).disabled(self.disabled))
+            .trigger(Input::new(&self.input).cleanable(true))
             .open(open)
             .on_open_change(move |open, window, cx| {
                 if !*open {
@@ -462,8 +423,7 @@ mod tests {
         gate.invalidate();
         assert!(!gate.accepts(second));
     }
-    // UX contract: the result row selects the source instrument and
-    // emit it to their consumer without fetching a portfolio or placing an order.
+    // The event tells the caller when the clicked instrument is ready to read.
     #[test]
     fn popover_emits_selected_instruments() {
         use crate::{
@@ -521,8 +481,8 @@ mod tests {
                         let view = cx.new(|cx| {
                             let subscription = cx.subscribe(
                                 &picker,
-                                |this: &mut Stage, _, event: &Selected, cx| {
-                                    this.selected = Some(event.0.clone());
+                                |this: &mut Stage, picker, _: &Selected, cx| {
+                                    this.selected = picker.read(cx).selection().cloned();
                                     cx.notify();
                                 },
                             );

@@ -131,9 +131,7 @@ pub fn registered_samples(
         model::Quote,
         ui,
     };
-    use gpui_kit::{
-        AppContext as _, Bounds, InputEvent as _, WindowBounds, px, size, test::TestWindowExt as _,
-    };
+    use gpui_kit::{AppContext as _, Bounds, WindowBounds, px, size, test::TestWindowExt as _};
     let instrument = |source: ProviderId, symbol: &str, name: &str| {
         let mut instrument = source.provider().bare(symbol).unwrap();
         instrument.name = Some(name.to_owned());
@@ -297,53 +295,58 @@ pub fn registered_samples(
             .unwrap();
         }
         cx.update_window(manager, |_, window, _| window.remove_window()).unwrap();
-        // The real settings window includes the watchlist and holdings access rows.
-        let mut settings = None;
-        let window = cx.update(|cx| {
-            let mut options =
-                crate::window::window_options(cx, crate::window::Kind::Settings, "Settings".into());
-            options.show = false;
-            options.focus = false;
-            gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| ui::settings::SettingsView::new(app.clone(), window, cx));
-                settings = Some(view.clone());
-                ui::testing::backdrop(view, app, cx)
-            })
-            .unwrap()
-            .0
+        // Registered holdings qualify for the same bar choice as synced accounts.
+        let (window, settings) = ui::settings::samples::open(cx, app, 680., 480.);
+        ui::settings::samples::navigate(cx, window, &settings, ui::settings::Page::MenuBar);
+        let reduce_motion = cx.update(|cx| {
+            let was_enabled = cx.reduce_motion();
+            cx.set_reduce_motion(true);
+            was_enabled
         });
-        let picker = cx.update(|cx| settings.unwrap().read(cx).instrument_picker(cx));
-        for (theme, dark) in [("light", false), ("dark", true)] {
-            cx.update(|cx| ui::theme::apply(app, dark, cx));
-            render(cx, window, &format!("settings-registered-{tag}-{theme}"));
-        }
-        ui::instrument_picker::sample_results(cx, window, &picker, "黄金", results());
-        for (theme, dark) in [("light", false), ("dark", true)] {
-            cx.update(|cx| ui::theme::apply(app, dark, cx));
-            render(cx, window, &format!("settings-search-{tag}-{theme}"));
-        }
         cx.update_window(window, |_, window, cx| {
-            picker.update(cx, |picker, cx| picker.set_selection(None, window, cx));
-            // Scroll the real surface after the search popover closes. The
-            // Scrollable wrapper's ID is a scope, not an observed test target.
             window.render_frame(cx);
-            let viewport = window.viewport_size();
-            window.dispatch_event(
-                gpui_kit::ScrollEvent {
-                    position: gpui_kit::point(viewport.width / 2., viewport.height / 2.),
-                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-3000.))),
-                    modifiers: window.modifiers(),
-                    ..Default::default()
-                }
-                .to_platform_input(),
-                cx,
-            );
+            window.click("bar-source", cx);
         })
         .unwrap();
-        for (theme, dark) in [("light", false), ("dark", true)] {
-            cx.update(|cx| ui::theme::apply(app, dark, cx));
-            render(cx, window, &format!("settings-agent-{tag}-{theme}"));
+        ui::settings::samples::themes(
+            cx,
+            app,
+            window,
+            &format!("settings-bar-choices-{tag}"),
+            render,
+        );
+        if locale == Locale::En {
+            let pick_next = |cx: &mut gpui_kit::HeadlessAppContext| {
+                cx.update_window(window, |_, window, cx| {
+                    window.press("down", cx);
+                    window.press("enter", cx);
+                })
+                .unwrap();
+                cx.run_until_parked();
+            };
+            pick_next(cx);
+            let saved = api::get_settings(app);
+            assert!(saved.holdings_in_bar);
+            assert!(saved.pinned().is_none());
+
+            cx.update_window(window, |_, window, cx| window.click("bar-source", cx)).unwrap();
+            pick_next(cx);
+            let saved = api::get_settings(app);
+            assert!(!saved.holdings_in_bar);
+            assert_eq!(saved.pinned().map(|item| item.id()), Some(fund.id()));
+
+            cx.update_window(window, |_, window, cx| {
+                window.click("bar-source", cx);
+                window.press("up", cx);
+                window.press("up", cx);
+                window.press("enter", cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let saved = api::get_settings(app);
+            assert!(!saved.holdings_in_bar && saved.pinned().is_none());
         }
         cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+        cx.update(|cx| cx.set_reduce_motion(reduce_motion));
     }
 }
