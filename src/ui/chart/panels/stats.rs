@@ -33,7 +33,33 @@ impl Render for StatsGrid {
             let market = model.market();
             let stats = market.and_then(|m| m.stats());
             let decimals = price_decimals(model.instrument(), stats.map(|s| s.last));
-            grid_items(model, stats, decimals)
+            let mut items = grid_items(model, stats, decimals);
+            // A pair, a pool or a share with a book has no facts column; what
+            // the user holds of it takes a tile instead.
+            if let Some(instrument) = model.instrument() {
+                use crate::market::AssetClass;
+                let class = instrument.metadata().asset_class;
+                let columnless = matches!(class, AssetClass::Crypto | AssetClass::Token)
+                    || (matches!(class, AssetClass::Stock | AssetClass::ListedFund)
+                        && model.spec().is_some_and(|spec| spec.book));
+                if columnless
+                    && let Some((asset, currency)) = crate::api::position(&app, instrument)
+                {
+                    let value = asset.value.map_or_else(
+                        || format::amount(asset.amount),
+                        |value| {
+                            format!(
+                                "{} · {}{}",
+                                format::amount(asset.amount),
+                                currency.symbol(),
+                                format::price(value, currency.decimals())
+                            )
+                        },
+                    );
+                    items.push((t!("chart.profile.yours").to_owned(), value));
+                }
+            }
+            items
         };
         // Five tiles share the width at the narrowest window; a point smaller
         // keeps compact pool figures on one line.
