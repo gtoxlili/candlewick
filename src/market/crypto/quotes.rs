@@ -179,7 +179,7 @@ fn apply<E: Exchange>(app: &App, text: &str) -> bool {
     }
     let quote = Quote { last: tick.last, open: tick.open, session: None, ..Default::default() };
     let id = market::instrument_id(E::ID, &tick.symbol);
-    market::record_live_quotes(app, E::ID, [(id, quote, None)])
+    market::record_live_quotes(app, E::ID, std::time::Instant::now(), [(id, quote, None)])
 }
 
 /// How long [`snapshot`] waits for pairs to answer once subscribed; a pair

@@ -473,7 +473,7 @@ impl Market {
         self.series.values().map(Series::interval)
     }
 
-    #[cfg(test)]
+    /// The last traded price the stream delivered.
     pub fn price(&self) -> Option<f64> {
         self.price
     }

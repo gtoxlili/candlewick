@@ -46,8 +46,10 @@ pub enum Kind {
 #[derive(Default)]
 struct Windows {
     settings: Option<AnyWindowHandle>,
-    /// The least recently active first.
-    workspaces: Vec<(AnyWindowHandle, WeakEntity<Workspace>)>,
+    /// The least recently active first, each with whether it shows the
+    /// holdings (kept here: a workspace reports it while it is being updated,
+    /// when it cannot be read).
+    workspaces: Vec<(AnyWindowHandle, WeakEntity<Workspace>, bool)>,
 }
 impl Global for Windows {}
 
@@ -68,7 +70,7 @@ pub(crate) fn init(app: &App, cx: &mut gpui_kit::App) {
             ths::cancel_sign_in();
         }
         let before = windows.workspaces.len();
-        windows.workspaces.retain(|(window, _)| window.window_id() != id);
+        windows.workspaces.retain(|(window, ..)| window.window_id() != id);
         if windows.workspaces.is_empty() && before > 0 {
             // Nobody searches any more: the exchanges' pair lists go.
             for provider in ProviderId::ALL {
@@ -184,21 +186,33 @@ pub(crate) fn workspace_activated(cx: &mut gpui_kit::App, window: AnyWindowHandl
         return;
     }
     let workspaces = &mut cx.global_mut::<Windows>().workspaces;
-    if let Some(index) = workspaces.iter().position(|(handle, _)| *handle == window) {
+    if let Some(index) = workspaces.iter().position(|(handle, ..)| *handle == window) {
         let entry = workspaces.remove(index);
         workspaces.push(entry);
     }
 }
 
+/// A workspace now shows `route`.
+pub(crate) fn workspace_routed(
+    app: &App,
+    cx: &mut gpui_kit::App,
+    window: AnyWindowHandle,
+    route: &Route,
+) {
+    if cx.has_global::<Windows>()
+        && let Some(entry) =
+            cx.global_mut::<Windows>().workspaces.iter_mut().find(|(handle, ..)| *handle == window)
+    {
+        entry.2 = matches!(route, Route::Portfolio);
+    }
+    sync_holdings_open(app, cx);
+}
+
 /// The holdings refresh often while a workspace shows them.
-pub(crate) fn sync_holdings_open(app: &App, cx: &gpui_kit::App) {
-    let open = cx.try_global::<Windows>().is_some_and(|windows| {
-        windows.workspaces.iter().any(|(_, workspace)| {
-            workspace
-                .upgrade()
-                .is_some_and(|workspace| matches!(workspace.read(cx).route(), Route::Portfolio))
-        })
-    });
+fn sync_holdings_open(app: &App, cx: &gpui_kit::App) {
+    let open = cx
+        .try_global::<Windows>()
+        .is_some_and(|windows| windows.workspaces.iter().any(|(.., holdings)| *holdings));
     app.shared().control.send_if_modified(|control| {
         let changed = control.holdings_open != open;
         control.holdings_open = open;
@@ -229,7 +243,7 @@ pub fn reopen(app: &App) -> io::Result<()> {
             .workspaces
             .iter()
             .rev()
-            .map(|(window, _)| *window)
+            .map(|(window, ..)| *window)
             .chain(windows.settings)
             .collect();
         if open.is_empty() {
@@ -250,7 +264,7 @@ fn latest_workspace(cx: &gpui_kit::App) -> Option<(AnyWindowHandle, gpui_kit::En
         .workspaces
         .iter()
         .rev()
-        .find_map(|(window, workspace)| Some((*window, workspace.upgrade()?)))
+        .find_map(|(window, workspace, _)| Some((*window, workspace.upgrade()?)))
 }
 
 fn open_workspace(app: &App, cx: &mut gpui_kit::App, route: Route, search: bool) {
@@ -270,7 +284,8 @@ fn open_workspace(app: &App, cx: &mut gpui_kit::App, route: Route, search: bool)
         cx.new(|cx| Workspace::new(view_app, route, search, window, cx))
     }) {
         Ok((window, workspace)) => {
-            cx.global_mut::<Windows>().workspaces.push((window, workspace.downgrade()));
+            let holdings = matches!(workspace.read(cx).route(), Route::Portfolio);
+            cx.global_mut::<Windows>().workspaces.push((window, workspace.downgrade(), holdings));
             remembered(app, cx, window);
             sync_holdings_open(app, cx);
         }

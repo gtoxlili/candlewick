@@ -157,6 +157,7 @@
     "sourceFull": "%{source}连接数已满（%{used} / %{limit}），请关闭其他使用这组凭证的程序",
     "noConfigDir": "找不到配置目录",
     "agentServer": "无法启动本机接口：%{error}",
-    "agentSkill": "无法写入 skill：%{error}"
+    "agentSkill": "无法写入 skill：%{error}",
+    "otherExchange": "自选只放%{exchange}的币对；要加入这一个，请在「设置 → 行情数据」里换成它的交易所。"
   }
 }

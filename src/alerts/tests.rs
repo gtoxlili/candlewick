@@ -32,6 +32,7 @@ fn quote(app: &App, instrument: &Instrument, last: f64, source_time: Option<f64>
     market::record_live_quotes(
         app,
         instrument.provider,
+        std::time::Instant::now(),
         [(instrument.id(), Quote { last, ..Quote::default() }, source_time)],
     );
 }
@@ -59,13 +60,13 @@ fn direction_is_fixed_at_creation_and_recomputed_on_rearm() {
     assert_eq!(api::get_instrument_alerts(&app, &instrument.id()).unwrap(), [below, above.clone()]);
 
     quote(&app, &instrument, 105., None);
-    assert!(matches!(api::rearm_alert(&app, &above.id), Err(Error::EqualPrice)));
+    assert!(matches!(api::rearm_alert(&app, &above.id, None), Err(Error::EqualPrice)));
     market::set_status(&app, instrument.provider, Status::Retrying { retry_in_secs: 1 });
     market::set_status(&app, instrument.provider, Status::Live);
-    assert!(matches!(api::rearm_alert(&app, &above.id), Err(Error::NoQuote)));
+    assert!(matches!(api::rearm_alert(&app, &above.id, None), Err(Error::NoQuote)));
     quote(&app, &instrument, 110., None);
     changes.borrow_and_update();
-    let rearmed = api::rearm_alert(&app, &above.id).unwrap();
+    let rearmed = api::rearm_alert(&app, &above.id, None).unwrap();
     assert!(changes.has_changed().unwrap());
     assert_eq!(rearmed.direction, Direction::Below);
     assert_eq!(rearmed.triggered, None);
@@ -113,7 +114,7 @@ fn crossing_persists_and_posts_once_then_drops_the_alert_only_subscription() {
     assert!(changes.has_changed().unwrap());
     assert!(!control.borrow().symbols.contains_key(&ProviderId::Binance));
     assert_eq!(api::known_instrument(&running, &instrument.id()).unwrap(), instrument);
-    assert!(matches!(api::rearm_alert(&running, &alert.id), Err(Error::NoQuote)));
+    assert!(matches!(api::rearm_alert(&running, &alert.id, None), Err(Error::NoQuote)));
 
     let fired = api::get_alerts(&running).unwrap().remove(0);
     let trigger = fired.triggered.unwrap();
@@ -194,7 +195,7 @@ fn unreadable_alert_file_is_reported_and_preserved() {
     assert!(matches!(api::get_alerts(&app), Err(Error::Unavailable(_))));
     assert!(matches!(api::create_alert(&app, instrument, 100., None), Err(Error::Unavailable(_))));
     assert!(matches!(api::remove_alert(&app, "unknown"), Err(Error::Unavailable(_))));
-    assert!(matches!(api::rearm_alert(&app, "unknown"), Err(Error::Unavailable(_))));
+    assert!(matches!(api::rearm_alert(&app, "unknown", None), Err(Error::Unavailable(_))));
     assert_eq!(fs::read(path).unwrap(), b"{damaged alerts");
 }
 

@@ -17,7 +17,7 @@ use gpui_kit::{
     px,
 };
 
-use super::{market::Market, model_state::ChartModel};
+use super::model_state::ChartModel;
 use crate::{
     alerts::{Alert, Direction},
     api,
@@ -83,8 +83,11 @@ impl AlertsPanel {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         let id = self.model.read(cx).instrument().map(|instrument| instrument.id());
-        let alerts =
-            id.and_then(|id| api::get_instrument_alerts(&self.app, &id).ok()).unwrap_or_default();
+        let alerts = id
+            .as_ref()
+            .and_then(|id| api::get_instrument_alerts(&self.app, id).ok())
+            .unwrap_or_default();
+        self.shown = id;
         if alerts != self.alerts {
             self.alerts = alerts;
             cx.notify();
@@ -96,8 +99,16 @@ impl AlertsPanel {
         self.alerts.iter().any(|alert| alert.triggered.is_none())
     }
 
+    /// The chart's own price, while its stream is live.
+    fn live(&self, cx: &gpui_kit::App) -> Option<f64> {
+        let market = self.model.read(cx).market()?;
+        (market.feed() == crate::market::FeedState::Live).then(|| market.price()).flatten()
+    }
+
+    /// What an alert set now is measured against, as creating it will be.
     fn last(&self, cx: &gpui_kit::App) -> Option<f64> {
-        self.model.read(cx).market().and_then(Market::stats).map(|stats| stats.last)
+        let instrument = self.model.read(cx).instrument()?.clone();
+        api::alert_baseline(&self.app, &instrument, self.live(cx))
     }
 
     fn decimals(&self, price: f64, cx: &gpui_kit::App) -> usize {
@@ -122,7 +133,7 @@ impl AlertsPanel {
             .parse::<f64>()
             .map_err(|_| t!("alerts.invalidPrice").to_owned())
             .and_then(|target| {
-                api::create_alert(&self.app, instrument, target, self.last(cx))
+                api::create_alert(&self.app, instrument, target, self.live(cx))
                     .map_err(|error| error.to_string())
             });
         match result {
@@ -161,7 +172,7 @@ impl AlertsPanel {
                 .xsmall()
                 .label(t!("chart.alertRearm"))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Err(error) = api::rearm_alert(&this.app, &id) {
+                    if let Err(error) = api::rearm_alert(&this.app, &id, this.live(cx)) {
                         this.problem = Some(error.to_string().into());
                     }
                     cx.notify();

@@ -762,7 +762,12 @@ impl Service {
         let quote =
             Quote { last, open: reference, session: session_of(session), ..Default::default() };
         let id = market::instrument_id(PROVIDER, symbol);
-        market::record_live_quotes(&self.app, PROVIDER, [(id, quote, None)])
+        market::record_live_quotes(
+            &self.app,
+            PROVIDER,
+            std::time::Instant::now(),
+            [(id, quote, None)],
+        )
     }
 }
 

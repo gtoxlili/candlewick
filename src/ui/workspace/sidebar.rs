@@ -210,7 +210,9 @@ impl Sidebar {
                     .and_then(|q| format::change_pct(q.last, q.open))
                     .map(|pct| (format::change_signed(pct), format::direction(pct))),
                 session: quote.and_then(|q| q.session).map(Session::label),
-                stale: feed.is_some_and(|feed| feed.stale),
+                stale: quote.is_some()
+                    && (feed.is_some_and(|feed| feed.stale)
+                        || model.quote_predates_feed(&instrument.id(), instrument.provider)),
                 pinned: instrument.pinned && !model.settings.holdings_in_bar,
                 alerted: alerted.contains(&instrument.id()),
                 instrument: instrument.clone(),

@@ -555,15 +555,20 @@ pub fn record_quote(
 
 /// Records a provider's batch and commits any crossings under the same model lock.
 /// A valid repeated quote still counts, including the first quote after a pause.
+/// `started` is when the requests behind a polled batch began: a batch that
+/// started before the last resume may carry prices from before the pause and
+/// sets no alert off.
 pub(crate) fn record_live_quotes(
     app: &App,
     provider: ProviderId,
+    started: std::time::Instant,
     quotes: impl IntoIterator<Item = (String, crate::model::Quote, Option<f64>)>,
 ) -> bool {
     let shared = app.shared();
     let mut model = shared.model();
     let evaluate = model.feeds.get(&provider).is_some_and(Feed::accepts_alerts)
         && shared.control.borrow().paused == 0
+        && model.alert_quotes_since.is_none_or(|since| started >= since)
         && !model.alerts.armed.is_empty();
     let mut changed = false;
     let mut crossings = std::collections::HashMap::new();

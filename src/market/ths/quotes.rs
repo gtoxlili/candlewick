@@ -111,6 +111,7 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
             if !live {
                 market::set_status(&app, ID, Status::Connecting);
             }
+            let started = std::time::Instant::now();
             let (found, failure) = refresh(&asked).await;
             let delay = match failure {
                 None => {
@@ -135,7 +136,7 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
                     delay
                 }
             };
-            apply(&app, &found);
+            apply(&app, started, &found);
             delay
         };
         tokio::select! {
@@ -178,7 +179,7 @@ async fn refresh(symbols: &[String]) -> (Vec<(String, api::Snapshot)>, Option<Er
     (found, failure)
 }
 
-fn apply(app: &App, found: &[(String, api::Snapshot)]) {
+fn apply(app: &App, started: std::time::Instant, found: &[(String, api::Snapshot)]) {
     let quotes = found.iter().map(|(symbol, snapshot)| {
         let id = market::instrument_id(ID, symbol);
         let quote = Quote {
@@ -189,7 +190,7 @@ fn apply(app: &App, found: &[(String, api::Snapshot)]) {
         };
         (id, quote, None)
     });
-    if market::record_live_quotes(app, ID, quotes) {
+    if market::record_live_quotes(app, ID, started, quotes) {
         market::quotes_changed(app);
     }
 }

@@ -157,6 +157,7 @@
     "sourceFull": "%{source} has no free connections (%{used} / %{limit}). Close other programs using these credentials.",
     "noConfigDir": "Can't find the config folder",
     "agentServer": "Couldn't start the local API: %{error}",
-    "agentSkill": "Couldn't write the skill: %{error}"
+    "agentSkill": "Couldn't write the skill: %{error}",
+    "otherExchange": "The watchlist holds %{exchange} pairs; pick this exchange in Settings → Market data to add this one."
   }
 }

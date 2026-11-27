@@ -488,6 +488,16 @@ impl Model {
             .or_else(|| self.synced.as_ref()?.all().find(|instrument| instrument.id() == id))
     }
 
+    /// Whether the quote of `id` arrived before its feed last came back
+    /// (a reconnect, a wake): the feed may be live again while this price is
+    /// still the one from before.
+    pub fn quote_predates_feed(&self, id: &str, provider: ProviderId) -> bool {
+        let since = self.feeds.get(&provider).and_then(|feed| feed.live_since);
+        self.quotes.get(id).is_some_and(|quote| {
+            quote.time.recorded_at < since || quote.time.recorded_at < self.alert_quotes_since
+        })
+    }
+
     /// Whether prices from `provider` may be old.
     pub fn stale(&self, provider: ProviderId) -> bool {
         self.feeds.get(&provider).is_some_and(|feed| feed.stale)

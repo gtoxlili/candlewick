@@ -22,7 +22,7 @@ use crate::{
     model::Instrument,
     ui::{
         self,
-        prefs::{IndicatorChoice, Mode, SideTab, UiPrefs},
+        prefs::{ChartPrefs, IndicatorChoice, Mode, SideTab, UiPrefs},
     },
 };
 
@@ -55,6 +55,9 @@ pub struct ChartModel {
     observers: Vec<Task<()>>,
     persist_task: Option<Task<()>>,
     prefs_dirty: bool,
+    /// Instruments whose drawings changed here since the last save. Several
+    /// charts share `ui.json`; each writes only what it changed.
+    drawings_dirty: BTreeSet<String>,
     older_backoff: Duration,
     older_retry_at: Option<std::time::Instant>,
 }
@@ -119,6 +122,7 @@ impl ChartModel {
             observers: Vec::new(),
             persist_task: None,
             prefs_dirty: false,
+            drawings_dirty: BTreeSet::new(),
             older_backoff: Duration::ZERO,
             older_retry_at: None,
         }
@@ -354,6 +358,7 @@ impl ChartModel {
         if self.analysis.take_persist() {
             if let Some(id) = &self.instrument_id {
                 self.prefs.chart.drawings.insert(id.clone(), self.analysis.drawings.clone());
+                self.drawings_dirty.insert(id.clone());
             }
             self.prefs.chart.indicators = self
                 .analysis
@@ -369,6 +374,10 @@ impl ChartModel {
     }
 
     fn sync_instrument(&mut self, cx: &mut Context<Self>) {
+        // Another chart may have saved drawings since this one loaded.
+        self.save_prefs();
+        let stored = UiPrefs::load(&crate::app::config_dir().join("ui.json"));
+        self.prefs.chart.drawings = stored.chart.drawings;
         let instrument =
             self.target.as_ref().map(|target| api::current_instrument(&self.app, target));
         let id = instrument.as_ref().map(Instrument::id);
@@ -749,8 +758,23 @@ impl ChartModel {
         if !self.prefs_dirty {
             return;
         }
-        match self.prefs.save(&crate::app::config_dir().join("ui.json")) {
-            Ok(()) => self.prefs_dirty = false,
+        let path = crate::app::config_dir().join("ui.json");
+        // Merge into what is on disk: the window's choices are the latest,
+        // the drawings are only those this chart changed.
+        let mut stored = UiPrefs::load(&path);
+        let drawings = std::mem::take(&mut stored.chart.drawings);
+        stored.chart = ChartPrefs { drawings, ..self.prefs.chart.clone() };
+        for id in &self.drawings_dirty {
+            match self.prefs.chart.drawings.get(id) {
+                Some(drawings) => stored.chart.drawings.insert(id.clone(), drawings.clone()),
+                None => stored.chart.drawings.remove(id),
+            };
+        }
+        match stored.save(&path) {
+            Ok(()) => {
+                self.prefs_dirty = false;
+                self.drawings_dirty.clear();
+            }
             Err(error) => log::warn!("saving UI preferences: {error}"),
         }
     }

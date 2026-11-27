@@ -157,6 +157,7 @@
     "sourceFull": "%{source} の接続数が上限です（%{used} / %{limit}）。この認証情報を使うほかのプログラムを閉じてください",
     "noConfigDir": "設定フォルダが見つかりません",
     "agentServer": "ローカル API を起動できません：%{error}",
-    "agentSkill": "スキルを書き込めません：%{error}"
+    "agentSkill": "スキルを書き込めません：%{error}",
+    "otherExchange": "ウォッチリストには %{exchange} のペアだけを入れられます。追加するには「設定 → 市場データ」で取引所を切り替えてください。"
   }
 }

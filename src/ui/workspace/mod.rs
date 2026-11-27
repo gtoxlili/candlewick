@@ -85,6 +85,9 @@ pub struct Workspace {
     sidebar: Entity<Sidebar>,
     sidebar_open: bool,
     palette: Entity<SearchPalette>,
+    /// Holds the keyboard where no child takes it (the holdings), so the
+    /// workspace's keys still reach its context.
+    focus: gpui_kit::FocusHandle,
     _subscriptions: Vec<Subscription>,
     _observers: Vec<Task<()>>,
 }
@@ -138,7 +141,12 @@ impl Workspace {
         ];
         let detail = Self::detail_for(&app, &route, window, cx);
         sidebar.update(cx, |sidebar, cx| sidebar.select(Selected::of(&route), cx));
+        let focus = cx.focus_handle();
+        if matches!(route, Route::Portfolio) {
+            window.focus(&focus, cx);
+        }
         let workspace = Self {
+            focus,
             app,
             route,
             back: Vec::new(),
@@ -229,10 +237,13 @@ impl Workspace {
             (Route::Portfolio, Detail::Holdings(_)) => {}
             (route, _) => self.detail = Self::detail_for(&self.app, &route.clone(), window, cx),
         }
+        if matches!(self.route, Route::Portfolio) {
+            window.focus(&self.focus, cx);
+        }
         let selected = Selected::of(&self.route);
         self.sidebar.update(cx, |sidebar, cx| sidebar.select(selected, cx));
         window.set_window_title(&title(&self.route));
-        window::sync_holdings_open(&self.app, cx);
+        window::workspace_routed(&self.app, cx, window.window_handle(), &self.route);
         cx.notify();
     }
 
@@ -401,6 +412,7 @@ impl Render for Workspace {
         div()
             .id("workspace")
             .key_context("Workspace")
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .flex()

@@ -718,6 +718,7 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
                     continue;
                 }
             };
+            let started = std::time::Instant::now();
             let mut quotes = Vec::new();
             {
                 let model = app.shared().model();
@@ -765,7 +766,7 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
                     .unwrap_or(5);
                 super::set_status(&app, ID, Status::Retrying { retry_in_secs: wait });
             }
-            if super::record_live_quotes(&app, ID, quotes) {
+            if super::record_live_quotes(&app, ID, started, quotes) {
                 super::quotes_changed(&app);
             }
         }

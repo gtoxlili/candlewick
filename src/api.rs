@@ -449,8 +449,16 @@ pub fn remove_alert(app: &App, id: &str) -> Result<(), AlertError> {
     Ok(())
 }
 
-pub fn rearm_alert(app: &App, id: &str) -> Result<Alert, AlertError> {
-    let alert = alerts::rearm(app.shared(), id)?;
+/// The price an alert set now would be measured against (see
+/// `create_alert`); none when nothing current is known.
+pub fn alert_baseline(app: &App, instrument: &Instrument, live: Option<f64>) -> Option<f64> {
+    let shared = app.shared();
+    let model = shared.model();
+    alerts::baseline(shared, &model, instrument, live)
+}
+
+pub fn rearm_alert(app: &App, id: &str, live: Option<f64>) -> Result<Alert, AlertError> {
+    let alert = alerts::rearm(app.shared(), id, live)?;
     app.notify(Topic::Alerts);
     Ok(alert)
 }
@@ -495,9 +503,18 @@ pub async fn chart_trades(instrument: Instrument, limit: usize) -> CmdResult<Vec
     Ok(instrument.provider.provider().recent_trades(&instrument, limit).await?)
 }
 
-/// A live stream of one instrument into `events`; dropping it stops the
-/// stream. A stream also ends on its own once `events` has no receiver.
-pub struct Stream(#[allow(dead_code)] oneshot::Sender<()>);
+/// A live stream of one instrument into `events`. Dropping it stops the
+/// stream at once, even in the middle of a request the source is waiting on.
+pub struct Stream {
+    _stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 pub fn chart_stream(
     app: &App,
@@ -505,8 +522,8 @@ pub fn chart_stream(
     events: UnboundedSender<LiveEvent>,
 ) -> Stream {
     let (stop, stopped) = oneshot::channel();
-    app.spawn(instrument.provider.provider().stream(instrument, stopped, events));
-    Stream(stop)
+    let task = app.spawn(instrument.provider.provider().stream(instrument, stopped, events));
+    Stream { _stop: stop, task }
 }
 
 /// Opens the instrument's page on its provider's website in the browser.
@@ -522,6 +539,13 @@ pub fn add_to_watchlist(app: &App, instrument: Instrument) -> CmdResult<Settings
     let mut settings = get_settings(app);
     if settings.watchlist.iter().any(|entry| entry.id() == instrument.id()) {
         return Ok(settings);
+    }
+    // The watchlist holds one exchange's pairs; saving another's would drop it.
+    if instrument.provider.is_exchange() && instrument.provider != settings.exchange {
+        return Err(CommandError::Invalid(t!(
+            "error.otherExchange",
+            exchange = settings.exchange.name()
+        )));
     }
     let mut entry = instrument;
     entry.pinned = settings.watchlist.is_empty() && !settings.holdings_in_bar;

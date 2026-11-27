@@ -216,8 +216,28 @@ pub(crate) fn path(shared: &Shared) -> PathBuf {
     shared.settings_path.with_file_name("alerts.json")
 }
 
-/// `live` is the last price of a chart's own stream, for an instrument no
-/// shared feed quotes yet.
+/// The price a new or re-armed alert is measured against: the shared feed's
+/// quote when it is current, else `live`, the last price of a chart's own
+/// stream, which the chart passes only while that stream is live. Neither
+/// counts while streaming is paused (sleep, a locked screen).
+pub(crate) fn baseline(
+    shared: &Shared,
+    model: &Model,
+    instrument: &Instrument,
+    live: Option<f64>,
+) -> Option<f64> {
+    if shared.control.borrow().paused != 0 {
+        return None;
+    }
+    let feed = model.feeds.get(&instrument.provider).filter(|feed| feed.accepts_alerts());
+    let quote = model.quotes.get(&instrument.id()).filter(|quote| {
+        feed.is_some_and(|feed| quote.time.recorded_at >= feed.live_since)
+            && quote.time.recorded_at >= model.alert_quotes_since
+            && valid_price(quote.last)
+    });
+    quote.map(|quote| quote.last).or(live.filter(|price| valid_price(*price)))
+}
+
 fn direction(
     shared: &Shared,
     model: &Model,
@@ -228,17 +248,7 @@ fn direction(
     if !valid_price(target) {
         return Err(Error::InvalidPrice);
     }
-    let feed = model.feeds.get(&instrument.provider).filter(|feed| feed.accepts_alerts());
-    let quote = model.quotes.get(&instrument.id()).filter(|quote| {
-        feed.is_some_and(|feed| quote.time.recorded_at >= feed.live_since)
-            && quote.time.recorded_at >= model.alert_quotes_since
-            && shared.control.borrow().paused == 0
-            && valid_price(quote.last)
-    });
-    let last = quote
-        .map(|quote| quote.last)
-        .or(live.filter(|price| valid_price(*price)))
-        .ok_or(Error::NoQuote)?;
+    let last = baseline(shared, model, instrument, live).ok_or(Error::NoQuote)?;
     if target > last {
         Ok(Direction::Above)
     } else if target < last {
@@ -300,12 +310,12 @@ pub(crate) fn remove(shared: &Shared, id: &str) -> Result<(), Error> {
     })
 }
 
-pub(crate) fn rearm(shared: &Shared, id: &str) -> Result<Alert, Error> {
+pub(crate) fn rearm(shared: &Shared, id: &str, live: Option<f64>) -> Result<Alert, Error> {
     shared.update_instruments(|model| {
         model.alerts.available()?;
         let mut next = model.alerts.entries.clone();
         let alert = next.iter_mut().find(|alert| alert.id == id).ok_or(Error::NotFound)?;
-        alert.direction = direction(shared, model, &alert.instrument, alert.target, None)?;
+        alert.direction = direction(shared, model, &alert.instrument, alert.target, live)?;
         alert.triggered = None;
         let alert = alert.clone();
         model.alerts.commit(&path(shared), next)?;
