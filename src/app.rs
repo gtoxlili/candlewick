@@ -25,7 +25,7 @@ struct Inner {
     runtime: Handle,
     shared: Shared,
     agent: Agent,
-    topics: [watch::Sender<u64>; 6],
+    topics: [watch::Sender<u64>; Topic::Alerts as usize + 1],
     updater: OnceLock<Arc<crate::update::Updater>>,
 }
 
@@ -38,6 +38,7 @@ pub enum Topic {
     Update,
     /// A quote or a feed's status changed: windows listing prices redraw.
     Quotes,
+    Alerts,
 }
 
 impl App {

@@ -46,6 +46,19 @@
     "thsSkipped": "ほか %{count} 件は相場なし",
     "search": "銘柄を検索…"
   },
+  "alerts": {
+    "invalidPrice": "0 より大きい価格を入力してください。",
+    "noQuote": "最新の価格を受信してからアラートを設定してください。",
+    "equalPrice": "目標価格は現在の価格と異なる値にしてください。",
+    "limit": "価格アラートは最大 %{max} 件まで設定できます。",
+    "notFound": "この価格アラートはすでに削除されています。",
+    "loadFailed": "価格アラートを読み込めませんでした：%{error}",
+    "saveFailed": "価格アラートを保存できませんでした：%{error}",
+    "roseTo": "%{instrument} が %{price} に上昇",
+    "fellTo": "%{instrument} が %{price} に下落",
+    "quoteTime": "最新価格：%{price} · 価格時刻：%{time}",
+    "receivedTime": "最新価格：%{price} · 受信時刻：%{time}"
+  },
   "session": {
     "pre": "プレ",
     "post": "アフター",

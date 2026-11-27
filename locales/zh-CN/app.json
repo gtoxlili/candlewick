@@ -46,6 +46,19 @@
     "thsSkipped": "另有 %{count} 项无行情",
     "search": "搜索行情…"
   },
+  "alerts": {
+    "invalidPrice": "请输入大于零的价格。",
+    "noQuote": "请等到收到实时行情后再设置提醒。",
+    "equalPrice": "目标价不能等于当前价。",
+    "limit": "最多可设置 %{max} 条价格提醒。",
+    "notFound": "这条价格提醒已不存在。",
+    "loadFailed": "无法读取价格提醒：%{error}",
+    "saveFailed": "无法保存价格提醒：%{error}",
+    "roseTo": "%{instrument} 涨至 %{price}",
+    "fellTo": "%{instrument} 跌至 %{price}",
+    "quoteTime": "最新价：%{price} · 报价时间：%{time}",
+    "receivedTime": "最新价：%{price} · 接收时间：%{time}"
+  },
   "session": {
     "pre": "盘前",
     "post": "盘后",

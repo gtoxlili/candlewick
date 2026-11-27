@@ -6,6 +6,7 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use crate::{
     agent::{self, AgentStatus},
+    alerts::{self, Alert, Error as AlertError},
     bar,
     credentials::{self, ApiKey, CoinGeckoKey, LongbridgeKeys, ThsKey},
     i18n::{self, Locale},
@@ -407,6 +408,39 @@ pub fn remove_manual_holding(app: &App, id: &str) -> Result<(), crate::manual::E
 fn manual_changed(app: &App) {
     bar::request_render(app);
     app.notify(Topic::Portfolio);
+}
+
+pub fn get_alerts(app: &App) -> Result<Vec<Alert>, AlertError> {
+    alerts::list(app.shared(), None)
+}
+
+pub fn get_instrument_alerts(app: &App, instrument_id: &str) -> Result<Vec<Alert>, AlertError> {
+    alerts::list(app.shared(), Some(instrument_id))
+}
+
+/// `live` is the chart's own last price, used when no shared feed quotes
+/// the instrument yet.
+pub fn create_alert(
+    app: &App,
+    instrument: Instrument,
+    target: f64,
+    live: Option<f64>,
+) -> Result<Alert, AlertError> {
+    let alert = alerts::create(app.shared(), instrument, target, live)?;
+    app.notify(Topic::Alerts);
+    Ok(alert)
+}
+
+pub fn remove_alert(app: &App, id: &str) -> Result<(), AlertError> {
+    alerts::remove(app.shared(), id)?;
+    app.notify(Topic::Alerts);
+    Ok(())
+}
+
+pub fn rearm_alert(app: &App, id: &str) -> Result<Alert, AlertError> {
+    let alert = alerts::rearm(app.shared(), id)?;
+    app.notify(Topic::Alerts);
+    Ok(alert)
 }
 
 /// `hk_abc1…wxyz`

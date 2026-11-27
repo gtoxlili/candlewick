@@ -489,7 +489,10 @@ pub fn set_status(app: &App, provider: ProviderId, status: Status) {
             return;
         }
         match status {
-            Status::Live => feed.stale = false,
+            Status::Live => {
+                feed.stale = false;
+                feed.live_since = Some(std::time::Instant::now());
+            }
             // Paused: nothing arrives while asleep, so on wake the prices on
             // screen are old until the stream is live again.
             Status::Retrying { .. } | Status::Paused | Status::NoCredentials => feed.stale = true,
@@ -510,16 +513,61 @@ pub fn record_quote(
     mut quote: crate::model::Quote,
     source_time: Option<f64>,
 ) -> bool {
-    if model.instrument(&id).is_none() || !quote.last.is_finite() || quote.last <= 0. {
+    if model.quoted_instrument(&id).is_none() || !crate::alerts::valid_price(quote.last) {
         return false;
     }
-    quote.time =
-        crate::model::QuoteTime { received: crate::portfolio::now_ms(), source: source_time };
+    quote.time = crate::model::QuoteTime {
+        received: crate::portfolio::now_ms(),
+        source: source_time,
+        recorded_at: Some(std::time::Instant::now()),
+    };
     let changed = model.quotes.get(&id).is_none_or(|old| {
         (old.last, old.open, old.session, old.time.source)
             != (quote.last, quote.open, quote.session, quote.time.source)
     });
     model.quotes.insert(id, quote);
+    changed
+}
+
+/// Records a provider's batch and commits any crossings under the same model lock.
+/// A valid repeated quote still counts, including the first quote after a pause.
+pub(crate) fn record_live_quotes(
+    app: &App,
+    provider: ProviderId,
+    quotes: impl IntoIterator<Item = (String, crate::model::Quote, Option<f64>)>,
+) -> bool {
+    let shared = app.shared();
+    let mut model = shared.model();
+    let evaluate = model.feeds.get(&provider).is_some_and(Feed::accepts_alerts)
+        && shared.control.borrow().paused == 0
+        && !model.alerts.armed.is_empty();
+    let mut changed = false;
+    let mut crossings = std::collections::HashMap::new();
+    for (id, quote, source_time) in quotes {
+        let alert_id = (evaluate
+            && model.alerts.armed.contains_key(&id)
+            && crate::alerts::valid_price(quote.last))
+        .then(|| id.clone());
+        changed |= record_quote(&mut model, id, quote, source_time);
+        if let Some(id) = alert_id {
+            for (alert_id, trigger) in model.alerts.crossings(&id, model.quotes[&id]) {
+                crossings.entry(alert_id.to_owned()).or_insert(trigger);
+            }
+        }
+    }
+    if !crossings.is_empty() {
+        match model.alerts.fire(&crate::alerts::path(shared), crossings) {
+            Ok(fired) => {
+                shared.publish_instruments(&mut model);
+                drop(model);
+                app.notify(crate::app::Topic::Alerts);
+                for alert in fired {
+                    crate::alerts::post(app, alert);
+                }
+            }
+            Err(error) => log::warn!("cannot save triggered price alerts: {error}"),
+        }
+    }
     changed
 }
 
@@ -541,4 +589,11 @@ pub struct Feed {
     /// Prices on screen may be old: set when a connection fails, cleared on
     /// the next successful connection.
     pub stale: bool,
+    pub(crate) live_since: Option<std::time::Instant>,
+}
+
+impl Feed {
+    pub(crate) fn accepts_alerts(&self) -> bool {
+        self.status == Status::Live && !self.stale
+    }
 }

@@ -762,9 +762,7 @@ impl Service {
         let quote =
             Quote { last, open: reference, session: session_of(session), ..Default::default() };
         let id = market::instrument_id(PROVIDER, symbol);
-        let shared = self.app.shared();
-        let mut model = shared.model();
-        market::record_quote(&mut model, id, quote, None)
+        market::record_live_quotes(&self.app, PROVIDER, [(id, quote, None)])
     }
 }
 

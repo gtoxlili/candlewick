@@ -46,6 +46,19 @@
     "thsSkipped": "%{count} more not quoted here",
     "search": "Search Markets…"
   },
+  "alerts": {
+    "invalidPrice": "Enter a price greater than zero.",
+    "noQuote": "Wait for a live quote before setting this alert.",
+    "equalPrice": "The target must differ from the current price.",
+    "limit": "You can have up to %{max} price alerts.",
+    "notFound": "This price alert no longer exists.",
+    "loadFailed": "Couldn't read price alerts: %{error}",
+    "saveFailed": "Couldn't save price alerts: %{error}",
+    "roseTo": "%{instrument} rose to %{price}",
+    "fellTo": "%{instrument} fell to %{price}",
+    "quoteTime": "Last price: %{price} · Quote time: %{time}",
+    "receivedTime": "Last price: %{price} · Received at: %{time}"
+  },
   "session": {
     "pre": "Pre-market",
     "post": "After-hours",

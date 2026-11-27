@@ -11,6 +11,7 @@
 mod i18n;
 
 mod agent;
+mod alerts;
 mod api;
 mod app;
 mod bar;
@@ -80,6 +81,7 @@ pub fn run() {
         );
         let handle = app::App::new(cx, runtime_handle, shared);
         cx.set_global(AppGlobal(handle.clone()));
+        alerts::init(&handle, cx);
         window::init(&handle, cx);
         platform::window::init(&handle, cx);
         agent::sync(&handle);
@@ -93,16 +95,7 @@ pub fn run() {
 
         let pause_handle = handle.clone();
         platform::observe_pauses(move |reason, paused| {
-            let bit = reason as u8;
-            pause_handle.shared().control.send_if_modified(|control| {
-                let before = control.paused;
-                if paused {
-                    control.paused |= bit;
-                } else {
-                    control.paused &= !bit;
-                }
-                control.paused != before
-            });
+            pause_handle.shared().set_paused(reason as u8, paused);
         });
 
         #[cfg(target_os = "macos")]
