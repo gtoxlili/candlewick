@@ -193,6 +193,8 @@ pub fn registered_samples(
         render(cx, window, &format!("holdings-empty-{theme}"));
     }
     cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+    // Dialogs show still, where their entrance ends.
+    cx.update(|cx| cx.set_reduce_motion(true));
     let (window, _root) = open(cx, 980., 640.);
     let form = cx
         .update_window(window, |_, window, cx| {

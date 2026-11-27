@@ -61,9 +61,16 @@ pub fn open(
     };
     let focus = form.read(cx).first_focus(cx);
     let content = form.clone();
-    window.open_dialog(cx, move |dialog, _, _| {
+    // The window's own fill lets the desktop through; a dialog sits on the
+    // popup surface instead, so what is under it does not show.
+    let palette_app = app.clone();
+    window.open_dialog(cx, move |dialog, _, cx| {
         let form = content.clone();
-        dialog.w(px(440.)).title(title).content(move |content, _, _| content.child(form.clone()))
+        dialog
+            .w(px(440.))
+            .bg(Palette::current(&palette_app, cx).popover.alpha(1.))
+            .title(title)
+            .content(move |content, _, _| content.child(form.clone()))
     });
     window.defer(cx, move |window, cx| window.focus(&focus, cx));
     form

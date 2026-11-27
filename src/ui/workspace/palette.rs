@@ -107,12 +107,14 @@ impl SearchPalette {
         self.regroup();
         let palette = cx.entity();
         let closed = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
+        let app = self.app.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
             let palette = palette.clone();
             let closed = closed.clone();
             dialog
                 .entrance(gpui_kit::component::dialog::DialogEntrance::Fade)
                 .w(px(600.))
+                .bg(Palette::current(&app, cx).popover.alpha(1.))
                 .p_0()
                 .margin_top(px(96.))
                 .close_button(false)
