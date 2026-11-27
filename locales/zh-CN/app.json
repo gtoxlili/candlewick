@@ -90,7 +90,9 @@
     "selectAll": "全选",
     "window": "窗口",
     "minimize": "最小化",
-    "closeWindow": "关闭窗口"
+    "closeWindow": "关闭窗口",
+    "view": "显示",
+    "newWindow": "新建窗口"
   },
   "error": {
     "saveFailed": "无法保存设置：%{error}",

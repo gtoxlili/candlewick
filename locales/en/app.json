@@ -90,7 +90,9 @@
     "selectAll": "Select All",
     "window": "Window",
     "minimize": "Minimize",
-    "closeWindow": "Close Window"
+    "closeWindow": "Close Window",
+    "view": "View",
+    "newWindow": "New Window"
   },
   "error": {
     "saveFailed": "Couldn't save settings: %{error}",

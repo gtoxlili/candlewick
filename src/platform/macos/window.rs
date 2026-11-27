@@ -89,6 +89,18 @@ pub fn relabel(cx: &mut gpui_kit::App) {
             MenuItem::action(t!("appMenu.paste"), Paste),
             MenuItem::action(t!("appMenu.selectAll"), SelectAll),
         ]),
+        Menu::new(t!("appMenu.view")).items([
+            MenuItem::action(t!("workspace.search"), crate::ui::workspace::actions::Search),
+            MenuItem::action(t!("appMenu.newWindow"), crate::ui::workspace::actions::NewWindow),
+            MenuItem::separator(),
+            MenuItem::action(
+                t!("workspace.toggleSidebar"),
+                crate::ui::workspace::actions::ToggleSidebar,
+            ),
+            MenuItem::action(t!("workspace.holdings"), crate::ui::workspace::actions::ShowHoldings),
+            MenuItem::action(t!("workspace.back"), crate::ui::workspace::actions::Back),
+            MenuItem::action(t!("workspace.forward"), crate::ui::workspace::actions::Forward),
+        ]),
         Menu::new(t!("appMenu.window")).items([
             MenuItem::action(t!("appMenu.minimize"), Minimize),
             MenuItem::action(t!("appMenu.closeWindow"), Close),

@@ -90,7 +90,9 @@
     "selectAll": "すべてを選択",
     "window": "ウインドウ",
     "minimize": "しまう",
-    "closeWindow": "ウインドウを閉じる"
+    "closeWindow": "ウインドウを閉じる",
+    "view": "表示",
+    "newWindow": "新規ウインドウ"
   },
   "error": {
     "saveFailed": "設定を保存できません：%{error}",
