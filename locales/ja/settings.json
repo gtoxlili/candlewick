@@ -8,7 +8,6 @@
     "watchlist": {
       "searching": "検索中…",
       "noResults": "見つかりません",
-      "added": "追加済み",
       "manual": "入力どおり追加",
       "liquidity": "流動性 %{value}"
     },

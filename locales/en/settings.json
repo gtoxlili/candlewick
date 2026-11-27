@@ -8,7 +8,6 @@
     "watchlist": {
       "searching": "Searching…",
       "noResults": "No results",
-      "added": "Added",
       "manual": "Add as typed",
       "liquidity": "%{value} liquidity"
     },

@@ -8,7 +8,6 @@
     "watchlist": {
       "searching": "正在搜索…",
       "noResults": "没有找到",
-      "added": "已添加",
       "manual": "手动添加",
       "liquidity": "流动性 %{value}"
     },
