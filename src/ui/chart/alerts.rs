@@ -30,6 +30,9 @@ pub struct AlertsPanel {
     app: App,
     model: Entity<ChartModel>,
     input: Entity<InputState>,
+    /// The instrument the alerts were read for; the chart's frequent
+    /// updates only reread them when it changes.
+    shown: Option<String>,
     alerts: Vec<Alert>,
     problem: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
@@ -56,13 +59,19 @@ impl AlertsPanel {
                         _ => {}
                     }
                 }),
-                cx.observe(&model, |this, _, cx| this.reload(cx)),
+                cx.observe(&model, |this, model, cx| {
+                    let id = model.read(cx).instrument().map(|instrument| instrument.id());
+                    if id != this.shown {
+                        this.reload(cx);
+                    }
+                }),
             ];
         let observers = vec![ui::observe(&app, Topic::Alerts, cx, |this, cx| this.reload(cx))];
         let mut panel = Self {
             app,
             model,
             input,
+            shown: None,
             alerts: Vec::new(),
             problem: None,
             _subscriptions: subscriptions,
