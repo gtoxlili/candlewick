@@ -9,8 +9,8 @@ use crate::{
     ui::{self, theme::Palette},
 };
 use gpui_kit::{
-    AppContext, Context, Div, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
-    Subscription, Task, Window,
+    AppContext, Context, Div, Entity, Focusable as _, IntoElement, ParentElement, Render,
+    SharedString, Styled, Subscription, Task, Window,
     component::{
         Sizable as _,
         button::{Button, ButtonVariants as _},
@@ -117,7 +117,6 @@ impl LongbridgeSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let editing = view.app_key.is_none();
         let app_key = cx.new(|cx| InputState::new(window, cx));
         let app_secret = cx.new(|cx| InputState::new(window, cx).masked(true));
         let access_token = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -133,17 +132,14 @@ impl LongbridgeSection {
             .collect();
         let observers = vec![
             ui::observe(&app, Topic::Locale, cx, |_, _| {}),
-            ui::observe(&app, Topic::Settings, cx, |this, cx| {
-                let view = api::get_longbridge(&this.app);
-                let editing = this.editing;
-                this.show(view, this.checking, this.error.clone(), cx);
-                this.editing = editing;
+            ui::observe(&app, Topic::Settings, cx, |this, _| {
+                this.view = api::get_longbridge(&this.app);
             }),
         ];
         Self {
             app,
             view,
-            editing,
+            editing: false,
             checking: false,
             check_seq: 0,
             error: None,
@@ -158,6 +154,7 @@ impl LongbridgeSection {
 
     /// Replaces the snapshot the section shows, with the status that goes
     /// with it.
+    #[cfg(all(target_os = "macos", feature = "test-support"))]
     pub(crate) fn show(
         &mut self,
         view: api::LongbridgeView,
@@ -168,7 +165,7 @@ impl LongbridgeSection {
         self.view = view;
         self.checking = checking;
         self.error = error;
-        self.editing = self.view.app_key.is_none();
+        self.editing = false;
         cx.notify();
     }
 
@@ -183,6 +180,7 @@ impl LongbridgeSection {
         self.editing = true;
         self.error = None;
         self.clear_inputs(window, cx);
+        self.app_key.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
@@ -223,7 +221,7 @@ impl LongbridgeSection {
         match api::set_longbridge(&self.app, None) {
             Ok(view) => {
                 self.view = view;
-                self.editing = true;
+                self.editing = false;
                 self.error = None;
                 self.clear_inputs(window, cx);
             }
@@ -386,8 +384,6 @@ impl Render for LongbridgeSection {
                 div().px_1().text_xs().text_color(Palette::current(&self.app, cx).muted).child(
                     Link::new("longbridge-keys")
                         .href("https://open.longbridge.com/")
-                        .whitespace_nowrap()
-                        .overflow_hidden()
                         .child(t!("settings.stocks.getKeys", source = source)),
                 ),
             );
@@ -398,8 +394,6 @@ impl Render for LongbridgeSection {
                     .px_1()
                     .text_xs()
                     .text_color(Palette::current(&self.app, cx).muted)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
                     .child(t!("settings.stocks.footnote")),
             );
         }

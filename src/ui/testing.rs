@@ -288,9 +288,7 @@ fn longbridge_state(state: &str) -> (api::LongbridgeView, bool, Option<SharedStr
     }
 }
 
-/// The Longbridge section alone and inside the settings window: an empty
-/// form, saved keys with what the account may quote, a login under way, and
-/// a failed login; both themes and every language whose text must fit.
+/// Longbridge's empty, editing, saved, checking and error states.
 fn longbridge_samples(cx: &mut HeadlessAppContext, app: &App) {
     use crate::i18n::Locale;
 
@@ -322,28 +320,15 @@ fn longbridge_samples(cx: &mut HeadlessAppContext, app: &App) {
         (window, created.unwrap())
     });
 
-    let (settings_window, settings) = cx.update(|cx| {
-        let handle = app.clone();
-        let mut options =
-            crate::window::window_options(cx, crate::window::Kind::Settings, "settings".to_owned());
-        options.focus = false;
-        options.show = false;
-        let mut created = None;
-        let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-            let view = cx.new(|cx| ui::settings::SettingsView::new(handle.clone(), window, cx));
-            created = Some(view.clone());
-            backdrop(view, &handle, cx)
-        })
-        .unwrap();
-        (window, created.unwrap())
-    });
+    let (settings_window, settings) = ui::settings::samples::open(cx, app, 680., 480.);
+    ui::settings::samples::navigate(cx, settings_window, &settings, ui::settings::Page::MarketData);
     let settings_section = cx.update(|cx| settings.read(cx).longbridge());
 
-    for (tag, locale) in [("en", Locale::En), ("ja", Locale::Ja)] {
+    for (tag, locale) in [("en", Locale::En), ("zh-CN", Locale::ZhCn), ("ja", Locale::Ja)] {
         cx.update(|_| crate::i18n::set(locale));
         app.notify(crate::app::Topic::Locale);
         cx.run_until_parked();
-        for state in ["empty", "saved", "checking", "error"] {
+        for state in ["empty", "editing", "saved", "checking", "error"] {
             let (view, checking, error) = longbridge_state(state);
             let (settings_view, settings_checking, settings_error) = longbridge_state(state);
             cx.update(|cx| {
@@ -353,6 +338,15 @@ fn longbridge_samples(cx: &mut HeadlessAppContext, app: &App) {
                 });
                 settings.update(cx, |_, cx| cx.notify());
             });
+            if state == "editing" {
+                for window in [section_window, settings_window] {
+                    cx.update_window(window, |_, window, cx| {
+                        window.render_frame(cx);
+                        window.click(("longbridge", 2usize), cx);
+                    })
+                    .unwrap();
+                }
+            }
             for (name, dark) in [("light", false), ("dark", true)] {
                 cx.update(|cx| ui::theme::apply(app, dark, cx));
                 render_png(cx, section_window, &format!("longbridge-{state}-{name}-{tag}"));
@@ -367,6 +361,9 @@ fn longbridge_samples(cx: &mut HeadlessAppContext, app: &App) {
     cx.update(|_| crate::i18n::set(Locale::En));
     app.notify(crate::app::Topic::Locale);
     cx.run_until_parked();
+    for window in [section_window, settings_window] {
+        cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+    }
 }
 
 /// The analysis toolbar over the chart: nothing drawn, drawings with an undo
@@ -1455,7 +1452,6 @@ pub fn run() {
     overlay_sample(&mut cx, &app);
     let mut windows = Vec::new();
     for (kind, width, height) in [
-        ("settings", 760., 600.),
         ("chart", 1200., 760.),
         ("chart-narrow", 880., 560.),
         ("holdings", 1200., 760.),
@@ -1483,29 +1479,12 @@ pub fn run() {
                 }));
                 options
             } else {
-                crate::window::window_options(
-                    cx,
-                    if kind == "settings" {
-                        crate::window::Kind::Settings
-                    } else {
-                        crate::window::Kind::Workspace
-                    },
-                    kind.to_owned(),
-                )
+                crate::window::window_options(cx, crate::window::Kind::Workspace, kind.to_owned())
             }
         });
         options.focus = false;
         options.show = false;
         let window = cx.update(|cx| match kind {
-            "settings" => {
-                gpui_kit::open_window(options, cx, |window, cx| {
-                    let view =
-                        cx.new(|cx| ui::settings::SettingsView::new(handle.clone(), window, cx));
-                    backdrop(view, &handle, cx)
-                })
-                .unwrap()
-                .0
-            }
             "chart" | "chart-narrow" => {
                 gpui_kit::open_window(options, cx, |window, cx| {
                     let instrument = handle.shared().model().settings.watchlist[0].clone();
@@ -1609,17 +1588,7 @@ pub fn run() {
     assert!(error.is_err(), "duplicate watchlist entries must be rejected");
     assert_eq!(crate::api::get_settings(&app), original);
 
-    for (locale_name, locale) in [("en", crate::i18n::Locale::En), ("ja", crate::i18n::Locale::Ja)]
-    {
-        crate::i18n::set(locale);
-        app.notify(crate::app::Topic::Locale);
-        cx.run_until_parked();
-        for (name, dark) in [("light", false), ("dark", true)] {
-            cx.update(|cx| ui::theme::apply(&app, dark, cx));
-            let settings = windows.iter().find(|(kind, _)| *kind == "settings").unwrap().1;
-            render_png(&mut cx, settings, &format!("settings-{locale_name}-{name}"));
-        }
-    }
+    ui::settings::samples::pages(&mut cx, &app, &render_png);
     crate::i18n::set(crate::i18n::Locale::En);
     app.notify(crate::app::Topic::Locale);
     cx.run_until_parked();
@@ -1655,7 +1624,7 @@ pub fn run() {
     hover_frame_sample(&mut cx, &app);
     chart_live_samples(&mut cx, &app);
     chart_reform_samples(&mut cx, &app);
-    display_samples(&mut cx, &app);
+    ui::settings::display_samples(&mut cx, &app, &render_png);
     palette_sample(&mut cx, &app, &windows);
     asset_overview_samples(&mut cx, &app);
     app.shared().model().settings.color_scheme = ColorScheme::RedUp;
@@ -1701,121 +1670,52 @@ fn palette_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyW
 fn keys_samples(cx: &mut HeadlessAppContext, app: &App) {
     use crate::{
         credentials::ApiKey,
-        i18n::Locale,
+        i18n::{self, Locale},
         market::ProviderId,
-        ui::settings::{SettingsView, keys::ApiKeysSection},
+        ui::settings::{Page, samples},
     };
 
-    type Sample = (AnyWindowHandle, Entity<ApiKeysSection>);
-
-    fn open_section(cx: &mut HeadlessAppContext, app: &App) -> Sample {
-        let handle = app.clone();
-        let mut section = None;
-        let window = cx.update(|cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: Default::default(),
-                    size: size(px(460.), px(640.)),
-                })),
-                focus: false,
-                show: false,
-                ..Default::default()
-            };
-            let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| ApiKeysSection::new(handle.clone(), window, cx));
-                section = Some(view.clone());
-                backdrop(view, &handle, cx)
-            })
-            .unwrap();
-            window
-        });
-        (window, section.unwrap())
-    }
-
-    fn open_settings(cx: &mut HeadlessAppContext, app: &App) -> Sample {
-        let handle = app.clone();
-        let mut view = None;
-        let window = cx.update(|cx| {
-            let mut options = crate::window::window_options(
-                cx,
-                crate::window::Kind::Settings,
-                "settings".to_owned(),
+    let original = i18n::current();
+    let (window, view) = samples::open(cx, app, 680., 480.);
+    samples::navigate(cx, window, &view, Page::Accounts);
+    let section = cx.update(|cx| view.read(cx).keys());
+    let states = [
+        ("none", None, false, false),
+        ("editing", Some(ProviderId::Okx), false, false),
+        ("saving", Some(ProviderId::Okx), true, false),
+        ("error", Some(ProviderId::Bybit), false, true),
+        ("saved", None, false, false),
+    ];
+    for (state, editing, busy, error) in states {
+        if state == "saved" {
+            app.shared().credentials().exchanges.insert(
+                ProviderId::Binance,
+                ApiKey {
+                    key: "aV3ryLongSavedKey123456".into(),
+                    secret: "fixture-secret".into(),
+                    passphrase: None,
+                },
             );
-            options.focus = false;
-            options.show = false;
-            let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-                let entity = cx.new(|cx| SettingsView::new(handle.clone(), window, cx));
-                view = Some(entity.clone());
-                backdrop(entity, &handle, cx)
+            app.notify(crate::app::Topic::Settings);
+            cx.run_until_parked();
+        }
+        for (tag, language) in [("en", Locale::En), ("zh-CN", Locale::ZhCn), ("ja", Locale::Ja)] {
+            samples::locale(cx, app, language);
+            cx.update_window(window, |_, window, cx| {
+                section.update(cx, |section, cx| {
+                    let problem = error.then(|| SharedString::from(t!("error.noReadPermission")));
+                    section.testing_state(editing, busy, problem, window, cx);
+                });
             })
             .unwrap();
-            window
-        });
-        let section = cx.update(|cx| view.unwrap().read(cx).keys());
-        (window, section)
-    }
-
-    fn state(
-        cx: &mut HeadlessAppContext,
-        (window, section): &Sample,
-        editing: Option<ProviderId>,
-        saving: bool,
-        problem: Option<&str>,
-    ) {
-        cx.update_window(*window, |_, window, cx| {
-            section.update(cx, |section, cx| {
-                section.testing_state(editing, saving, problem.map(SharedString::from), window, cx);
-            });
-        })
-        .unwrap();
-    }
-
-    // With no key saved: three "Not set" rows and no holdings rows.
-    let mut samples = vec![("keys-none", open_section(cx, app), open_settings(cx, app))];
-    // With a key saved: its masked form and the holdings rows appear.
-    app.shared().credentials().exchanges.insert(
-        ProviderId::Binance,
-        ApiKey {
-            key: "aV3ryLongSavedKey123456".into(),
-            secret: "the-secret".into(),
-            passphrase: None,
-        },
-    );
-    samples.push(("keys-saved", open_section(cx, app), open_settings(cx, app)));
-    // Editing OKX (three inputs) while the exchange confirms the key.
-    let (section, window) = (open_section(cx, app), open_settings(cx, app));
-    state(cx, &section, Some(ProviderId::Okx), true, None);
-    state(cx, &window, Some(ProviderId::Okx), true, None);
-    samples.push(("keys-saving", section, window));
-    // Editing Bybit after the exchange refused the key.
-    let (section, window) = (open_section(cx, app), open_settings(cx, app));
-    let refused = Some("The exchange refused this key.");
-    state(cx, &section, Some(ProviderId::Bybit), false, refused);
-    state(cx, &window, Some(ProviderId::Bybit), false, refused);
-    samples.push(("keys-error", section, window));
-
-    for (tag, locale) in [("en", Locale::En), ("ja", Locale::Ja)] {
-        cx.update(|_| crate::i18n::set(locale));
-        app.notify(crate::app::Topic::Locale);
-        cx.run_until_parked();
-        for (name, dark) in [("light", false), ("dark", true)] {
-            cx.update(|cx| ui::theme::apply(app, dark, cx));
-            for (kind, (window, _), (settings, _)) in &samples {
-                render_png(cx, *window, &format!("{kind}-{name}-{tag}"));
-                render_png(cx, *settings, &format!("settings-{kind}-{name}-{tag}"));
-            }
+            let name = format!("settings-accounts-{state}-{tag}");
+            samples::themes(cx, app, window, &name, &render_png);
         }
     }
-    cx.update(|_| crate::i18n::set(Locale::En));
-    app.notify(crate::app::Topic::Locale);
-    cx.run_until_parked();
     app.shared().credentials().exchanges.clear();
-}
-
-/// The Display section alone and inside the settings window, in both themes
-/// and both checked languages.
-fn display_samples(cx: &mut HeadlessAppContext, app: &App) {
-    crate::ui::settings::display_samples(cx, app, &render_png);
+    app.notify(crate::app::Topic::Settings);
+    samples::locale(cx, app, original);
+    cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
 }
 
 /// A separate entry point keeps visual checks for this feature focused.

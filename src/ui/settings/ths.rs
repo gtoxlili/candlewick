@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gpui_kit::{
-    AppContext, Context, Entity, Image, ImageFormat, IntoElement, ParentElement, Render, Styled,
-    Subscription, Task, Window,
+    AppContext, Context, Entity, Focusable as _, Image, ImageFormat, IntoElement, ParentElement,
+    Render, Styled, Subscription, Task, Window,
     component::{
         button::Button,
         input::{InputEvent, InputState},
         spinner::Spinner,
     },
-    div, img, px, white,
+    div, img, px,
 };
 
 use super::parts::{self, CredentialField, CredentialInput};
@@ -171,18 +171,22 @@ impl Render for ThsSection {
             id: "ths-key",
             label: t!("settings.onchain.field").into(),
             saved: state.key.clone().map(Into::into),
-            editing: self.editing || state.key.is_none(),
+            editing: self.editing,
             busy: self.busy,
             inputs: vec![CredentialInput {
                 label: t!("settings.onchain.field").into(),
                 state: self.key.clone(),
             }],
             error: self.error.clone().map(Into::into),
-            link: None,
-            on_edit: Box::new(move |_, cx| {
+            link: Some(parts::CredentialLink {
+                label: t!("settings.ths.getKey").into(),
+                url: "https://fuyao.aicubes.cn/admin".into(),
+            }),
+            on_edit: Box::new(move |window, cx| {
                 let _ = edit.update(cx, |this, cx| {
                     this.editing = true;
                     this.error = None;
+                    this.key.read(cx).focus_handle(cx).focus(window, cx);
                     cx.notify();
                 });
             }),
@@ -295,27 +299,27 @@ impl Render for ThsSection {
                         .child(buttons),
                 )
                 .child(
-                    div()
+                    ui::tabular(div())
                         .text_xs()
                         .text_color(if is_problem { p.red } else { p.muted })
-                        .whitespace_nowrap()
-                        .overflow_hidden()
                         .child(detail),
                 );
             if sign_in.is_some_and(|s| matches!(s.state, SignInState::Waiting)) {
                 let image = self.qr_image(sign_in.and_then(|s| s.qr.as_deref()));
+                // Keep the QR code's quiet zone light in either theme.
+                let light = Palette::new(false, Default::default());
                 let mut box_ = div()
                     .size(px(176.))
                     .p_4()
                     .rounded_lg()
-                    .bg(white())
+                    .bg(light.background)
                     .flex()
                     .items_center()
                     .justify_center();
                 if let Some(image) = image {
                     box_ = box_.child(img(image).size_full());
                 } else {
-                    box_ = box_.child(Spinner::new().color(gpui_kit::black()));
+                    box_ = box_.child(Spinner::new().color(light.muted));
                 }
                 row = row.child(div().flex().justify_center().py_2().child(box_));
             }
@@ -324,19 +328,7 @@ impl Render for ThsSection {
         let mut section = parts::section(t!("common.provider.ths"), &self.app, cx).child(group);
         if !configured {
             section = section.child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(p.muted)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(t!("settings.ths.footnote")),
-            );
-            section = section.child(
-                Button::new("ths-get-key")
-                    .compact()
-                    .label(t!("settings.ths.getKey"))
-                    .on_click(|_, _, cx| cx.open_url("https://fuyao.aicubes.cn/admin")),
+                div().px_1().text_xs().text_color(p.muted).child(t!("settings.ths.footnote")),
             );
         }
         section

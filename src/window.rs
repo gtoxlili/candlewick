@@ -132,9 +132,22 @@ pub fn show_instrument(app: &App, id: &str) -> io::Result<()> {
 }
 
 pub fn open_settings(app: &App) -> io::Result<()> {
+    open_settings_page(app, ui::settings::Page::General)
+}
+
+/// Opens Settings or raises its existing window on the requested page.
+pub fn open_settings_page(app: &App, page: ui::settings::Page) -> io::Result<()> {
     let handle = app.clone();
     dispatch(app, move |cx| {
         if let Some(window) = cx.global::<Windows>().settings {
+            let _ = window.update(cx, |root, window, cx| {
+                if let Ok(view) = root
+                    .downcast::<gpui_kit::base::Root>()
+                    .and_then(|root| root.read(cx).view().clone().downcast::<SettingsView>())
+                {
+                    view.update(cx, |view, cx| view.show_page(page, window, cx));
+                }
+            });
             raise(&handle, cx, window);
             return;
         }
@@ -142,7 +155,11 @@ pub fn open_settings(app: &App) -> io::Result<()> {
         let options = window_options(cx, Kind::Settings, t!("window.settings").to_owned());
         let view_app = handle.clone();
         match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| SettingsView::new(view_app, window, cx))
+            cx.new(|cx| {
+                let mut view = SettingsView::new(view_app, window, cx);
+                view.show_page(page, window, cx);
+                view
+            })
         }) {
             Ok((window, _)) => {
                 cx.global_mut::<Windows>().settings = Some(window);

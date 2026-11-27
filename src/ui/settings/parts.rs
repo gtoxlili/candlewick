@@ -1,20 +1,16 @@
 //! Shared settings layout and controls.
 
 use crate::{api, app::App, model::Settings, ui::theme::Palette};
-use gpui_kit::{Div, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui_kit::{Div, IntoElement, ParentElement, SharedString, Styled, base::StyledExt, div, px};
 
 /// A labeled settings section.
 pub fn section(title: impl Into<SharedString>, app: &App, cx: &gpui_kit::App) -> Div {
     let p = Palette::current(app, cx);
-    div().flex().flex_col().gap_2().child(
-        div()
-            .px_1()
-            .text_xs()
-            .text_color(p.muted)
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .child(title.into()),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(div().px_1().text_sm().font_medium().text_color(p.muted).child(title.into()))
 }
 
 /// A bordered group of settings rows.
@@ -35,9 +31,8 @@ pub fn problem(
     id: impl Into<gpui_kit::ElementId>,
     message: impl Into<SharedString>,
 ) -> impl IntoElement {
-    gpui_kit::component::alert::Alert::error(id, message.into())
-        .whitespace_nowrap()
-        .overflow_hidden()
+    use gpui_kit::component::{Sizable, alert::Alert};
+    Alert::error(id, message.into()).small()
 }
 
 /// A row containing a label and a switch.
@@ -144,7 +139,7 @@ impl CredentialField {
                 .child(div().whitespace_nowrap().child(self.label));
             if let Some(saved) = self.saved {
                 header = header.child(
-                    div()
+                    crate::ui::tabular(div())
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
@@ -186,7 +181,7 @@ impl CredentialField {
             if self.busy {
                 save_button = save_button.icon(Spinner::new()).loading(true);
             }
-            let incomplete = self.busy || !complete;
+            let incomplete = !self.busy && !complete;
             let mut actions = div().flex().items_center().gap_2();
             if let Some(link) = link {
                 actions = actions.child(link).child(div().flex_1());
@@ -218,11 +213,9 @@ impl CredentialField {
                 .gap_2()
                 .child(div().whitespace_nowrap().child(self.label))
                 .child(
-                    div()
+                    crate::ui::tabular(div())
                         .flex_1()
                         .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
                         .text_color(p.muted)
                         .text_xs()
                         .child(saved),
