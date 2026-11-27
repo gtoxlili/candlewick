@@ -84,6 +84,7 @@
       "published": "Published NAV",
       "latestQuote": "Latest quote",
       "navChange": "%{span} NAV change %{change}"
-    }
+    },
+    "costBasis": "Your cost"
   }
 }

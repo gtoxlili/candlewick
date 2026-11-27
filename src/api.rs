@@ -347,6 +347,26 @@ pub fn get_portfolio(app: &App) -> Portfolio {
     shared.model().portfolio()
 }
 
+/// The registered unit cost of `instrument`, weighted by quantity across
+/// its records, in the instrument's own quote currency; none unless every
+/// record of it states a cost.
+pub fn cost_basis(app: &App, instrument: &Instrument) -> Option<f64> {
+    let model = app.shared().model();
+    let id = instrument.id();
+    let records: Vec<_> =
+        model.manual.entries.iter().filter(|entry| entry.input.instrument.id() == id).collect();
+    if records.is_empty() {
+        return None;
+    }
+    let (mut amount, mut paid) = (0., 0.);
+    for record in records {
+        let cost = record.input.cost?;
+        amount += record.input.amount;
+        paid += record.input.amount * cost;
+    }
+    (amount > 0.).then(|| paid / amount)
+}
+
 pub fn get_manual_holdings(app: &App) -> Result<Vec<crate::manual::Holding>, crate::manual::Error> {
     let model = app.shared().model();
     match &model.manual.error {

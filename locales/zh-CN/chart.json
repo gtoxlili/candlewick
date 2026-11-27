@@ -84,6 +84,7 @@
       "published": "已公布净值",
       "latestQuote": "最新报价",
       "navChange": "%{span} 净值变化 %{change}"
-    }
+    },
+    "costBasis": "持仓成本"
   }
 }

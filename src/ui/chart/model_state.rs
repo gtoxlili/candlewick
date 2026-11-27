@@ -31,6 +31,8 @@ pub struct ChartModel {
     app: App,
     /// What the window asked to show; `instrument` is its newest record.
     target: Option<Instrument>,
+    /// The registered unit cost of the instrument, if the user holds it.
+    cost: Option<f64>,
     instrument_id: Option<String>,
     instrument: Option<Instrument>,
     spec: Option<ChartSpec>,
@@ -65,8 +67,19 @@ impl ChartModel {
         model.observers.push(ui::observe(&model.app, Topic::Settings, cx, |model, cx| {
             model.sync_instrument(cx)
         }));
+        model.observers.push(ui::observe(&model.app, Topic::Portfolio, cx, |model, cx| {
+            let cost = model.instrument.as_ref().and_then(|i| api::cost_basis(&model.app, i));
+            if cost != model.cost {
+                model.cost = cost;
+                cx.notify();
+            }
+        }));
         model.sync_instrument(cx);
         model
+    }
+
+    pub fn cost_basis(&self) -> Option<f64> {
+        self.cost
     }
 
     /// Shows `instrument` instead, keeping the window's own choices.
@@ -84,6 +97,7 @@ impl ChartModel {
         Self {
             app,
             target: None,
+            cost: None,
             instrument_id: None,
             instrument: None,
             spec: None,
@@ -362,6 +376,7 @@ impl ChartModel {
         // A settings change can add a provider key, which changes what the
         // provider offers this instrument: intervals, a book. Only the same
         // offer keeps the loaded chart.
+        self.cost = instrument.as_ref().and_then(|i| api::cost_basis(&self.app, i));
         if id == self.instrument_id && spec == self.spec {
             self.instrument = instrument;
             return;

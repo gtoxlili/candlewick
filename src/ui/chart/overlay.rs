@@ -406,6 +406,7 @@ impl Render for Overlay {
                                     decimals,
                                     day_offset,
                                     panning,
+                                    cost: model.cost_basis(),
                                 },
                                 &mut cache.borrow_mut(),
                                 window,

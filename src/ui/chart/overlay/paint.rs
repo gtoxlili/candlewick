@@ -61,6 +61,8 @@ pub struct PaintOptions {
     pub decimals: usize,
     pub day_offset: i64,
     pub panning: bool,
+    /// The registered unit cost, drawn as a line of its own.
+    pub cost: Option<f64>,
 }
 
 impl Painter<'_> {
@@ -245,7 +247,7 @@ pub fn paint(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let PaintOptions { palette, interval, decimals, day_offset, panning } = options;
+    let PaintOptions { palette, interval, decimals, day_offset, panning, cost } = options;
     let map = geometry::mapping(&frame);
     let plot = map.plot();
     if plot.w <= 0. || plot.h <= 0. {
@@ -341,6 +343,21 @@ pub fn paint(
             p.drawing(&d, &map, true, true, true);
         }
     });
+    if let Some(cost) = cost {
+        let y = map.y(cost);
+        if (plot.y..=plot.bottom()).contains(&y) {
+            let color = palette.amber;
+            p.line(
+                Point { x: plot.x, y },
+                Point { x: plot.right(), y },
+                color.alpha(0.7),
+                1.,
+                true,
+            );
+            p.text(t!("chart.costBasis").to_owned(), plot.x + 6., y - 15., color, 10.);
+            p.tag(format::price(cost, decimals), plot.right() + 3., y, color);
+        }
+    }
     for drawing in &analysis.drawings {
         if let Drawing::Level { price, .. } = drawing {
             let color = if analysis.selected.as_deref() == Some(drawing.id()) {
