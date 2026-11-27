@@ -493,7 +493,7 @@ fn path(
     controls: &[[(f64, f64); 3]],
     fill_path: bool,
     bottom: f64,
-) -> Option<Path<Pixels>> {
+) -> Option<Path> {
     let first = *points.first()?;
     let mut path = if fill_path { PathBuilder::fill() } else { PathBuilder::stroke(px(2.0)) };
     path.move_to(at(bounds, first));
@@ -517,7 +517,7 @@ fn area_band(
     x0: f64,
     x1: f64,
     bottom: f64,
-) -> Option<Path<Pixels>> {
+) -> Option<Path> {
     let interp = |x: f64| -> Option<f64> {
         let mut previous = points.first().copied()?;
         for point in &points[1..] {

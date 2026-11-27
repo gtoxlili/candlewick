@@ -212,7 +212,7 @@ pub(crate) fn window_options(cx: &mut gpui_kit::App, label: &str, title: String)
         _ => unreachable!(),
     };
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(width), px(height)), cx)),
+        window_bounds: Some(WindowBounds::centered(None, size(px(width), px(height)), cx)),
         titlebar: Some(gpui_kit::TitlebarOptions {
             title: Some(title.into()),
             ..gpui_kit::component::TitleBar::title_bar_options()
