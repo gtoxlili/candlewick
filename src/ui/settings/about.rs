@@ -437,8 +437,11 @@ pub fn samples(
         let created: Rc<RefCell<Option<Entity<super::SettingsView>>>> = Rc::new(RefCell::new(None));
         let slot = created.clone();
         let window = cx.update(|cx| {
-            let mut options =
-                crate::window::window_options(cx, "settings", t!("window.settings").to_owned());
+            let mut options = crate::window::window_options(
+                cx,
+                crate::window::Kind::Settings,
+                t!("window.settings").to_owned(),
+            );
             options.focus = false;
             options.show = false;
             gpui_kit::open_window(options, cx, |window, cx| {

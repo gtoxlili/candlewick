@@ -7,15 +7,14 @@ use super::{
     model_state::ChartModel,
 };
 use crate::{
-    api, format,
+    format,
     market::{Book, FeedState, Onchain, ProviderId, StatsSpan},
     model::Instrument,
     ui::{prefs::Mode, tabular, theme::Palette, widgets},
 };
 use gpui_kit::{
     Animation, AnimationExt, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _,
-    WeakEntity, Window, div, px,
+    ParentElement, Render, SharedString, Styled, Window, div, px,
 };
 use gpui_kit::{
     assets::IconName,
@@ -23,7 +22,6 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
-        popover::{Popover, PopoverState},
     },
     prelude::FluentBuilder as _,
 };
@@ -122,14 +120,14 @@ fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
 
 /// The instrument as the title bar names it: the short name, the dimmed
 /// part after it, and where a pool trades.
-struct InstrumentName {
-    name: String,
-    detail: String,
-    venue: Option<String>,
+pub(crate) struct InstrumentName {
+    pub name: String,
+    pub detail: String,
+    pub venue: Option<String>,
 }
 
 impl InstrumentName {
-    fn of(instrument: &Instrument) -> Self {
+    pub fn of(instrument: &Instrument) -> Self {
         if instrument.provider == ProviderId::DexScreener {
             let venue = instrument.venue.as_ref().map(|venue| {
                 let mut parts = vec![venue.chain.clone()];
@@ -441,137 +439,6 @@ impl Render for LiveBadge {
             .whitespace_nowrap()
             .child(dot)
             .child(label)
-    }
-}
-
-pub struct InstrumentPicker {
-    pub model: Entity<ChartModel>,
-}
-
-impl Render for InstrumentPicker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let app = self.model.read(cx).app().clone();
-        let palette = Palette::current(&app, cx);
-        let model = self.model.read(cx);
-        let instrument = model.instrument().cloned();
-        let current = instrument.as_ref().map(Instrument::id);
-
-        let mut watchlist = api::get_settings(model.app()).watchlist;
-        if let Some(instrument) = &instrument
-            && !watchlist.iter().any(|entry| entry.id() == instrument.id())
-        {
-            watchlist.push(instrument.clone());
-        }
-
-        let name = instrument.as_ref().map(InstrumentName::of);
-        let label = div()
-            .flex()
-            .items_baseline()
-            .gap_1()
-            .min_w_0()
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(13.))
-                    .whitespace_nowrap()
-                    .child(name.as_ref().map(|name| name.name.clone()).unwrap_or_default()),
-            )
-            .child(
-                div()
-                    .text_color(palette.muted)
-                    .text_size(px(13.))
-                    .whitespace_nowrap()
-                    .child(name.as_ref().map(|name| name.detail.clone()).unwrap_or_default()),
-            )
-            .children(name.as_ref().and_then(|name| {
-                name.venue.clone().map(|venue| {
-                    div()
-                        .ml(px(8.))
-                        .text_color(palette.muted)
-                        .text_size(px(12.))
-                        .whitespace_nowrap()
-                        .child(venue)
-                })
-            }));
-
-        if watchlist.len() < 2 {
-            return div()
-                .id("InstrumentPicker")
-                .size_full()
-                .flex()
-                .items_center()
-                .child(div().h(px(24.)).px(px(8.)).flex().items_center().child(label));
-        }
-
-        let entries: Vec<(String, InstrumentName)> =
-            watchlist.iter().map(|entry| (entry.id(), InstrumentName::of(entry))).collect();
-        let entries = std::rc::Rc::new(entries);
-        let current = current.unwrap_or_default();
-        let entity = self.model.clone();
-
-        let picker = Popover::new("chart-instrument")
-            // The list sits 4px from the edge, as a select's does: the
-            // popover's own 12px would put it 16px in.
-            .p(px(4.))
-            .trigger(
-                Button::new("chart-instrument-trigger")
-                    .ghost()
-                    .compact()
-                    .tooltip(t!("chart.switch"))
-                    .accessibility_label(t!("chart.switch"))
-                    .h(px(24.))
-                    .px(px(8.))
-                    .rounded(px(12.))
-                    .child(label)
-                    .child(
-                        div()
-                            .ml(px(4.))
-                            .text_color(palette.muted)
-                            .child(Icon::new(IconName::ChevronsUpDown).size(px(12.))),
-                    ),
-            )
-            .content(move |_, _, cx| {
-                let popover: WeakEntity<PopoverState> = cx.entity().downgrade();
-                let rows = entries.iter().enumerate().map(|(index, (id, name))| {
-                    let entity = entity.clone();
-                    let pick = id.clone();
-                    let selected = *id == current;
-                    let popover = popover.clone();
-                    div()
-                        .id(SharedString::from(format!("instrument-{index}")))
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_baseline()
-                        .gap_1()
-                        .whitespace_nowrap()
-                        .when(selected, |row| row.bg(palette.fill_strong))
-                        .when(!selected, |row| row.hover(move |row| row.bg(palette.fill)))
-                        .child(
-                            div()
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .child(name.name.clone()),
-                        )
-                        .child(div().text_color(palette.muted).child(name.detail.clone()))
-                        .on_click(move |_, window, cx| {
-                            let _ = popover.update(cx, |state, cx| state.dismiss(window, cx));
-                            entity.update(cx, |model, _| model.select_instrument(pick.clone()));
-                        })
-                });
-                div()
-                    .id("chart-instrument-list")
-                    .test_support()
-                    .flex()
-                    .flex_col()
-                    .min_w(px(180.))
-                    .children(rows)
-            });
-        div().id("InstrumentPicker").size_full().flex().items_center().child(picker)
     }
 }
 

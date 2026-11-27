@@ -32,6 +32,8 @@ const ID_HOLDINGS: &str = "holdings";
 /// Any row of the holdings submenu: all of them open the window.
 const ID_HOLDINGS_ROW: &str = "holdings-row";
 const ID_SETTINGS: &str = "settings";
+const ID_SEARCH: &str = "search";
+const ID_EMPTY: &str = "empty";
 const ID_UPDATE: &str = "update";
 const ID_CHECK_UPDATE: &str = "check-update";
 const ID_QUIT: &str = "quit";
@@ -684,7 +686,7 @@ fn build_menu(layout: &Layout, holdings: Option<&Holdings>) -> Result<Menu> {
         menu.append(&PredefinedMenuItem::separator())?;
     }
     if watchlist.is_empty() {
-        menu.append(&MenuItem::with_id("empty", t!("tray.emptyWatchlist"), false, None))?;
+        menu.append(&MenuItem::with_id(ID_EMPTY, t!("tray.emptyWatchlist"), true, None))?;
     } else {
         for instrument in watchlist {
             let id = format!("{INSTRUMENT_PREFIX}{}", instrument.id());
@@ -716,6 +718,7 @@ fn build_menu(layout: &Layout, holdings: Option<&Holdings>) -> Result<Menu> {
         menu.append(&Submenu::with_id_and_items("synced-menu", title, true, &refs)?)?;
     }
     menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&MenuItem::with_id(ID_SEARCH, t!("tray.search"), true, None))?;
     if let Some(version) = update {
         let title = t!("tray.update", version = version);
         menu.append(&MenuItem::with_id(ID_UPDATE, title, true, None))?;
@@ -745,6 +748,7 @@ fn on_menu_event(app: &App, event: MenuEvent) {
     let action = match event.id().as_ref() {
         ID_HOLDINGS | ID_HOLDINGS_ROW => Action::Holdings,
         ID_SETTINGS => Action::Settings,
+        ID_SEARCH | ID_EMPTY => Action::Search,
         ID_UPDATE => Action::Update,
         ID_CHECK_UPDATE => Action::CheckUpdate,
         ID_QUIT => Action::Quit,

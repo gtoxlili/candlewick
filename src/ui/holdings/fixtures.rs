@@ -159,7 +159,11 @@ pub fn registered_samples(
     let open = |cx: &mut gpui_kit::HeadlessAppContext, width: f32, height: f32| {
         let mut root = None;
         let window = cx.update(|cx| {
-            let mut options = crate::window::window_options(cx, "holdings", "Holdings".into());
+            let mut options = crate::window::window_options(
+                cx,
+                crate::window::Kind::Workspace,
+                "Holdings".into(),
+            );
             options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
                 Default::default(),
                 size(px(width), px(height)),
@@ -167,7 +171,15 @@ pub fn registered_samples(
             options.show = false;
             options.focus = false;
             gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| super::HoldingsView::new(app.clone(), window, cx));
+                let view = cx.new(|cx| {
+                    ui::workspace::Workspace::new(
+                        app.clone(),
+                        crate::window::Route::Portfolio,
+                        false,
+                        window,
+                        cx,
+                    )
+                });
                 root = Some(view.clone());
                 ui::testing::backdrop(view, app, cx)
             })
@@ -183,34 +195,17 @@ pub fn registered_samples(
         render(cx, window, &format!("holdings-empty-{theme}"));
     }
     cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
-    let open_manual = |cx: &mut gpui_kit::HeadlessAppContext| {
-        let mut manual = None;
-        let window = cx.update(|cx| {
-            let options = crate::window::window_options(
-                cx,
-                "manual-holdings",
-                t!("holdings.manual.title").to_owned(),
-            );
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions { show: false, focus: false, ..options },
-                cx,
-                |window, cx| {
-                    let view = cx.new(|cx| super::ManualView::new(app.clone(), window, cx));
-                    manual = Some(view.clone());
-                    ui::testing::backdrop(view, app, cx)
-                },
-            )
-            .unwrap()
-            .0
-        });
-        (window, manual.unwrap())
-    };
-    let (window, manual_view) = open_manual(cx);
+    let (window, _root) = open(cx, 980., 640.);
+    let form = cx
+        .update_window(window, |_, window, cx| {
+            super::registration::open(app, super::registration::Target::New, window, cx)
+        })
+        .unwrap();
     for (theme, dark) in [("light", false), ("dark", true)] {
         cx.update(|cx| ui::theme::apply(app, dark, cx));
         render(cx, window, &format!("registration-empty-{theme}"));
     }
-    let picker = cx.update(|cx| manual_view.read(cx).picker());
+    let picker = cx.update(|cx| form.read(cx).picker());
     ui::instrument_picker::sample_results(cx, window, &picker, "黄金", results());
     render(cx, window, "registration-search-dark");
     cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
@@ -279,43 +274,34 @@ pub fn registered_samples(
             app.shared().model().quotes.remove(&pending.id());
         }
         app.notify(crate::app::Topic::Portfolio);
-        let (manager, manual_view) = open_manual(cx);
-        for (theme, dark) in [("light", false), ("dark", true)] {
-            cx.update(|cx| ui::theme::apply(app, dark, cx));
-            render(cx, manager, &format!("registration-records-{tag}-460-{theme}"));
-        }
-        if tag == "zh" {
-            cx.update_window(manager, |_, window, cx| {
-                window.click(
-                    gpui_kit::SharedString::from(format!("manual-delete-{}", entries[0].id)),
-                    cx,
-                )
-            })
-            .unwrap();
-            render(cx, manager, "registration-delete-dark");
-            cx.update_window(manager, |_, window, cx| {
-                window.click(
-                    gpui_kit::SharedString::from(format!("manual-keep-{}", entries[0].id)),
-                    cx,
-                )
-            })
-            .unwrap();
-        }
+        let (manager, _root) = open(cx, 980., 640.);
         for (entry, kind) in [(&entries[0], "fund"), (&entries[1], "gold")] {
             cx.update_window(manager, |_, window, cx| {
-                manual_view.update(cx, |this, cx| this.begin_edit(entry, window, cx));
+                let target = super::registration::Target::Edit(Box::new(entry.clone()));
+                super::registration::open(app, target, window, cx);
             })
             .unwrap();
             for (theme, dark) in [("light", false), ("dark", true)] {
                 cx.update(|cx| ui::theme::apply(app, dark, cx));
                 render(cx, manager, &format!("registration-edit-{kind}-{tag}-{theme}"));
             }
+            if tag == "zh" && kind == "fund" {
+                cx.update_window(manager, |_, window, cx| window.click("registration-remove", cx))
+                    .unwrap();
+                render(cx, manager, "registration-delete-dark");
+            }
+            cx.update_window(manager, |_, window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                window.close_dialog(cx);
+            })
+            .unwrap();
         }
         cx.update_window(manager, |_, window, _| window.remove_window()).unwrap();
         // The real settings window includes the watchlist and holdings access rows.
         let mut settings = None;
         let window = cx.update(|cx| {
-            let mut options = crate::window::window_options(cx, "settings", "Settings".into());
+            let mut options =
+                crate::window::window_options(cx, crate::window::Kind::Settings, "Settings".into());
             options.show = false;
             options.focus = false;
             gpui_kit::open_window(options, cx, |window, cx| {

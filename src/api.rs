@@ -1,6 +1,5 @@
-//! Operations for the settings and chart windows.
-
-use std::sync::atomic::Ordering;
+//! What the windows call to read and change settings, keys, quotes and
+//! holdings.
 
 use crate::app::{App, Topic};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
@@ -13,7 +12,7 @@ use crate::{
     market::{
         self, Candle, ChartSpec, LiveEvent, ProviderId, Search, Trade, dexscreener, longbridge, ths,
     },
-    model::{self, Instrument, Settings, Shared},
+    model::{self, Instrument, Settings},
     platform,
     portfolio::Portfolio,
     update::{self, UpdateView},
@@ -30,8 +29,6 @@ pub enum CommandError {
     LoginItem(String),
     #[error(transparent)]
     Market(#[from] market::Error),
-    #[error("{0}")]
-    Window(String),
 }
 
 fn save_failed(error: &std::io::Error) -> String {
@@ -74,7 +71,6 @@ pub fn save_settings(app: &App, settings: Settings) -> CmdResult<Settings> {
     if settings.currency != before.currency {
         app.notify(Topic::Portfolio);
     }
-    window::sync_chart(app);
     Ok(settings)
 }
 
@@ -393,11 +389,6 @@ fn manual_changed(app: &App) {
     app.notify(Topic::Portfolio);
 }
 
-pub fn open_holdings(app: &App) -> CmdResult<()> {
-    window::open_holdings(app).map_err(|e| CommandError::Window(e.to_string()))?;
-    Ok(())
-}
-
 /// `hk_abc1…wxyz`
 fn masked(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
@@ -409,84 +400,97 @@ fn masked(key: &str) -> String {
     format!("{head}…{tail}")
 }
 
-/// The instrument id the chart window should show.
-pub fn get_chart_instrument(app: &App) -> Option<String> {
-    let shared = app.shared();
-    shared.model().chart.clone()
+/// The instrument an id names, when the watchlist, a registered holding or
+/// the synced Tonghuashun watchlist uses it.
+pub fn known_instrument(app: &App, id: &str) -> Option<Instrument> {
+    app.shared().model().instrument(id).cloned()
 }
 
-/// Shows the instrument `id` in the chart window (switching it if already open).
-pub fn open_chart(app: &App, id: String) -> CmdResult<()> {
-    window::open_chart(app, &id).map_err(|e| CommandError::Window(e.to_string()))?;
-    Ok(())
+/// The newest record of `instrument`: a watchlist entry carries the name
+/// and tick size the user added it with, which a search result may lack.
+pub fn current_instrument(app: &App, instrument: &Instrument) -> Instrument {
+    known_instrument(app, &instrument.id()).unwrap_or_else(|| instrument.clone())
 }
 
-/// The instrument `id` names, for a chart of one outside the watchlist (the
-/// synced Tonghuashun watchlist's).
-pub fn chart_instrument(app: &App, id: String) -> CmdResult<Instrument> {
-    let shared = app.shared();
-    instrument(shared, &id)
-}
-
-pub fn chart_spec(app: &App, id: String) -> CmdResult<ChartSpec> {
-    let shared = app.shared();
-    let instrument = instrument(shared, &id)?;
-    Ok(instrument.provider.provider().chart_spec(&instrument))
+pub fn chart_spec(instrument: &Instrument) -> ChartSpec {
+    instrument.provider.provider().chart_spec(instrument)
 }
 
 pub async fn chart_history(
-    app: &App,
-    id: String,
+    instrument: Instrument,
     interval: u32,
     end: Option<f64>,
     limit: usize,
 ) -> CmdResult<Vec<Candle>> {
-    let shared = app.shared();
-    let instrument = instrument(shared, &id)?;
     Ok(instrument.provider.provider().history(&instrument, interval, end, limit).await?)
 }
 
-pub async fn chart_trades(app: &App, id: String, limit: usize) -> CmdResult<Vec<Trade>> {
-    let shared = app.shared();
-    let instrument = instrument(shared, &id)?;
+pub async fn chart_trades(instrument: Instrument, limit: usize) -> CmdResult<Vec<Trade>> {
     Ok(instrument.provider.provider().recent_trades(&instrument, limit).await?)
 }
 
-/// Starts streaming `id` into `events`; returns a handle for `chart_stream_stop`.
-pub fn chart_stream(app: &App, id: String, events: UnboundedSender<LiveEvent>) -> CmdResult<u32> {
-    let shared = app.shared();
-    let instrument = instrument(shared, &id)?;
-    let (stop, stopped) = oneshot::channel();
-    let handle = shared.next_stream.fetch_add(1, Ordering::Relaxed);
-    shared.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(handle, stop);
-    let stream = instrument.provider.provider().stream(instrument, stopped, events);
-    let app = app.clone();
-    let task_app = app.clone();
-    app.spawn(async move {
-        stream.await;
-        // A stream also ends on its own once its window is gone.
-        task_app.shared().streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
-    });
-    Ok(handle)
-}
+/// A live stream of one instrument into `events`; dropping it stops the
+/// stream. A stream also ends on its own once `events` has no receiver.
+pub struct Stream(#[allow(dead_code)] oneshot::Sender<()>);
 
-pub fn chart_stream_stop(app: &App, handle: u32) {
-    let shared = app.shared();
-    shared.streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+pub fn chart_stream(
+    app: &App,
+    instrument: Instrument,
+    events: UnboundedSender<LiveEvent>,
+) -> Stream {
+    let (stop, stopped) = oneshot::channel();
+    app.spawn(instrument.provider.provider().stream(instrument, stopped, events));
+    Stream(stop)
 }
 
 /// Opens the instrument's page on its provider's website in the browser.
-pub fn open_link(app: &App, id: String) -> CmdResult<()> {
-    let shared = app.shared();
-    let instrument = instrument(shared, &id)?;
-    if let Some(link) = instrument.provider.provider().chart_spec(&instrument).link {
+pub fn open_link(instrument: &Instrument) {
+    if let Some(link) = chart_spec(instrument).link {
         platform::open_url(&link);
     }
-    Ok(())
 }
 
-fn instrument(shared: &Shared, id: &str) -> CmdResult<Instrument> {
-    let model = shared.model();
-    let found = model.instrument(id).cloned();
-    found.ok_or_else(|| CommandError::Invalid(t!("error.notInWatchlist", id = id)))
+/// Adds `instrument` to the end of the watchlist; the first entry also
+/// takes the bar unless the bar shows the total.
+pub fn add_to_watchlist(app: &App, instrument: Instrument) -> CmdResult<Settings> {
+    let mut settings = get_settings(app);
+    if settings.watchlist.iter().any(|entry| entry.id() == instrument.id()) {
+        return Ok(settings);
+    }
+    let mut entry = instrument;
+    entry.pinned = settings.watchlist.is_empty() && !settings.holdings_in_bar;
+    settings.watchlist.push(entry);
+    save_settings(app, settings)
+}
+
+pub fn remove_from_watchlist(app: &App, id: &str) -> CmdResult<Settings> {
+    let mut settings = get_settings(app);
+    let was_pinned = settings.instrument(id).is_some_and(|entry| entry.pinned);
+    settings.watchlist.retain(|entry| entry.id() != id);
+    if was_pinned && let Some(first) = settings.watchlist.first_mut() {
+        first.pinned = true;
+    }
+    save_settings(app, settings)
+}
+
+/// Moves the entry `id` to `index` in the watchlist.
+pub fn move_in_watchlist(app: &App, id: &str, index: usize) -> CmdResult<Settings> {
+    let mut settings = get_settings(app);
+    let Some(from) = settings.watchlist.iter().position(|entry| entry.id() == id) else {
+        return Ok(settings);
+    };
+    let entry = settings.watchlist.remove(from);
+    let index = index.min(settings.watchlist.len());
+    settings.watchlist.insert(index, entry);
+    save_settings(app, settings)
+}
+
+/// Shows `id` in the bar, in place of whatever the bar showed.
+pub fn pin(app: &App, id: &str) -> CmdResult<Settings> {
+    let mut settings = get_settings(app);
+    for entry in &mut settings.watchlist {
+        entry.pinned = entry.id() == id;
+    }
+    settings.holdings_in_bar = false;
+    save_settings(app, settings)
 }

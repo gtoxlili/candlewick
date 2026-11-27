@@ -23,6 +23,7 @@ mod manual;
 mod market;
 mod model;
 mod net;
+#[macro_use]
 mod platform;
 mod portfolio;
 mod sign;
@@ -126,10 +127,10 @@ pub fn run() {
             {
                 log::warn!("cannot write {}: {e}", marker.display());
             }
-            if platform::SETTINGS_ON_FIRST_RUN
-                && let Err(e) = window::open_settings(&handle)
+            if platform::OPEN_ON_FIRST_RUN
+                && let Err(e) = window::reopen(&handle)
             {
-                log::error!("cannot open settings: {e}");
+                log::error!("cannot open a window: {e}");
             }
         }
     });

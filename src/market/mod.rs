@@ -499,6 +499,7 @@ pub fn set_status(app: &App, provider: ProviderId, status: Status) {
     }
     bar::request_render(app);
     app.notify(crate::app::Topic::Portfolio);
+    app.notify(crate::app::Topic::Quotes);
 }
 
 /// Every quote consumer reads the same price. Source time, when supplied,
@@ -525,6 +526,7 @@ pub fn record_quote(
 /// Called at each provider's existing coalescing/poll boundary.
 pub fn quotes_changed(app: &App) {
     bar::request_render(app);
+    app.notify(crate::app::Topic::Quotes);
     if !app.shared().model().manual.entries.is_empty() {
         app.notify(crate::app::Topic::Portfolio);
     }

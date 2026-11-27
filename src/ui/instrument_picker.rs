@@ -63,6 +63,12 @@ pub struct InstrumentPicker {
 }
 impl EventEmitter<Selected> for InstrumentPicker {}
 
+impl gpui_kit::Focusable for InstrumentPicker {
+    fn focus_handle(&self, cx: &gpui_kit::App) -> gpui_kit::FocusHandle {
+        self.input.focus_handle(cx)
+    }
+}
+
 impl InstrumentPicker {
     pub fn new(
         app: App,

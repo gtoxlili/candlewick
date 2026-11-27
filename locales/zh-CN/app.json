@@ -35,7 +35,7 @@
     "viewHoldings": "查看持仓…",
     "otherAssets": "其他 %{count} 项",
     "readFailedBecause": "%{exchange}读取失败：%{error}",
-    "emptyWatchlist": "在设置中添加自选",
+    "emptyWatchlist": "搜索并加入自选",
     "checkUpdate": "检查更新…",
     "update": "更新到 %{version} 并重新启动",
     "settings": "设置…",
@@ -43,7 +43,8 @@
     "thsWatchlist": "同花顺自选",
     "thsSignedOut": "登录已过期 · 在设置中重新登录",
     "thsReadFailed": "读取失败：%{error}",
-    "thsSkipped": "另有 %{count} 项无行情"
+    "thsSkipped": "另有 %{count} 项无行情",
+    "search": "搜索行情…"
   },
   "session": {
     "pre": "盘前",
@@ -85,7 +86,6 @@
     "duplicate": "重复添加：%{symbol}",
     "onePinned": "菜单栏只能显示一个",
     "onePinned_windows": "任务栏只能显示一个",
-    "notInWatchlist": "不在自选中：%{id}",
     "loginItem": "无法修改开机启动：%{error}",
     "noApiKey": "%{source}不使用 API Key",
     "keyIncomplete": "请填写完整的 API Key 和 Secret",

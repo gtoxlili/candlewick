@@ -1,4 +1,5 @@
-//! The chart window.
+//! An instrument's chart: live candles or published values, the order book
+//! and trades, and the analysis drawn over them. A workspace shows it.
 
 pub mod analysis;
 pub mod canvas;
@@ -17,18 +18,16 @@ pub mod viewport;
 use crate::{
     app::{App, Topic},
     market::Presentation,
+    model::Instrument,
     ui::{prefs::SideTab, theme::Palette, widgets},
 };
 use canvas::PriceCanvas;
 use gpui_kit::{
     AppContext, Context, Entity, Global, InteractiveElement as _, IntoElement, KeyBinding,
     ParentElement, Render, SharedString, Styled, Task, TestSupportExt as _, Window,
-    component::{Sizable as _, TitleBar},
-    div,
-    prelude::FluentBuilder as _,
-    px,
+    component::Sizable as _, div, prelude::FluentBuilder as _, px,
 };
-use header::{Hero, InstrumentPicker, LiveBadge, ModeToggle};
+use header::{Hero, LiveBadge, ModeToggle};
 use model::DrawingKind;
 use model_state::ChartModel;
 use overlay::Overlay;
@@ -51,7 +50,6 @@ pub struct ChartView {
     hero: Entity<Hero>,
     mode: Entity<ModeToggle>,
     live: Entity<LiveBadge>,
-    picker: Entity<InstrumentPicker>,
     order_book: Entity<OrderBookPanel>,
     trades: Entity<TradesPanel>,
     hover: Entity<HoverCard>,
@@ -61,9 +59,30 @@ pub struct ChartView {
     _observers: Vec<Task<()>>,
 }
 impl ChartView {
-    pub fn new(app: App, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let model = cx.new(|cx| ChartModel::new(app.clone(), cx));
+    pub fn new(
+        app: App,
+        instrument: Instrument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let model = cx.new(|cx| ChartModel::new(app.clone(), instrument, cx));
         Self::with_model(app, model, window, cx)
+    }
+
+    /// Shows `instrument` in this chart.
+    pub fn show(&mut self, instrument: Instrument, cx: &mut Context<Self>) {
+        self.model.update(cx, |model, cx| model.show(instrument, cx));
+    }
+
+    /// The feed's state and the source's page, for the title bar.
+    pub fn title_items(&self, cx: &mut gpui_kit::App) -> impl IntoElement {
+        div()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(self.live.clone())
+            .child(header::link_button(&self.model, cx))
     }
 
     /// Build a chart around a prepared model, without starting a feed.
@@ -73,14 +92,10 @@ impl ChartView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut observers = super::setup(&app, window, cx);
-        observers.push(super::observe_title(&app, window, cx, |view, cx| {
-            view.notify_header(cx);
-            view.title()
-        }));
-        observers.push(super::observe(&app, Topic::Settings, cx, |view, cx| {
-            view.notify_header(cx);
-        }));
+        let observers = vec![
+            super::observe(&app, Topic::Locale, cx, |view, cx| view.notify_header(cx)),
+            super::observe(&app, Topic::Settings, cx, |view, cx| view.notify_header(cx)),
+        ];
         let overlay = cx.new(|cx| Overlay::new(model.clone(), cx));
         let hover = cx.new(|_| HoverCard::new(model.clone()));
         let canvas =
@@ -99,7 +114,6 @@ impl ChartView {
             hero: cx.new(|_| Hero { model: model.clone() }),
             mode: cx.new(|_| ModeToggle { model: model.clone() }),
             live: cx.new(|_| LiveBadge { model: model.clone() }),
-            picker: cx.new(|_| InstrumentPicker { model: model.clone() }),
             order_book: cx.new(|_| OrderBookPanel::new(model.clone())),
             trades: cx.new(|_| TradesPanel::new(model.clone())),
             hover,
@@ -123,7 +137,6 @@ impl ChartView {
         self.hero.update(cx, |_, cx| cx.notify());
         self.mode.update(cx, |_, cx| cx.notify());
         self.live.update(cx, |_, cx| cx.notify());
-        self.picker.update(cx, |_, cx| cx.notify());
         self.stats.update(cx, |_, cx| cx.notify());
     }
     fn cancel(&mut self, _: &actions::Cancel, _: &mut Window, cx: &mut Context<Self>) {
@@ -174,15 +187,6 @@ impl ChartView {
     }
     fn tool_measure(&mut self, _: &actions::ToolMeasure, _: &mut Window, cx: &mut Context<Self>) {
         self.choose_tool(analysis::Tool::Drawing(DrawingKind::Measure), cx);
-    }
-    fn title(&self) -> String {
-        let model = self.app.shared().model();
-        model
-            .chart
-            .as_deref()
-            .and_then(|id| model.instrument(id))
-            .map(|instrument| t!("window.chart", pair = instrument.pair_label()))
-            .unwrap_or_default()
     }
 }
 impl Render for ChartView {
@@ -253,7 +257,7 @@ impl Render for ChartView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(super::theme::glass(cx))
+            .pt_2()
             .text_color(palette.foreground)
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::delete_drawing))
@@ -263,36 +267,6 @@ impl Render for ChartView {
             .on_action(cx.listener(Self::tool_trend))
             .on_action(cx.listener(Self::tool_fib))
             .on_action(cx.listener(Self::tool_measure))
-            .child(
-                TitleBar::new()
-                    .bg(gpui_kit::component::Theme::global(cx).transparent)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .child(self.picker.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(if presentation == Presentation::Trading { 112. } else { 140. }))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .child(self.live.clone()),
-                    )
-                    .child(
-                        div()
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .pr(px(8.))
-                            .child(header::link_button(&self.model, cx)),
-                    ),
-            )
             .child(
                 div()
                     .flex()

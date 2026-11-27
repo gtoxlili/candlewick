@@ -1,5 +1,6 @@
-//! The holdings window: one number for everything the exchanges hold,
-//! how it splits, and the accounts and positions under it.
+//! The holdings: one number for everything synced and registered, how it
+//! splits, and the accounts, platforms and positions under it. A workspace
+//! shows it.
 
 pub mod summary;
 
@@ -7,8 +8,7 @@ mod allocation;
 mod aside;
 mod assets;
 mod hero;
-mod manual;
-pub(crate) use manual::ManualView;
+pub mod registration;
 mod tiles;
 
 #[cfg(all(target_os = "macos", feature = "test-support"))]
@@ -26,11 +26,11 @@ use crate::{
 use gpui_kit::{
     AppContext as _, Context, Entity, Hsla, IntoElement, ParentElement, Render, SharedString,
     Styled, Task, UniformListScrollHandle, Window,
-    component::{Sizable as _, TitleBar, button::Button, button::ButtonVariants as _},
+    component::{Sizable as _, button::Button, button::ButtonVariants as _},
     div, px,
 };
 
-use super::{observe, observe_title, setup, theme::Palette, widgets};
+use super::{observe, theme::Palette, widgets};
 
 /// Numbers this recent count as live: the dot by the title and at the end of
 /// the allocation bar stays lit.
@@ -81,8 +81,8 @@ pub struct HoldingsView {
 
 impl HoldingsView {
     pub fn new(app: App, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut observers = setup(&app, window, cx);
-        observers.push(observe_title(&app, window, cx, |_, _| t!("window.holdings").to_owned()));
+        let _ = window;
+        let mut observers = Vec::new();
         observers.push(observe(&app, crate::app::Topic::Portfolio, cx, |view, cx| {
             let next = api::get_portfolio(&view.app);
             let moved = match (view.portfolio.total, next.total) {
@@ -250,55 +250,41 @@ impl HoldingsView {
     }
 }
 
+impl HoldingsView {
+    /// The freshness of the numbers and the command to register a holding,
+    /// for the title bar.
+    pub fn title_items(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::current(&self.app, cx);
+        let status = (!self.portfolio.accounts.is_empty()).then(|| {
+            let (status, text) = Self::freshness(&self.portfolio.accounts, portfolio::now_ms());
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px_2()
+                .text_size(px(12.))
+                .text_color(palette.muted)
+                .child(widgets::status_dot(status, palette))
+                .child(super::tabular(div().whitespace_nowrap().child(text)))
+        });
+        let app = self.app.clone();
+        div().flex().items_center().gap_1().children(status).child(
+            Button::new("register-holding")
+                .ghost()
+                .small()
+                .icon(gpui_kit::assets::IconName::Plus)
+                .label(t!("holdings.manual.title"))
+                .on_click(move |_, window, cx| {
+                    registration::open(&app, registration::Target::New, window, cx);
+                }),
+        )
+    }
+}
+
 impl Render for HoldingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(&self.app, cx);
         let now = portfolio::now_ms();
-        let mut bar = TitleBar::new()
-            .bg(gpui_kit::component::Theme::global(cx).transparent)
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .whitespace_nowrap()
-                    .child(t!("holdings.title")),
-            )
-            .child(div().flex_1());
-        if !self.portfolio.accounts.is_empty() {
-            let (status, text) = Self::freshness(&self.portfolio.accounts, now);
-            bar = bar.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded_full()
-                    .px_2()
-                    .text_size(px(12.))
-                    .text_color(palette.muted)
-                    .child(widgets::status_dot(status, palette))
-                    .child(super::tabular(div().whitespace_nowrap().child(text))),
-            );
-        }
-        let app = self.app.clone();
-        let manage = self.app.clone();
-        bar = bar.child(
-            Button::new("manage-manual")
-                .ghost()
-                .small()
-                .label(t!("holdings.manual.title"))
-                .on_click(move |_, _, _| {
-                    let _ = crate::window::open_manual_holdings(&manage);
-                }),
-        );
-        bar = bar.child(
-            Button::new("manage-keys").ghost().small().label(t!("holdings.manageKeys")).on_click(
-                move |_, _, cx| {
-                    let _ = crate::window::open_settings(&app);
-                    cx.stop_propagation();
-                },
-            ),
-        );
-
         let body =
             if self.portfolio.accounts.is_empty() && self.portfolio.manual_holdings.is_empty() {
                 empty_portfolio(self.app.clone(), palette)
@@ -364,9 +350,8 @@ impl Render for HoldingsView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(super::theme::glass(cx))
+            .pt_2()
             .text_color(palette.foreground)
-            .child(bar)
             .children(self.portfolio.manual_error.clone().map(|error| {
                 div().px(px(16.)).text_size(px(11.)).text_color(palette.red).child(error)
             }))
@@ -430,8 +415,8 @@ fn empty_portfolio(app: App, palette: Palette) -> gpui_kit::Div {
                 ),
         )
         .child(Button::new("add-manual").primary().label(t!("holdings.manual.title")).on_click(
-            move |_, _, _| {
-                let _ = crate::window::open_manual_holdings(&add);
+            move |_, window, cx| {
+                registration::open(&add, registration::Target::New, window, cx);
             },
         ))
         .child(

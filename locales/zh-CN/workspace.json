@@ -1,0 +1,26 @@
+{
+  "workspace": {
+    "holdings": "持仓",
+    "holdingsCaption": "全部账户",
+    "holdingsEmpty": "连接或登记",
+    "watchlist": "自选",
+    "watchlistEmpty": "搜索币对、股票、基金或黄金，加入这里。",
+    "addInstrument": "加入自选",
+    "search": "搜索",
+    "searchPlaceholder": "币对、股票、基金、黄金、链上代币",
+    "searchHint": "输入代码或名称",
+    "noResults": "没有找到",
+    "yours": "我的",
+    "hintOpen": "打开",
+    "hintNewWindow": "新窗口",
+    "hintAdd": "加入自选",
+    "openInNewWindow": "在新窗口中打开",
+    "addToWatchlist": "加入自选",
+    "removeFromWatchlist": "移出自选",
+    "showInBar": "显示在菜单栏",
+    "showInBar_windows": "显示在任务栏",
+    "toggleSidebar": "显示或隐藏边栏",
+    "back": "后退",
+    "forward": "前进"
+  }
+}

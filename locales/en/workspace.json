@@ -1,0 +1,26 @@
+{
+  "workspace": {
+    "holdings": "Holdings",
+    "holdingsCaption": "All accounts",
+    "holdingsEmpty": "Connect or register",
+    "watchlist": "Watchlist",
+    "watchlistEmpty": "Search for a pair, stock, fund or gold and add it here.",
+    "addInstrument": "Add to watchlist",
+    "search": "Search",
+    "searchPlaceholder": "Pairs, stocks, funds, gold, on-chain tokens",
+    "searchHint": "Type a code or a name",
+    "noResults": "Nothing found",
+    "yours": "Yours",
+    "hintOpen": "Open",
+    "hintNewWindow": "New window",
+    "hintAdd": "Add to watchlist",
+    "openInNewWindow": "Open in New Window",
+    "addToWatchlist": "Add to Watchlist",
+    "removeFromWatchlist": "Remove from Watchlist",
+    "showInBar": "Show in Menu Bar",
+    "showInBar_windows": "Show in Taskbar",
+    "toggleSidebar": "Show or hide the sidebar",
+    "back": "Back",
+    "forward": "Forward"
+  }
+}

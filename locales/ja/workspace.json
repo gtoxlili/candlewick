@@ -1,0 +1,26 @@
+{
+  "workspace": {
+    "holdings": "資産",
+    "holdingsCaption": "すべての口座",
+    "holdingsEmpty": "連携または登録",
+    "watchlist": "ウォッチリスト",
+    "watchlistEmpty": "通貨ペア、株式、投信、金を検索して追加できます。",
+    "addInstrument": "ウォッチリストに追加",
+    "search": "検索",
+    "searchPlaceholder": "通貨ペア、株式、投信、金、オンチェーントークン",
+    "searchHint": "コードまたは名前を入力",
+    "noResults": "見つかりません",
+    "yours": "マイリスト",
+    "hintOpen": "開く",
+    "hintNewWindow": "新規ウインドウ",
+    "hintAdd": "ウォッチリストに追加",
+    "openInNewWindow": "新規ウインドウで開く",
+    "addToWatchlist": "ウォッチリストに追加",
+    "removeFromWatchlist": "ウォッチリストから削除",
+    "showInBar": "メニューバーに表示",
+    "showInBar_windows": "タスクバーに表示",
+    "toggleSidebar": "サイドバーの表示/非表示",
+    "back": "戻る",
+    "forward": "進む"
+  }
+}

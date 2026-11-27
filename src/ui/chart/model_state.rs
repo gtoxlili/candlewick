@@ -29,6 +29,8 @@ use crate::{
 /// State shared by all parts of one chart window. Mutation commands notify observers.
 pub struct ChartModel {
     app: App,
+    /// What the window asked to show; `instrument` is its newest record.
+    target: Option<Instrument>,
     instrument_id: Option<String>,
     instrument: Option<Instrument>,
     spec: Option<ChartSpec>,
@@ -46,7 +48,7 @@ pub struct ChartModel {
     generation: u64,
     market_epoch: u64,
     refreshing: BTreeSet<u32>,
-    stream: Option<u32>,
+    stream: Option<api::Stream>,
     tasks: Vec<Task<()>>,
     observers: Vec<Task<()>>,
     persist_task: Option<Task<()>>,
@@ -56,17 +58,21 @@ pub struct ChartModel {
 }
 
 impl ChartModel {
-    pub fn new(app: App, cx: &mut Context<Self>) -> Self {
+    pub fn new(app: App, instrument: Instrument, cx: &mut Context<Self>) -> Self {
         let prefs = UiPrefs::load(&crate::app::config_dir().join("ui.json"));
         let mut model = Self::empty(app, prefs);
-        model.observers.push(ui::observe(&model.app, Topic::ChartInstrument, cx, |model, cx| {
-            model.sync_instrument(cx)
-        }));
+        model.target = Some(instrument);
         model.observers.push(ui::observe(&model.app, Topic::Settings, cx, |model, cx| {
             model.sync_instrument(cx)
         }));
         model.sync_instrument(cx);
         model
+    }
+
+    /// Shows `instrument` instead, keeping the window's own choices.
+    pub fn show(&mut self, instrument: Instrument, cx: &mut Context<Self>) {
+        self.target = Some(instrument);
+        self.sync_instrument(cx);
     }
 
     fn empty(app: App, prefs: UiPrefs) -> Self {
@@ -77,6 +83,7 @@ impl ChartModel {
         let _ = analysis.take_persist();
         Self {
             app,
+            target: None,
             instrument_id: None,
             instrument: None,
             spec: None,
@@ -113,6 +120,7 @@ impl ChartModel {
     ) -> Self {
         let mut model = Self::empty(app, UiPrefs::default());
         let secs = market.interval();
+        model.target = instrument.clone();
         model.instrument_id = instrument.as_ref().map(Instrument::id);
         model.instrument = instrument;
         model.spec = Some(spec);
@@ -307,12 +315,9 @@ impl ChartModel {
         self.schedule_save(cx);
         cx.notify();
     }
-    pub fn select_instrument(&self, id: String) {
-        let _ = api::open_chart(&self.app, id);
-    }
     pub fn open_link(&self) {
-        if let Some(id) = &self.instrument_id {
-            let _ = api::open_link(&self.app, id.clone());
+        if let Some(instrument) = &self.instrument {
+            api::open_link(instrument);
         }
     }
 
@@ -350,24 +355,24 @@ impl ChartModel {
     }
 
     fn sync_instrument(&mut self, cx: &mut Context<Self>) {
-        let id = api::get_chart_instrument(&self.app);
-        let spec = id.as_ref().and_then(|id| api::chart_spec(&self.app, id.clone()).ok());
+        let instrument =
+            self.target.as_ref().map(|target| api::current_instrument(&self.app, target));
+        let id = instrument.as_ref().map(Instrument::id);
+        let spec = instrument.as_ref().map(api::chart_spec);
         // A settings change can add a provider key, which changes what the
         // provider offers this instrument: intervals, a book. Only the same
         // offer keeps the loaded chart.
         if id == self.instrument_id && spec == self.spec {
-            self.instrument =
-                id.as_ref().and_then(|id| api::chart_instrument(&self.app, id.clone()).ok());
+            self.instrument = instrument;
             return;
         }
-        self.stop_stream();
+        self.stream = None;
         self.tasks.clear();
         self.generation = self.generation.wrapping_add(1);
         self.market_epoch = self.market_epoch.wrapping_add(1);
         self.refreshing.clear();
         self.instrument_id = id.clone();
-        self.instrument =
-            id.as_ref().and_then(|id| api::chart_instrument(&self.app, id.clone()).ok());
+        self.instrument = instrument;
         self.spec = spec;
         self.market = None;
         self.analysis_revision = None;
@@ -411,52 +416,39 @@ impl ChartModel {
         cx.notify();
     }
 
-    fn stop_stream(&mut self) {
-        if let Some(handle) = self.stream.take() {
-            api::chart_stream_stop(&self.app, handle);
-        }
-    }
     fn keep(&mut self, task: Task<()>) {
         self.tasks.retain(|task| !task.is_ready());
         self.tasks.push(task);
     }
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.instrument_id.clone() else {
+        let Some(instrument) = self.instrument.clone() else {
             return;
         };
         let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
-        match api::chart_stream(&self.app, id, send) {
-            Ok(handle) => {
-                self.stream = Some(handle);
-                let generation = self.generation;
-                let task = cx.spawn(async move |weak, cx| {
-                    while let Some(event) = recv.recv().await {
-                        if weak
-                            .update(cx, |model, cx| {
-                                if model.generation == generation {
-                                    model.apply_event(event, cx);
-                                }
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    let _ = weak.update(cx, |model, cx| {
+        self.stream = Some(api::chart_stream(&self.app, instrument, send));
+        let generation = self.generation;
+        let task = cx.spawn(async move |weak, cx| {
+            while let Some(event) = recv.recv().await {
+                if weak
+                    .update(cx, |model, cx| {
                         if model.generation == generation {
-                            model.stream = None;
-                            model.apply_event(LiveEvent::State { state: FeedState::Offline }, cx);
-                            model.retry_connect(cx);
+                            model.apply_event(event, cx);
                         }
-                    });
-                });
-                self.keep(task);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
             }
-            Err(_) => {
-                self.apply_event(LiveEvent::State { state: FeedState::Offline }, cx);
-                self.retry_connect(cx);
-            }
-        }
+            let _ = weak.update(cx, |model, cx| {
+                if model.generation == generation {
+                    model.stream = None;
+                    model.apply_event(LiveEvent::State { state: FeedState::Offline }, cx);
+                    model.retry_connect(cx);
+                }
+            });
+        });
+        self.keep(task);
     }
     fn retry_connect(&mut self, cx: &mut Context<Self>) {
         let generation = self.generation;
@@ -560,13 +552,12 @@ impl ChartModel {
         older: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(id) = self.instrument_id.clone() else {
+        let Some(instrument) = self.instrument.clone() else {
             return;
         };
         let generation = self.generation;
-        let app = self.app.clone();
         let request = ui::run(&self.app, async move {
-            api::chart_history(&app, id, token.interval, end, limit).await
+            api::chart_history(instrument, token.interval, end, limit).await
         });
         let task = cx.spawn(async move |weak, cx| {
             let result = request.await;
@@ -622,12 +613,11 @@ impl ChartModel {
         if !self.spec.as_ref().is_some_and(|spec| spec.trades) {
             return;
         }
-        let Some(id) = self.instrument_id.clone() else {
+        let Some(instrument) = self.instrument.clone() else {
             return;
         };
         let generation = self.generation;
-        let app = self.app.clone();
-        let request = ui::run(&self.app, async move { api::chart_trades(&app, id, 40).await });
+        let request = ui::run(&self.app, async move { api::chart_trades(instrument, 40).await });
         let task = cx.spawn(async move |weak, cx| {
             if let Ok(Ok(trades)) = request.await {
                 let _ = weak.update(cx, |model, cx| {
@@ -643,7 +633,7 @@ impl ChartModel {
         self.keep(task);
     }
     fn refresh(&mut self, interval: u32, cx: &mut Context<Self>) {
-        let Some(id) = self.instrument_id.clone() else {
+        let Some(instrument) = self.instrument.clone() else {
             return;
         };
         if !self.market.as_ref().and_then(|m| m.series(interval)).is_some_and(|s| s.ready())
@@ -653,11 +643,10 @@ impl ChartModel {
         }
         let generation = self.generation;
         let epoch = self.market_epoch;
-        let app = self.app.clone();
         let request =
             ui::run(
                 &self.app,
-                async move { api::chart_history(&app, id, interval, None, 3).await },
+                async move { api::chart_history(instrument, interval, None, 3).await },
             );
         let task = cx.spawn(async move |weak, cx| {
             let result = request.await;
@@ -753,7 +742,6 @@ impl ChartModel {
 }
 impl Drop for ChartModel {
     fn drop(&mut self) {
-        self.stop_stream();
         self.save_prefs();
     }
 }
@@ -791,7 +779,7 @@ mod tests {
         );
         let app = cx.update(|cx| App::new(cx, runtime.handle().clone(), shared));
         let instrument = app.shared().model().settings.watchlist[0].clone();
-        let spec = api::chart_spec(&app, instrument.id()).unwrap();
+        let spec = api::chart_spec(&instrument);
         let market = Market::new(spec.intervals[0]);
         let model = cx.new(|_| ChartModel::with_market(app, Some(instrument), spec, market));
         model.update(&mut cx, |model, cx| {
@@ -802,6 +790,7 @@ mod tests {
             let old_token = model.market.as_mut().unwrap().begin_history();
             let old_interval = model.market.as_ref().unwrap().current().interval();
             let generation = model.generation();
+            model.target = None;
             model.sync_instrument(cx);
             assert!(model.instrument().is_none());
             assert!(model.market().is_none());

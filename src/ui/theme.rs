@@ -16,6 +16,8 @@ pub struct Palette {
     pub border: Hsla,
     pub input: Hsla,
     pub panel: Hsla,
+    /// The workspace's sidebar column, under its rows.
+    pub sidebar: Hsla,
     pub fill: Hsla,
     pub fill_strong: Hsla,
     pub popover: Hsla,
@@ -122,6 +124,7 @@ impl Palette {
             border: color(line, 0.1),
             input: color(line, if dark { 0.13 } else { 0.12 }),
             panel: color(surface, if dark { 0.035 } else { 0.5 }),
+            sidebar: if dark { color(0x000000, 0.16) } else { color(line, 0.035) },
             fill: color(line, if dark { 0.055 } else { 0.045 }),
             fill_strong: color(line, if dark { 0.09 } else { 0.075 }),
             popover: color(popover, if dark { 0.94 } else { 0.92 }),

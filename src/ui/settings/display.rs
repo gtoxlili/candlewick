@@ -189,8 +189,11 @@ pub fn samples(
         let handle = app.clone();
         let mut section = None;
         let window = cx.update(|cx| {
-            let mut options =
-                crate::window::window_options(cx, "settings", t!("window.settings").to_owned());
+            let mut options = crate::window::window_options(
+                cx,
+                crate::window::Kind::Settings,
+                t!("window.settings").to_owned(),
+            );
             options.window_bounds = Some(WindowBounds::Windowed(Bounds {
                 origin: Default::default(),
                 size: size(px(460.), px(1800.)),

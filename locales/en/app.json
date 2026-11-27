@@ -35,7 +35,7 @@
     "viewHoldings": "View Holdings…",
     "otherAssets": "Others (%{count})",
     "readFailedBecause": "Couldn't read %{exchange}: %{error}",
-    "emptyWatchlist": "Add to Your Watchlist in Settings",
+    "emptyWatchlist": "Search to Add to Your Watchlist",
     "checkUpdate": "Check for Updates…",
     "update": "Update to %{version} and Restart",
     "settings": "Settings…",
@@ -43,7 +43,8 @@
     "thsWatchlist": "Tonghuashun Watchlist",
     "thsSignedOut": "Signed out · sign in again in Settings",
     "thsReadFailed": "Couldn't read it: %{error}",
-    "thsSkipped": "%{count} more not quoted here"
+    "thsSkipped": "%{count} more not quoted here",
+    "search": "Search Markets…"
   },
   "session": {
     "pre": "Pre-market",
@@ -85,7 +86,6 @@
     "duplicate": "Already added: %{symbol}",
     "onePinned": "Only one entry can show in the menu bar",
     "onePinned_windows": "Only one entry can show in the taskbar",
-    "notInWatchlist": "Not in the watchlist: %{id}",
     "loginItem": "Couldn't change starting with Windows: %{error}",
     "noApiKey": "%{source} doesn't use API keys",
     "keyIncomplete": "Fill in the API key and secret",

@@ -1,4 +1,5 @@
-//! The native windows: settings, chart and holdings.
+//! The windows: workspaces, which show the holdings and charts beside the
+//! watchlist, and the settings.
 
 use std::{
     future::Future,
@@ -21,6 +22,7 @@ pub mod settings;
 pub mod testing;
 pub mod theme;
 pub mod widgets;
+pub mod workspace;
 
 /// Hold the returned task in the view; dropping it stops observation.
 pub fn observe<V: 'static>(

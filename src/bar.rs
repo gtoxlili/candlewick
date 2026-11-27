@@ -268,6 +268,8 @@ pub enum Action {
     /// The chart of the instrument with this id.
     Chart(String),
     Holdings,
+    /// Find any instrument, in or out of the watchlist.
+    Search,
     Settings,
     CheckUpdate,
     /// Restart into the downloaded update.
@@ -277,8 +279,9 @@ pub enum Action {
 
 pub fn perform(app: &App, action: Action) {
     let result = match action {
-        Action::Chart(id) => window::open_chart(app, &id),
-        Action::Holdings => window::open_holdings(app),
+        Action::Chart(id) => window::show_instrument(app, &id),
+        Action::Holdings => window::show(app, window::Route::Portfolio),
+        Action::Search => window::search(app),
         Action::Settings => window::open_settings(app),
         Action::CheckUpdate => window::open_settings(app).map(|()| update::check_now(app)),
         Action::Update => {
@@ -542,7 +545,7 @@ fn synced(model: &Model) -> Option<SyncedMenu> {
 }
 
 /// The first feed that isn't live explains itself; empty while all are.
-fn caption(model: &Model) -> String {
+pub(crate) fn caption(model: &Model) -> String {
     model
         .symbols()
         .into_keys()

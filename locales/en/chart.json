@@ -7,7 +7,6 @@
     "live": "Live",
     "connecting": "Connecting",
     "reconnecting": "Reconnecting",
-    "switch": "Switch",
     "openOn": "Open on %{source}",
     "span_rolling24h": "24h",
     "span_today": "today",

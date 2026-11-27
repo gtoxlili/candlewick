@@ -1,4 +1,4 @@
-use gpui_kit::Window;
+use gpui_kit::{AnyWindowHandle, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::HWND,
@@ -7,13 +7,24 @@ use windows::Win32::{
 
 use crate::app::App;
 
+/// Where a title bar's own content starts: after the traffic lights on
+/// macOS, after a margin on Windows.
+pub const TITLE_BAR_LEADING: f32 = 12.;
+
+/// Shows or hides a workspace's sidebar.
+pub const TOGGLE_SIDEBAR: &str = "ctrl-b";
+
 pub const ACTIVATION_RAISES_WINDOWS: bool = false;
 
 pub fn init(_app: &App, _cx: &mut gpui_kit::App) {}
 pub fn relabel(_cx: &mut gpui_kit::App) {}
 
-pub fn will_show(_app: &App, _cx: &mut gpui_kit::App, _label: &str) {
+pub fn will_show(_cx: &mut gpui_kit::App) {
     super::set_efficiency_mode(false);
+}
+
+pub fn raise(_app: &App, cx: &mut gpui_kit::App, window: AnyWindowHandle) {
+    let _ = window.update(cx, |_, window, _| bring_to_front(window));
 }
 
 fn hwnd(window: &Window) -> Option<HWND> {

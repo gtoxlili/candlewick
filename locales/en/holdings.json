@@ -1,7 +1,5 @@
 {
   "holdings": {
-    "title": "Holdings",
-    "manageKeys": "Manage API keys",
     "byValue": "By value",
     "byChange": "By price move",
     "positionsCount": "Positions %{n}",
@@ -54,17 +52,13 @@
     "smallHideOne": "Hide %{count} small asset",
     "manual": {
       "title": "Registered holdings",
-      "add": "Add holding",
-      "edit": "Edit",
       "save": "Save",
       "cancel": "Cancel",
       "delete": "Delete",
       "platform": "Platform / account",
       "amount": "Quantity (%{unit})",
       "cost": "Unit cost (%{currency}, optional)",
-      "costShort": "Cost %{value}",
       "search": "Search funds, gold, stocks or pairs…",
-      "empty": "No registered holdings yet. Search above to add one.",
       "invalidName": "Enter a platform or account name (1–80 characters)",
       "invalidNumber": "Enter a valid quantity and optional unit cost",
       "notFound": "This holding no longer exists",
@@ -74,7 +68,10 @@
       "limit": "Up to %{max} registered holdings",
       "platformPlaceholder": "e.g. Alipay, brokerage account",
       "amountPlaceholder": "Units, shares or grams",
-      "costPlaceholder": "Optional, for cost-based P&L"
+      "costPlaceholder": "Optional, for cost-based P&L",
+      "editTitle": "Edit holding",
+      "instrument": "Instrument",
+      "keep": "Keep"
     },
     "emptyTitle": "Your holdings, in one place",
     "emptyDetail": "Register holdings from a supported market source, or open Settings to sync Binance, Bybit or OKX using a read-only API key."

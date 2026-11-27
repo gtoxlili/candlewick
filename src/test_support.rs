@@ -46,7 +46,7 @@ fn verify_topics(app: &crate::app::App) {
         Topic::Portfolio,
         Topic::Ths,
         Topic::Update,
-        Topic::ChartInstrument,
+        Topic::Quotes,
     ];
     for topic in topics {
         app.notify(topic);

@@ -45,6 +45,7 @@ const CHECK_UPDATE: u32 = 5;
 const HOLDINGS: u32 = 6;
 const OPEN_HOLDINGS: u32 = 7;
 /// Watchlist row n has this id plus n.
+const SEARCH: u32 = 8;
 const FIRST_ROW: u32 = 100;
 /// Row n of the holdings submenu has this id plus n; every one opens the
 /// holdings window.
@@ -159,7 +160,7 @@ impl Open {
             }
             if view.watchlist.is_empty() {
                 let empty = HSTRING::from(escape(t!("tray.emptyWatchlist")));
-                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &empty)?;
+                AppendMenuW(menu, MF_STRING, SEARCH as usize, &empty)?;
             } else {
                 open.ids = view.watchlist.iter().map(|instrument| instrument.id()).collect();
                 if !view.caption.is_empty() {
@@ -185,6 +186,8 @@ impl Open {
                 InsertMenuItemW(menu, u32::MAX, true, &item)?;
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+            let search = HSTRING::from(escape(t!("tray.search")));
+            AppendMenuW(menu, MF_STRING, SEARCH as usize, &search)?;
             if let Some(version) = &view.update {
                 let title = escape(&t!("tray.update", version = version));
                 AppendMenuW(menu, MF_STRING, UPDATE as usize, &HSTRING::from(title))?;
@@ -367,6 +370,7 @@ impl Open {
         match command {
             HOLDINGS | OPEN_HOLDINGS => Some(Action::Holdings),
             SETTINGS => Some(Action::Settings),
+            SEARCH => Some(Action::Search),
             UPDATE => Some(Action::Update),
             CHECK_UPDATE => Some(Action::CheckUpdate),
             QUIT => Some(Action::Quit),

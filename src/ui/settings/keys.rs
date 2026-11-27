@@ -326,7 +326,9 @@ impl ApiKeysSection {
             .child(
                 Button::new("open-holdings").label(t!("settings.holdings.open")).ghost().on_click(
                     move |_, _, cx| {
-                        if let Err(error) = api::open_holdings(&app) {
+                        if let Err(error) =
+                            crate::window::show(&app, crate::window::Route::Portfolio)
+                        {
                             let _ = weak.update(cx, |this, cx| {
                                 this.holdings_problem = Some(error.to_string().into());
                                 cx.notify();

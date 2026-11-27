@@ -61,6 +61,22 @@ icons! {
     TrendingUp => "trending-up",
     Undo2 => "undo-2",
 
+    // Named by the workspace: its title bar, sidebar, menus and alerts.
+    AppWindow => "app-window",
+    ArrowLeft => "arrow-left",
+    ArrowRight => "arrow-right",
+    Bell => "bell",
+    BellPlus => "bell-plus",
+    BellRing => "bell-ring",
+    Copy => "copy",
+    PanelLeft => "panel-left",
+    Pencil => "pencil",
+    Pin => "pin",
+    PinOff => "pin-off",
+    Settings => "settings",
+    Star => "star",
+    Wallet => "wallet",
+
     // Drawn by GPUI Kit components the windows use: the select, text inputs,
     // title bar controls, alerts, buttons and spinner, plus the searchable
     // list and menu rows inside them.

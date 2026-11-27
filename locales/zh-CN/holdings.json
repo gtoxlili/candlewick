@@ -1,7 +1,5 @@
 {
   "holdings": {
-    "title": "持仓",
-    "manageKeys": "管理 API Key",
     "byValue": "按价值",
     "byChange": "按价格变动",
     "positionsCount": "合约 %{n}",
@@ -54,17 +52,13 @@
     "smallHideOne": "收起 %{count} 个小额资产",
     "manual": {
       "title": "登记持仓",
-      "add": "新增持仓",
-      "edit": "编辑",
       "save": "保存",
       "cancel": "取消",
       "delete": "删除",
       "platform": "平台 / 账户",
       "amount": "持有数量 (%{unit})",
       "cost": "成本单价 (%{currency}，选填)",
-      "costShort": "成本 %{value}",
       "search": "搜索基金、黄金、股票或交易对…",
-      "empty": "暂未登记持仓，在上方搜索并选择标的即可添加",
       "invalidName": "请填写平台或账户名称（1–80 个字符）",
       "invalidNumber": "请填写有效的持有数量和成本单价",
       "notFound": "未找到该持仓记录",
@@ -74,7 +68,10 @@
       "limit": "最多支持 %{max} 条登记持仓",
       "platformPlaceholder": "如：支付宝、招商银行、招商证券",
       "amountPlaceholder": "份额、股数或克数",
-      "costPlaceholder": "选填，用于计算持仓盈亏"
+      "costPlaceholder": "选填，用于计算持仓盈亏",
+      "editTitle": "编辑登记",
+      "instrument": "标的",
+      "keep": "保留"
     },
     "emptyTitle": "把持仓汇总到这里",
     "emptyDetail": "可以登记有行情来源的资产，也可以去设置添加币安、Bybit 或 OKX 的只读 API Key，自动同步持仓。"

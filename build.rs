@@ -161,7 +161,7 @@ mod text {
     /// The surfaces a language's catalog is split into, one file each: `app`
     /// is the bar and its menus, `common` what the windows share, the rest
     /// one window each.
-    const SURFACES: [&str; 5] = ["app", "common", "settings", "chart", "holdings"];
+    const SURFACES: [&str; 6] = ["app", "common", "settings", "chart", "holdings", "workspace"];
     /// A key's Windows wording, where the platforms differ ("menu bar",
     /// "taskbar"): `onePinned_windows` beside `onePinned`.
     const WINDOWS: &str = "_windows";

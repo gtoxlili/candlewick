@@ -19,9 +19,9 @@ use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use super::Pause;
 use crate::i18n::{Language, Locale};
 
-/// Whether the first launch from an install location opens the settings
+/// Whether the first launch from an install location opens a workspace
 /// window. The status item is in plain sight, so macOS leaves the app to it.
-pub const SETTINGS_ON_FIRST_RUN: bool = false;
+pub const OPEN_ON_FIRST_RUN: bool = false;
 
 /// LaunchServices keeps one instance and reports a second launch as a
 /// reopen, so there is nothing to claim.

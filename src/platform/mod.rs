@@ -6,6 +6,21 @@
 #[cfg(not(any(target_os = "macos", windows)))]
 compile_error!("Candlewick runs on macOS and Windows.");
 
+/// A key with the platform's command modifier: `primary!("k")` is ⌘K on
+/// macOS and Ctrl+K on Windows.
+#[cfg(target_os = "macos")]
+macro_rules! primary {
+    ($key:literal) => {
+        concat!("cmd-", $key)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary {
+    ($key:literal) => {
+        concat!("ctrl-", $key)
+    };
+}
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]

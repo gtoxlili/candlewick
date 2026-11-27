@@ -101,9 +101,8 @@ fn overlay_sample(cx: &mut HeadlessAppContext, app: &App) {
         overlay::Overlay,
     };
 
-    let id = crate::api::get_chart_instrument(app).unwrap();
-    let instrument = crate::api::chart_instrument(app, id.clone()).unwrap();
-    let spec = crate::api::chart_spec(app, id).unwrap();
+    let instrument = app.shared().model().settings.watchlist[0].clone();
+    let spec = crate::api::chart_spec(&instrument);
     let interval = spec.intervals[0];
     let step = f64::from(interval.secs);
     let start = 1_700_000_000.;
@@ -143,7 +142,8 @@ fn overlay_sample(cx: &mut HeadlessAppContext, app: &App) {
     };
     let handle = app.clone();
     let options = cx.update(|cx| {
-        let mut options = crate::window::window_options(cx, "chart", "overlay".to_owned());
+        let mut options =
+            crate::window::window_options(cx, crate::window::Kind::Workspace, "overlay".to_owned());
         options.window_bounds = Some(WindowBounds::Windowed(Bounds {
             origin: Default::default(),
             size: size(px(800.), px(430.)),
@@ -210,7 +210,11 @@ fn holdings_samples(cx: &mut HeadlessAppContext, app: &App) {
     let mut sample_windows = Vec::new();
     for (width, height) in [(980., 640.), (800., 500.)] {
         let mut options = cx.update(|cx| {
-            let mut options = crate::window::window_options(cx, "holdings", "holdings".to_owned());
+            let mut options = crate::window::window_options(
+                cx,
+                crate::window::Kind::Workspace,
+                "holdings".to_owned(),
+            );
             options.window_bounds = Some(WindowBounds::Windowed(Bounds {
                 origin: Default::default(),
                 size: size(px(width), px(height)),
@@ -320,7 +324,8 @@ fn longbridge_samples(cx: &mut HeadlessAppContext, app: &App) {
 
     let (settings_window, settings) = cx.update(|cx| {
         let handle = app.clone();
-        let mut options = crate::window::window_options(cx, "settings", "settings".to_owned());
+        let mut options =
+            crate::window::window_options(cx, crate::window::Kind::Settings, "settings".to_owned());
         options.focus = false;
         options.show = false;
         let mut created = None;
@@ -376,8 +381,9 @@ fn chart_toolbar_samples(cx: &mut HeadlessAppContext, app: &App) {
         model_state::ChartModel,
     };
 
-    let mut options =
-        cx.update(|cx| crate::window::window_options(cx, "chart", "chart".to_owned()));
+    let mut options = cx.update(|cx| {
+        crate::window::window_options(cx, crate::window::Kind::Workspace, "chart".to_owned())
+    });
     options.focus = false;
     options.show = false;
     let handle = app.clone();
@@ -385,9 +391,8 @@ fn chart_toolbar_samples(cx: &mut HeadlessAppContext, app: &App) {
     let filled = created.clone();
     let window = cx.update(|cx| {
         gpui_kit::open_window(options, cx, |window, cx| {
-            let id = crate::api::get_chart_instrument(&handle).unwrap();
-            let instrument = crate::api::chart_instrument(&handle, id.clone()).unwrap();
-            let spec = crate::api::chart_spec(&handle, id).unwrap();
+            let instrument = handle.shared().model().settings.watchlist[0].clone();
+            let spec = crate::api::chart_spec(&instrument);
             let market = Market::new(spec.intervals[0]);
             let chart =
                 cx.new(|_| ChartModel::with_market(handle.clone(), Some(instrument), spec, market));
@@ -399,7 +404,7 @@ fn chart_toolbar_samples(cx: &mut HeadlessAppContext, app: &App) {
     });
     let model = created.borrow().clone().expect("the chart model");
     cx.update_window(window, |_, window, _| {
-        assert_eq!(window.viewport_size(), size(px(980.), px(640.)));
+        assert_eq!(window.viewport_size(), size(px(1200.), px(760.)));
     })
     .unwrap();
 
@@ -591,9 +596,8 @@ fn panels_model(
     width: f64,
 ) -> Entity<ui::chart::model_state::ChartModel> {
     use ui::chart::{geometry::Frame, model::Anchor};
-    let id = crate::api::get_chart_instrument(app).expect("a chart instrument");
-    let instrument = crate::api::chart_instrument(app, id.clone()).expect("the instrument");
-    let mut spec = crate::api::chart_spec(app, id).expect("a chart spec");
+    let instrument = app.shared().model().settings.watchlist[0].clone();
+    let mut spec = crate::api::chart_spec(&instrument);
     if pool {
         spec.book = false;
         spec.onchain = true;
@@ -673,7 +677,8 @@ fn panels_window(
     title: &str,
 ) -> AnyWindowHandle {
     let mut options = cx.update(|cx| {
-        let mut options = crate::window::window_options(cx, "chart", title.to_owned());
+        let mut options =
+            crate::window::window_options(cx, crate::window::Kind::Workspace, title.to_owned());
         options.window_bounds = Some(WindowBounds::Windowed(Bounds {
             origin: Default::default(),
             size: size(px(width as f32), px(height as f32)),
@@ -799,9 +804,8 @@ fn chart_live_model(
     Vec<crate::market::Candle>,
     crate::market::ChartSpec,
 ) {
-    let id = crate::api::get_chart_instrument(app).expect("a chart instrument");
-    let instrument = crate::api::chart_instrument(app, id.clone()).expect("the instrument");
-    let spec = crate::api::chart_spec(app, id).expect("a chart spec");
+    let instrument = app.shared().model().settings.watchlist[0].clone();
+    let spec = crate::api::chart_spec(&instrument);
     let (market, candles) = live_market(&spec);
     let kept = spec.clone();
     let handle = app.clone();
@@ -822,7 +826,11 @@ fn chart_live_window(
 ) -> AnyWindowHandle {
     let handle = app.clone();
     let mut options = cx.update(|cx| {
-        let mut options = crate::window::window_options(cx, "chart", "chart-live".to_owned());
+        let mut options = crate::window::window_options(
+            cx,
+            crate::window::Kind::Workspace,
+            "chart-live".to_owned(),
+        );
         options.window_bounds = Some(WindowBounds::Windowed(Bounds {
             origin: Default::default(),
             size: size(px(width as f32), px(height as f32)),
@@ -1284,9 +1292,8 @@ fn chart_live_samples(cx: &mut HeadlessAppContext, app: &App) {
     }
     // A symbol whose history loaded empty: the chart says so instead of
     // painting an empty plot.
-    let id = crate::api::get_chart_instrument(app).expect("a chart instrument");
-    let instrument = crate::api::chart_instrument(app, id.clone()).expect("the instrument");
-    let spec = crate::api::chart_spec(app, id).expect("a chart spec");
+    let instrument = app.shared().model().settings.watchlist[0].clone();
+    let spec = crate::api::chart_spec(&instrument);
     let mut market = ui::chart::market::Market::new(spec.intervals[0]);
     let token = market.begin_history();
     market.finish_history(token, Vec::new());
@@ -1312,9 +1319,8 @@ fn chart_reform_samples(cx: &mut HeadlessAppContext, app: &App) {
     use crate::market::{Candle, LiveEvent};
     use ui::chart::{model::Drawing, model_state::ChartModel};
 
-    let id = crate::api::get_chart_instrument(app).expect("a chart instrument");
-    let instrument = crate::api::chart_instrument(app, id.clone()).expect("the instrument");
-    let spec = crate::api::chart_spec(app, id).expect("a chart spec");
+    let instrument = app.shared().model().settings.watchlist[0].clone();
+    let spec = crate::api::chart_spec(&instrument);
     let (mut market, _) = live_market(&spec);
     let minute = market.current().interval();
     let five = spec
@@ -1435,15 +1441,24 @@ pub fn run() {
     let app = cx.update(|cx| App::new(cx, runtime.handle().clone(), shared));
     {
         let mut model = app.shared().model();
-        model.chart = model.settings.watchlist.first().map(|instrument| instrument.id());
+        for (id, last, open) in [
+            ("binance:BTCUSDT", 84_049.95, 83_025.45),
+            ("binance:ETHUSDT", 3_182.41, 3_229.80),
+            ("binance:SOLUSDT", 142.37, 139.92),
+        ] {
+            let quote = crate::model::Quote { last, open, ..Default::default() };
+            crate::market::record_quote(&mut model, id.to_owned(), quote, None);
+        }
+        model.feeds.entry(crate::market::ProviderId::Binance).or_default().status =
+            crate::model::Status::Live;
     }
     overlay_sample(&mut cx, &app);
     let mut windows = Vec::new();
     for (kind, width, height) in [
-        ("settings", 460., 640.),
-        ("chart", 980., 640.),
-        ("chart-narrow", 760., 480.),
-        ("holdings", 980., 640.),
+        ("settings", 760., 600.),
+        ("chart", 1200., 760.),
+        ("chart-narrow", 880., 560.),
+        ("holdings", 1200., 760.),
         ("widgets", 460., 640.),
     ] {
         let handle = app.clone();
@@ -1457,14 +1472,26 @@ pub fn run() {
                     ..Default::default()
                 }
             } else if kind == "chart-narrow" {
-                let mut options = crate::window::window_options(cx, "chart", kind.to_owned());
+                let mut options = crate::window::window_options(
+                    cx,
+                    crate::window::Kind::Workspace,
+                    kind.to_owned(),
+                );
                 options.window_bounds = Some(WindowBounds::Windowed(Bounds {
                     origin: Default::default(),
                     size: size(px(width), px(height)),
                 }));
                 options
             } else {
-                crate::window::window_options(cx, kind, kind.to_owned())
+                crate::window::window_options(
+                    cx,
+                    if kind == "settings" {
+                        crate::window::Kind::Settings
+                    } else {
+                        crate::window::Kind::Workspace
+                    },
+                    kind.to_owned(),
+                )
             }
         });
         options.focus = false;
@@ -1481,9 +1508,8 @@ pub fn run() {
             }
             "chart" | "chart-narrow" => {
                 gpui_kit::open_window(options, cx, |window, cx| {
-                    let id = crate::api::get_chart_instrument(&handle).unwrap();
-                    let instrument = crate::api::chart_instrument(&handle, id.clone()).unwrap();
-                    let spec = crate::api::chart_spec(&handle, id).unwrap();
+                    let instrument = handle.shared().model().settings.watchlist[0].clone();
+                    let spec = crate::api::chart_spec(&instrument);
                     let mut market = ui::chart::market::Market::new(spec.intervals[0]);
                     market.apply(crate::market::LiveEvent::Stats {
                         stats: crate::market::Stats {
@@ -1536,7 +1562,7 @@ pub fn run() {
                         );
                     });
                     let view = cx.new(|cx| {
-                        ui::chart::ChartView::with_model(handle.clone(), model, window, cx)
+                        ui::workspace::Workspace::with_chart(handle.clone(), model, window, cx)
                     });
                     backdrop(view, &handle, cx)
                 })
@@ -1545,8 +1571,15 @@ pub fn run() {
             }
             "holdings" => {
                 gpui_kit::open_window(options, cx, |window, cx| {
-                    let view =
-                        cx.new(|cx| ui::holdings::HoldingsView::new(handle.clone(), window, cx));
+                    let view = cx.new(|cx| {
+                        ui::workspace::Workspace::new(
+                            handle.clone(),
+                            crate::window::Route::Portfolio,
+                            false,
+                            window,
+                            cx,
+                        )
+                    });
                     backdrop(view, &handle, cx)
                 })
                 .unwrap()
@@ -1623,7 +1656,7 @@ pub fn run() {
     chart_live_samples(&mut cx, &app);
     chart_reform_samples(&mut cx, &app);
     display_samples(&mut cx, &app);
-    picker_sample(&mut cx, &app, &windows);
+    palette_sample(&mut cx, &app, &windows);
     asset_overview_samples(&mut cx, &app);
     app.shared().model().settings.color_scheme = ColorScheme::RedUp;
     app.notify(crate::app::Topic::Settings);
@@ -1639,29 +1672,32 @@ pub fn run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The chart's instrument picker open, in both themes: its list sits close to
-/// the popover's edge, and the selected row is the one on show.
-fn picker_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyWindowHandle)]) {
-    let chart = windows.iter().find(|(kind, _)| *kind == "chart").unwrap().1;
-    cx.update_window(chart, |_, window, cx| {
-        assert!(window.try_find("chart-instrument-list").is_none());
-        window.click("chart-instrument-trigger", cx);
+/// The search palette over a workspace, empty and with a query.
+fn palette_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyWindowHandle)]) {
+    let workspace = windows.iter().find(|(kind, _)| *kind == "chart").unwrap().1;
+    // A still frame shows the dialog where its entrance ends.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(workspace, |root, window, cx| {
+        let backdrop = root.downcast::<gpui_kit::base::Root>().unwrap().read(cx).view().clone();
+        let backdrop = backdrop.downcast::<Backdrop<ui::workspace::Workspace>>().unwrap();
+        let workspace = backdrop.read(cx).view.clone();
+        workspace.update(cx, |workspace, cx| workspace.open_palette(window, cx));
     })
     .unwrap();
     cx.run_until_parked();
     for (name, dark) in [("light", false), ("dark", true)] {
         cx.update(|cx| ui::theme::apply(app, dark, cx));
-        render_png(cx, chart, &format!("chart-picker-{name}"));
+        render_png(cx, workspace, &format!("palette-{name}"));
     }
-    cx.update_window(chart, |_, window, _| {
-        assert!(window.try_find("chart-instrument-list").is_some(), "the picker opens");
+    cx.update_window(workspace, |_, window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        window.close_dialog(cx);
     })
     .unwrap();
+    cx.update(|cx| cx.set_reduce_motion(false));
+    cx.run_until_parked();
 }
 
-/// The exchange API keys section, alone at the settings width and inside the
-/// settings window: with no key, a saved key, a save being confirmed and a
-/// refused key, in both themes and both checked languages.
 fn keys_samples(cx: &mut HeadlessAppContext, app: &App) {
     use crate::{
         credentials::ApiKey,
@@ -1700,7 +1736,11 @@ fn keys_samples(cx: &mut HeadlessAppContext, app: &App) {
         let handle = app.clone();
         let mut view = None;
         let window = cx.update(|cx| {
-            let mut options = crate::window::window_options(cx, "settings", "settings".to_owned());
+            let mut options = crate::window::window_options(
+                cx,
+                crate::window::Kind::Settings,
+                "settings".to_owned(),
+            );
             options.focus = false;
             options.show = false;
             let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {

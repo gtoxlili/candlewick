@@ -551,10 +551,11 @@ mod tests {
         assert!(view.ticker.is_some());
         assert!(view.holdings.is_none(), "market data does not require a portfolio");
         assert_eq!(
-            crate::api::chart_instrument(&app, "eastmoney:150.000216".into()).unwrap().quote,
+            crate::api::known_instrument(&app, "eastmoney:150.000216").unwrap().quote,
             "CNY"
         );
-        assert!(!crate::api::chart_spec(&app, "eastmoney:118.AU9999".into()).unwrap().book);
+        let gold = crate::api::known_instrument(&app, "eastmoney:118.AU9999").unwrap();
+        assert!(!crate::api::chart_spec(&gold).book);
         let router = router(app.clone(), 52733, "test-token");
         let get = |uri: &str| {
             runtime.block_on(async {

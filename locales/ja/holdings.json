@@ -1,7 +1,5 @@
 {
   "holdings": {
-    "title": "保有資産",
-    "manageKeys": "API キーを管理",
     "byValue": "評価額順",
     "byChange": "価格変動順",
     "positionsCount": "ポジション %{n}",
@@ -54,17 +52,13 @@
     "smallHideOne": "少額の資産 %{count} 件を隠す",
     "manual": {
       "title": "登録資産",
-      "add": "資産を追加",
-      "edit": "編集",
       "save": "保存",
       "cancel": "キャンセル",
       "delete": "削除",
       "platform": "プラットフォーム / 口座",
       "amount": "保有数量 (%{unit})",
       "cost": "取得単価 (%{currency}、任意)",
-      "costShort": "単価 %{value}",
       "search": "投信・金・株式・ペアを検索…",
-      "empty": "登録した保有資産はありません。上から検索して追加できます。",
       "invalidName": "口座名を 1〜80 文字で入力してください",
       "invalidNumber": "有効な保有数量と取得単価を入力してください",
       "notFound": "この記録は存在しません",
@@ -74,7 +68,10 @@
       "limit": "最大 %{max} 件まで登録できます",
       "platformPlaceholder": "例：Alipay、証券口座",
       "amountPlaceholder": "口数・株数・グラム数",
-      "costPlaceholder": "任意（損益の計算に使用）"
+      "costPlaceholder": "任意（損益の計算に使用）",
+      "editTitle": "登録を編集",
+      "instrument": "銘柄",
+      "keep": "残す"
     },
     "emptyTitle": "保有資産をまとめて表示",
     "emptyDetail": "価格を取得できる資産を登録するか、設定で Binance・Bybit・OKX の読み取り専用 API キーを追加して同期できます。"

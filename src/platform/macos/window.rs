@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gpui_kit::{ActivationPolicy, KeyBinding, Menu, MenuItem, Window, actions};
+use gpui_kit::{ActivationPolicy, AnyWindowHandle, KeyBinding, Menu, MenuItem, Window, actions};
 use objc2::{AnyThread, MainThreadMarker, runtime::AnyObject};
 use objc2_app_kit::{NSAboutPanelOptionCredits, NSApplication, NSView};
 use objc2_foundation::{NSAttributedString, NSDictionary, NSString};
@@ -9,6 +9,13 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::{app::App, window};
 
 actions!(candlewick, [About, Settings, Hide, HideOthers, ShowAll, Minimize, Close, Quit]);
+
+/// Where a title bar's own content starts: after the traffic lights on
+/// macOS, after a margin on Windows.
+pub const TITLE_BAR_LEADING: f32 = 80.;
+
+/// Shows or hides a workspace's sidebar.
+pub const TOGGLE_SIDEBAR: &str = "ctrl-cmd-s";
 
 pub const ACTIVATION_RAISES_WINDOWS: bool = true;
 
@@ -89,15 +96,22 @@ pub fn relabel(cx: &mut gpui_kit::App) {
     ]);
 }
 
-pub fn will_show(app: &App, cx: &mut gpui_kit::App, label: &str) {
+/// A window is about to open: the app shows in the Dock and the app switcher
+/// while it does.
+pub fn will_show(cx: &mut gpui_kit::App) {
     cx.set_activation_policy(ActivationPolicy::Regular);
+}
+
+/// Brings `window` forward. Right after the app leaves the accessory policy
+/// AppKit ignores an activation, so it is asked once more a moment later.
+pub fn raise(app: &App, cx: &mut gpui_kit::App, window: AnyWindowHandle) {
+    let _ = window.update(cx, |_, window, _| bring_to_front(window));
     let handle = app.clone();
-    let label = label.to_owned();
     app.spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
         handle.on_gpui(move |cx| {
             cx.activate(true);
-            window::raise_label(cx, &label);
+            let _ = window.update(cx, |_, window, _| bring_to_front(window));
         });
     });
 }

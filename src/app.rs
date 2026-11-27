@@ -36,7 +36,8 @@ pub enum Topic {
     Portfolio,
     Ths,
     Update,
-    ChartInstrument,
+    /// A quote or a feed's status changed: windows listing prices redraw.
+    Quotes,
 }
 
 impl App {

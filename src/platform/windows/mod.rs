@@ -44,10 +44,10 @@ use windows::{
 
 use super::Pause;
 
-/// Whether the first launch from an install location opens the settings
+/// Whether the first launch from an install location opens a workspace
 /// window. Windows 11 puts a new app's tray icon in the overflow, so that
 /// launch shows the app is running.
-pub const SETTINGS_ON_FIRST_RUN: bool = true;
+pub const OPEN_ON_FIRST_RUN: bool = true;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// Where Task Manager and Settings → Apps → Startup record a user's choice.

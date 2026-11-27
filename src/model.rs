@@ -5,14 +5,11 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU32},
-    },
+    sync::{Mutex, MutexGuard, atomic::AtomicBool},
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 use crate::{
     credentials::Credentials,
@@ -443,10 +440,6 @@ pub struct Model {
     /// By instrument id.
     pub quotes: HashMap<String, Quote>,
     pub feeds: Feeds,
-    /// The instrument id the chart window shows (or last showed). The window
-    /// reads it on load, since a switch requested while it was still opening
-    /// can't reach it as a topic change.
-    pub chart: Option<String>,
     /// Holdings of each exchange with an API key.
     pub accounts: BTreeMap<ProviderId, portfolio::Account>,
     pub manual: crate::manual::Store,
@@ -499,9 +492,6 @@ pub struct Shared {
     pub settings_path: PathBuf,
     credentials: Mutex<Credentials>,
     pub credentials_path: PathBuf,
-    /// The chart window's live streams; dropping a sender stops its stream.
-    pub streams: Mutex<HashMap<u32, oneshot::Sender<()>>>,
-    pub next_stream: AtomicU32,
 }
 
 impl Shared {
@@ -566,7 +556,6 @@ impl Shared {
                 exchange_rates,
                 quotes: HashMap::new(),
                 feeds: Feeds::new(),
-                chart: None,
                 accounts: BTreeMap::new(),
                 manual,
                 synced: None,
@@ -576,8 +565,6 @@ impl Shared {
             settings_path,
             credentials: Mutex::new(credentials),
             credentials_path,
-            streams: Mutex::new(HashMap::new()),
-            next_stream: AtomicU32::new(1),
         };
         (shared, rx)
     }

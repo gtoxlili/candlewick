@@ -7,7 +7,6 @@
     "live": "实时",
     "connecting": "连接中",
     "reconnecting": "重连中",
-    "switch": "切换",
     "openOn": "在%{source}打开",
     "span_rolling24h": "24h",
     "span_today": "今日",
