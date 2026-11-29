@@ -426,7 +426,12 @@ impl Render for SearchWindow {
             .bordered(false)
             .filterable(false)
             .placeholder(t!("workspace.searchPlaceholder"))
-            .size_full()
+            // `Command` defaults to the nearly opaque `popover` fill, which
+            // would hide the window's translucent glass material.
+            .bg(gpui_kit::transparent_black())
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .max_h(px(HEIGHT))
             .on_query(move |query, window, cx| {
                 let query = query.to_owned();

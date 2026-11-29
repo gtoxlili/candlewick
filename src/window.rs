@@ -359,10 +359,13 @@ pub(crate) fn window_options(cx: &mut gpui_kit::App, kind: Kind, title: String) 
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
-            window_background: if cfg!(target_os = "windows") {
-                WindowBackgroundAppearance::MicaBackdrop
-            } else {
+            // Behind-window blur on macOS, Acrylic (`DWMSBT_TRANSIENTWINDOW`)
+            // on Windows 11 22H2+, and solid on earlier Windows builds without
+            // a system backdrop.
+            window_background: if ui::theme::material() {
                 WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
             },
             ..Default::default()
         };

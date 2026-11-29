@@ -50,9 +50,9 @@ fn color(value: u32, alpha: f32) -> Hsla {
 }
 
 /// Whether the window sits on a material it can show: the blur on macOS, Mica
-/// on Windows 11 22H2 and later (the builds GPUI sets it on). Anywhere else the
-/// window is its own fill alone, so the fill stays solid.
-fn material() -> bool {
+/// or Acrylic on Windows 11 22H2 and later (the builds GPUI sets them on).
+/// Anywhere else the window is its own fill alone, so the fill stays solid.
+pub(crate) fn material() -> bool {
     #[cfg(target_os = "windows")]
     {
         windows_version::OsVersion::current().build >= 22621

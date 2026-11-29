@@ -1648,12 +1648,25 @@ fn palette_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyW
     // The search panel, a window of its own; a query would ask the sources,
     // so it shows the user's own entries.
     let handle = app.clone();
-    let mut options = cx
-        .update(|cx| crate::window::window_options(cx, crate::window::Kind::Search, String::new()));
-    options.show = false;
-    options.focus = false;
+    let search_options = |cx: &mut gpui_kit::App| {
+        let mut options =
+            crate::window::window_options(cx, crate::window::Kind::Search, String::new());
+        options.show = false;
+        options.focus = false;
+        options
+    };
+    let bare_search = cx
+        .update(|cx| {
+            let options = search_options(cx);
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| ui::workspace::palette::SearchWindow::new(handle.clone(), window, cx))
+            })
+        })
+        .unwrap()
+        .0;
     let search = cx
         .update(|cx| {
+            let options = search_options(cx);
             gpui_kit::open_window(options, cx, |window, cx| {
                 let view = cx.new(|cx| {
                     ui::workspace::palette::SearchWindow::new(handle.clone(), window, cx)
@@ -1666,8 +1679,27 @@ fn palette_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyW
     cx.run_until_parked();
     for (name, dark) in [("light", false), ("dark", true)] {
         cx.update(|cx| ui::theme::apply(app, dark, cx));
+        // The headless renderer clears to black, so the bare search window
+        // (without `backdrop`) must show the same translucent glass surface as
+        // the window edge rather than `Command`'s nearly-opaque `popover` fill.
+        cx.update_window(bare_search, |_, window, cx| window.render_frame(cx)).unwrap();
+        let bare = cx.capture_screenshot(bare_search).expect("offscreen renderer");
+        let glass_edge = bare.get_pixel(bare.width() / 2, 1);
+        let command_area = bare.get_pixel(bare.width() / 2, bare.height() * 3 / 4);
+        assert_eq!(
+            command_area, glass_edge,
+            "search panel ({name}) Command surface must match window glass, not paint over it"
+        );
+        if !dark {
+            assert!(
+                command_area[0] < 210,
+                "search panel (light) must let the backdrop through, got {:?}",
+                command_area
+            );
+        }
         render_png(cx, search, &format!("search-{name}"));
     }
+    cx.update_window(bare_search, |_, window, _| window.remove_window()).unwrap();
     cx.update_window(search, |_, window, _| window.remove_window()).unwrap();
     let btc = app.shared().model().settings.watchlist[0].clone();
     crate::api::create_alert(app, btc.clone(), 90_000., None).expect("an alert above the price");
