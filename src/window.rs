@@ -14,7 +14,11 @@ use crate::{
     market::{ProviderId, ths},
     model::Instrument,
     platform,
-    ui::{self, settings::SettingsView, workspace::Workspace},
+    ui::{
+        self,
+        settings::SettingsView,
+        workspace::{Workspace, palette::SearchWindow},
+    },
 };
 
 /// What a workspace shows.
@@ -41,11 +45,14 @@ impl Route {
 pub enum Kind {
     Workspace,
     Settings,
+    /// The floating search panel.
+    Search,
 }
 
 #[derive(Default)]
 struct Windows {
     settings: Option<AnyWindowHandle>,
+    search: Option<AnyWindowHandle>,
     /// The least recently active first, each with whether it shows the
     /// holdings (kept here: a workspace reports it while it is being updated,
     /// when it cannot be read).
@@ -55,7 +62,9 @@ impl Global for Windows {}
 
 impl Windows {
     fn count(&self) -> usize {
-        self.workspaces.len() + usize::from(self.settings.is_some())
+        self.workspaces.len()
+            + usize::from(self.settings.is_some())
+            + usize::from(self.search.is_some())
     }
 }
 
@@ -68,6 +77,9 @@ pub(crate) fn init(app: &App, cx: &mut gpui_kit::App) {
         if settings {
             windows.settings = None;
             ths::cancel_sign_in();
+        }
+        if windows.search.is_some_and(|window| window.window_id() == id) {
+            windows.search = None;
         }
         let before = windows.workspaces.len();
         windows.workspaces.retain(|(window, ..)| window.window_id() != id);
@@ -97,29 +109,45 @@ pub fn show(app: &App, route: Route) -> io::Result<()> {
             });
             raise(&handle, cx, window);
         }
-        None => open_workspace(&handle, cx, route, false),
+        None => open_workspace(&handle, cx, route),
     })
 }
 
 /// Shows `route` in a workspace of its own.
 pub fn show_new(app: &App, route: Route) -> io::Result<()> {
     let handle = app.clone();
-    dispatch(app, move |cx| open_workspace(&handle, cx, route, false))
+    dispatch(app, move |cx| open_workspace(&handle, cx, route))
 }
 
-/// Brings up the instrument search in the workspace used last.
+/// Brings up the search panel over whatever is in front, or starts it over
+/// when it is up already.
 pub fn search(app: &App) -> io::Result<()> {
     let handle = app.clone();
-    dispatch(app, move |cx| match latest_workspace(cx) {
-        Some((window, workspace)) => {
-            let _ = window.update(cx, |_, window, cx| {
-                workspace.update(cx, |workspace, cx| workspace.open_palette(window, cx))
+    dispatch(app, move |cx| {
+        if let Some(window) = cx.global::<Windows>().search {
+            let _ = window.update(cx, |root, window, cx| {
+                if let Ok(view) = root
+                    .downcast::<gpui_kit::base::Root>()
+                    .and_then(|root| root.read(cx).view().clone().downcast::<SearchWindow>())
+                {
+                    view.update(cx, |view, cx| view.restart(window, cx));
+                }
+                window.activate_window();
             });
-            raise(&handle, cx, window);
+            return;
         }
-        None => {
-            let route = Route::start(&handle);
-            open_workspace(&handle, cx, route, true);
+        platform::window::will_show_panel(cx);
+        let options = window_options(cx, Kind::Search, String::new());
+        let view_app = handle.clone();
+        match gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| SearchWindow::new(view_app, window, cx))
+        }) {
+            Ok((window, _)) => {
+                cx.global_mut::<Windows>().search = Some(window);
+                handle.set_window_count(cx.global::<Windows>().count());
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            }
+            Err(error) => opening_failed(cx, &error),
         }
     })
 }
@@ -248,7 +276,7 @@ pub fn reopen(app: &App) -> io::Result<()> {
             .collect();
         if open.is_empty() {
             let route = Route::start(&handle);
-            open_workspace(&handle, cx, route, false);
+            open_workspace(&handle, cx, route);
         } else if !platform::window::ACTIVATION_RAISES_WINDOWS
             || !open.iter().any(|window| {
                 window.update(cx, |_, w, _| platform::window::is_unminimized(w)).unwrap_or(false)
@@ -267,7 +295,7 @@ fn latest_workspace(cx: &gpui_kit::App) -> Option<(AnyWindowHandle, gpui_kit::En
         .find_map(|(window, workspace, _)| Some((*window, workspace.upgrade()?)))
 }
 
-fn open_workspace(app: &App, cx: &mut gpui_kit::App, route: Route, search: bool) {
+fn open_workspace(app: &App, cx: &mut gpui_kit::App, route: Route) {
     platform::window::will_show(cx);
     let mut options = window_options(cx, Kind::Workspace, ui::workspace::title(&route));
     // A second workspace opens a step down and right of the one in front,
@@ -281,7 +309,7 @@ fn open_workspace(app: &App, cx: &mut gpui_kit::App, route: Route, search: bool)
     }
     let view_app = app.clone();
     match gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Workspace::new(view_app, route, search, window, cx))
+        cx.new(|cx| Workspace::new(view_app, route, window, cx))
     }) {
         Ok((window, workspace)) => {
             let holdings = matches!(workspace.read(cx).route(), Route::Portfolio);
@@ -314,9 +342,35 @@ fn raise(app: &App, cx: &mut gpui_kit::App, window: AnyWindowHandle) {
 }
 
 pub(crate) fn window_options(cx: &mut gpui_kit::App, kind: Kind, title: String) -> WindowOptions {
+    if kind == Kind::Search {
+        // A rounded panel with no title bar, above everything, a fifth of
+        // the way down the main display, as system search panels sit.
+        let size = size(px(ui::workspace::palette::WIDTH), px(ui::workspace::palette::HEIGHT));
+        let mut bounds = Bounds::centered(None, size, cx);
+        if let Some(display) = cx.primary_display() {
+            let screen = display.bounds();
+            bounds.origin.y = screen.origin.y + screen.size.height * 0.18;
+        }
+        return WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: None,
+            kind: gpui_kit::WindowKind::PopUp,
+            focus: true,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: if cfg!(target_os = "windows") {
+                WindowBackgroundAppearance::MicaBackdrop
+            } else {
+                WindowBackgroundAppearance::Blurred
+            },
+            ..Default::default()
+        };
+    }
     let (width, height, min_width, min_height) = match kind {
         Kind::Workspace => (1200., 760., 880., 560.),
         Kind::Settings => (760., 600., 680., 480.),
+        Kind::Search => unreachable!("laid out above"),
     };
     WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(width), px(height)), cx)),

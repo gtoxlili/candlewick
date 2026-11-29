@@ -1554,7 +1554,6 @@ pub fn run() {
                         ui::workspace::Workspace::new(
                             handle.clone(),
                             crate::window::Route::Portfolio,
-                            false,
                             window,
                             cx,
                         )
@@ -1646,23 +1645,30 @@ fn palette_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyW
     let workspace = windows.iter().find(|(kind, _)| *kind == "chart").unwrap().1;
     // A still frame shows the dialog where its entrance ends.
     cx.update(|cx| cx.set_reduce_motion(true));
-    cx.update_window(workspace, |root, window, cx| {
-        let backdrop = root.downcast::<gpui_kit::base::Root>().unwrap().read(cx).view().clone();
-        let backdrop = backdrop.downcast::<Backdrop<ui::workspace::Workspace>>().unwrap();
-        let workspace = backdrop.read(cx).view.clone();
-        workspace.update(cx, |workspace, cx| workspace.open_palette(window, cx));
-    })
-    .unwrap();
+    // The search panel, a window of its own; a query would ask the sources,
+    // so it shows the user's own entries.
+    let handle = app.clone();
+    let mut options = cx
+        .update(|cx| crate::window::window_options(cx, crate::window::Kind::Search, String::new()));
+    options.show = false;
+    options.focus = false;
+    let search = cx
+        .update(|cx| {
+            gpui_kit::open_window(options, cx, |window, cx| {
+                let view = cx.new(|cx| {
+                    ui::workspace::palette::SearchWindow::new(handle.clone(), window, cx)
+                });
+                backdrop(view, &handle, cx)
+            })
+        })
+        .unwrap()
+        .0;
     cx.run_until_parked();
     for (name, dark) in [("light", false), ("dark", true)] {
         cx.update(|cx| ui::theme::apply(app, dark, cx));
-        render_png(cx, workspace, &format!("palette-{name}"));
+        render_png(cx, search, &format!("search-{name}"));
     }
-    cx.update_window(workspace, |_, window, cx| {
-        use gpui_kit::component::WindowExt as _;
-        window.close_dialog(cx);
-    })
-    .unwrap();
+    cx.update_window(search, |_, window, _| window.remove_window()).unwrap();
     let btc = app.shared().model().settings.watchlist[0].clone();
     crate::api::create_alert(app, btc.clone(), 90_000., None).expect("an alert above the price");
     let below = crate::api::create_alert(app, btc, 80_000., None).expect("an alert below");

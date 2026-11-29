@@ -114,6 +114,10 @@ pub fn will_show(cx: &mut gpui_kit::App) {
     cx.set_activation_policy(ActivationPolicy::Regular);
 }
 
+/// The search panel is about to show: a panel of an accessory app, it
+/// leaves the Dock and the app switcher alone.
+pub fn will_show_panel(_cx: &mut gpui_kit::App) {}
+
 /// Brings `window` forward. Right after the app leaves the accessory policy
 /// AppKit ignores an activation, so it is asked once more a moment later.
 pub fn raise(app: &App, cx: &mut gpui_kit::App, window: AnyWindowHandle) {

@@ -173,7 +173,6 @@ pub fn registered_samples(
                     ui::workspace::Workspace::new(
                         app.clone(),
                         crate::window::Route::Portfolio,
-                        false,
                         window,
                         cx,
                     )

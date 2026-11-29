@@ -18,10 +18,7 @@ use gpui_kit::{
     px,
 };
 
-use self::{
-    palette::{PaletteEvent, SearchPalette},
-    sidebar::{Selected, Sidebar, SidebarEvent},
-};
+use self::sidebar::{Selected, Sidebar, SidebarEvent};
 use crate::{
     app::{App, Topic},
     platform,
@@ -84,7 +81,6 @@ pub struct Workspace {
     detail: Detail,
     sidebar: Entity<Sidebar>,
     sidebar_open: bool,
-    palette: Entity<SearchPalette>,
     /// Holds the keyboard where no child takes it (the holdings), so the
     /// workspace's keys still reach its context.
     focus: gpui_kit::FocusHandle,
@@ -93,13 +89,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(
-        app: App,
-        route: Route,
-        search: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app: App, route: Route, window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_keys(cx);
         let mut observers = ui::setup(&app, window, cx);
         observers.push(ui::observe_in(&app, Topic::Locale, window, cx, |this, window, _| {
@@ -114,7 +104,6 @@ impl Workspace {
             }
         }));
         let sidebar = cx.new(|cx| Sidebar::new(app.clone(), cx));
-        let palette = cx.new(|cx| SearchPalette::new(app.clone(), window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&sidebar, window, |this, _, event: &SidebarEvent, window, cx| {
                 match event {
@@ -123,14 +112,6 @@ impl Workspace {
                         let _ = window::show_new(&this.app, route.clone());
                     }
                     SidebarEvent::Search => this.open_palette(window, cx),
-                }
-            }),
-            cx.subscribe_in(&palette, window, |this, _, event: &PaletteEvent, window, cx| {
-                match event {
-                    PaletteEvent::Open(route) => this.navigate(route.clone(), window, cx),
-                    PaletteEvent::OpenNew(route) => {
-                        let _ = window::show_new(&this.app, route.clone());
-                    }
                 }
             }),
             cx.observe_window_activation(window, |_, window, cx| {
@@ -145,7 +126,7 @@ impl Workspace {
         if matches!(route, Route::Portfolio) {
             window.focus(&focus, cx);
         }
-        let workspace = Self {
+        Self {
             focus,
             app,
             route,
@@ -154,17 +135,9 @@ impl Workspace {
             detail,
             sidebar,
             sidebar_open: true,
-            palette,
             _subscriptions: subscriptions,
             _observers: observers,
-        };
-        if search {
-            let palette = workspace.palette.clone();
-            window.defer(cx, move |window, cx| {
-                palette.update(cx, |palette, cx| palette.open(window, cx))
-            });
         }
-        workspace
     }
 
     /// A workspace around a prepared chart, for the offscreen renderer: no
@@ -177,7 +150,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let instrument = chart.read(cx).instrument().cloned().expect("a chart instrument");
-        let mut workspace = Self::new(app.clone(), Route::Portfolio, false, window, cx);
+        let mut workspace = Self::new(app.clone(), Route::Portfolio, window, cx);
         workspace.route = Route::Instrument(instrument);
         workspace.detail =
             Detail::Chart(cx.new(|cx| ChartView::with_model(app, chart, window, cx)));
@@ -247,8 +220,8 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette.update(cx, |palette, cx| palette.open(window, cx));
+    pub fn open_palette(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        let _ = window::search(&self.app);
     }
 
     fn search(&mut self, _: &actions::Search, window: &mut Window, cx: &mut Context<Self>) {

@@ -1,17 +1,20 @@
-//! The search palette (⌘K): every source at once, by code or name. An empty
+//! The search window (⌘K, and «Search Markets…» in the bar's menu): a
+//! floating panel of its own, over whatever is in front, so finding an
+//! instrument needs no workspace open. Every source answers at once; an empty
 //! query lists the holdings and the watchlist, so it doubles as a switcher.
-//! A result opens in the window, in a new window, or joins the watchlist,
-//! whether or not it is on the watchlist already.
+//! Rows read like the sidebar's: name and price, then where it trades and how
+//! it moved. A result opens in the workspace used last, in a new one, or
+//! joins the watchlist; Escape or clicking elsewhere closes the panel.
 
 use std::{collections::HashSet, time::Duration};
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, FontWeight, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement, Render, SharedString, Styled, Task, WeakEntity, Window,
+    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
+    ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window,
+    assets::IconName,
     component::{
-        IndexPath, Sizable as _, WindowExt as _,
+        Icon, IndexPath, Sizable as _,
         command::{Command, CommandGroup, CommandItem, CommandState},
-        kbd::Kbd,
         tag::Tag,
     },
     div,
@@ -22,19 +25,18 @@ use gpui_kit::{
 use crate::{
     api,
     app::App,
-    market::{Candidate, ProviderId, Search},
+    format::{self, Direction},
+    market::{Candidate, Search},
     model::{Instrument, MAX_INSTRUMENTS},
     ui::{self, chart::header::InstrumentName, theme::Palette},
-    window::Route,
+    window::{self, Route},
 };
 
-pub enum PaletteEvent {
-    Open(Route),
-    OpenNew(Route),
-}
+pub const WIDTH: f32 = 640.;
+pub const HEIGHT: f32 = 460.;
 
 mod actions {
-    gpui_kit::actions!(palette, [OpenInNewWindow, AddToWatchlist]);
+    gpui_kit::actions!(search_window, [OpenInNewWindow, AddToWatchlist]);
 }
 
 #[derive(Clone)]
@@ -52,7 +54,18 @@ impl Entry {
     }
 }
 
-pub struct SearchPalette {
+/// A row as it reads: name and price, then the detail and the move.
+#[derive(Clone)]
+struct Line {
+    name: String,
+    detail: String,
+    source: String,
+    price: Option<String>,
+    change: Option<(String, Direction)>,
+    listed: bool,
+}
+
+pub struct SearchWindow {
     app: App,
     state: Entity<CommandState>,
     query: String,
@@ -63,22 +76,32 @@ pub struct SearchPalette {
     /// The first group is the user's own entries, not a source's results.
     yours: bool,
     listed: HashSet<String>,
-    open: bool,
+    _subscriptions: Vec<Subscription>,
+    _observers: Vec<Task<()>>,
 }
 
-impl EventEmitter<PaletteEvent> for SearchPalette {}
+struct KeysBound;
+impl gpui_kit::Global for KeysBound {}
 
-impl SearchPalette {
+impl SearchWindow {
     pub fn new(app: App, window: &mut Window, cx: &mut Context<Self>) -> Self {
         if !cx.has_global::<KeysBound>() {
             cx.set_global(KeysBound);
             cx.bind_keys([
-                KeyBinding::new(primary!("enter"), actions::OpenInNewWindow, Some("SearchPalette")),
-                KeyBinding::new("alt-enter", actions::AddToWatchlist, Some("SearchPalette")),
+                KeyBinding::new(primary!("enter"), actions::OpenInNewWindow, Some("SearchWindow")),
+                KeyBinding::new("alt-enter", actions::AddToWatchlist, Some("SearchWindow")),
             ]);
         }
+        let observers = ui::setup(&app, window, cx);
         let state = cx.new(|cx| CommandState::new(window, cx));
-        let mut palette = Self {
+        state.update(cx, |state, cx| state.focus(window, cx));
+        let activation = cx.observe_window_activation(window, |_, window, _| {
+            // A panel: clicking anywhere else puts it away.
+            if !window.is_window_active() {
+                window.remove_window();
+            }
+        });
+        let mut search = Self {
             app,
             state,
             query: String::new(),
@@ -88,46 +111,19 @@ impl SearchPalette {
             groups: Vec::new(),
             yours: false,
             listed: HashSet::new(),
-            open: false,
+            _subscriptions: vec![activation],
+            _observers: observers,
         };
-        palette.regroup();
-        palette
+        search.regroup();
+        search
     }
 
-    /// Opens the palette over the window, with an empty query.
-    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open && window.has_active_dialog(cx) {
-            self.state.update(cx, |state, cx| state.focus(window, cx));
-            return;
-        }
-        self.open = true;
-        self.query.clear();
-        self.results = None;
-        self.state.update(cx, |state, cx| state.set_query("", window, cx));
-        self.regroup();
-        let palette = cx.entity();
-        let closed = cx.entity().downgrade();
-        let app = self.app.clone();
-        window.open_dialog(cx, move |dialog, _, cx| {
-            let palette = palette.clone();
-            let closed = closed.clone();
-            dialog
-                .entrance(gpui_kit::component::dialog::DialogEntrance::Fade)
-                .w(px(600.))
-                .bg(Palette::current(&app, cx).popover.alpha(1.))
-                .p_0()
-                .margin_top(px(96.))
-                .close_button(false)
-                .on_close(move |_, _, cx| {
-                    let _ = closed.update(cx, |palette, _| {
-                        palette.open = false;
-                        palette.task = None;
-                    });
-                })
-                .content(move |content, _, _| content.child(palette.clone()))
+    /// The panel was asked for again while open: start over.
+    pub fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |state, cx| {
+            state.set_query("", window, cx);
+            state.focus(window, cx);
         });
-        let state = self.state.clone();
-        window.defer(cx, move |window, cx| state.update(cx, |state, cx| state.focus(window, cx)));
     }
 
     fn search(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -146,25 +142,25 @@ impl SearchPalette {
         let generation = self.generation;
         let app = self.app.clone();
         let timer = cx.background_executor().timer(Duration::from_millis(180));
-        self.task = Some(cx.spawn_in(window, async move |palette, cx| {
+        self.task = Some(cx.spawn_in(window, async move |search, cx| {
             timer.await;
             let io = app.clone();
             let found =
                 ui::run(&app, async move { api::search_instruments(&io, query).await }).await;
-            let _ = palette.update_in(cx, |palette, window, cx| {
-                if palette.generation != generation {
+            let _ = search.update_in(cx, |search, window, cx| {
+                if search.generation != generation {
                     return;
                 }
-                palette.results = Some(found.unwrap_or_default());
-                palette.state.update(cx, |state, cx| state.set_loading(false, window, cx));
-                palette.regroup();
+                search.results = Some(found.unwrap_or_default());
+                search.state.update(cx, |state, cx| state.set_loading(false, window, cx));
+                search.regroup();
                 cx.notify();
             });
         }));
     }
 
-    /// Lays the entries out in the order the palette shows them: what the
-    /// user has first, then each source's results.
+    /// The entries in the order the panel lists them: what the user has
+    /// first, then each source's results.
     fn regroup(&mut self) {
         let model = self.app.shared().model();
         self.listed = model.settings.watchlist.iter().map(Instrument::id).collect();
@@ -178,7 +174,7 @@ impl SearchPalette {
         };
         let mut groups: Vec<(SharedString, Vec<Entry>)> = Vec::new();
         let mut seen = HashSet::new();
-        let mut yours: Vec<Entry> = Vec::new();
+        let mut yours = Vec::new();
         if query.is_empty() || t!("workspace.holdings").to_lowercase().contains(&query) {
             yours.push(Entry::Holdings);
         }
@@ -186,13 +182,13 @@ impl SearchPalette {
             seen.insert(instrument.id());
             yours.push(Entry::Instrument { instrument: instrument.clone(), liquidity: None });
         }
+        drop(model);
         self.yours = !yours.is_empty();
         if self.yours {
             groups.push((t!("workspace.yours").into(), yours));
         }
-        drop(model);
         if let Some(results) = &self.results {
-            let mut by_source: Vec<(ProviderId, Vec<Entry>)> = Vec::new();
+            let mut by_source: Vec<(crate::market::ProviderId, Vec<Entry>)> = Vec::new();
             for Candidate { instrument, liquidity, .. } in &results.candidates {
                 if !seen.insert(instrument.id()) {
                     continue;
@@ -215,21 +211,15 @@ impl SearchPalette {
         self.groups.get(index.section)?.1.get(index.row)
     }
 
-    fn selected(&self, cx: &gpui_kit::App) -> Option<Entry> {
-        self.state.read(cx).selected_index().and_then(|index| self.entry(index).cloned())
-    }
-
-    fn confirm(
-        &mut self,
-        index: IndexPath,
-        new_window: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(entry) = self.entry(index).cloned() else { return };
-        window.close_dialog(cx);
+    fn confirm(&mut self, index: IndexPath, new_window: bool, window: &mut Window) {
+        let Some(entry) = self.entry(index) else { return };
         let route = entry.route();
-        cx.emit(if new_window { PaletteEvent::OpenNew(route) } else { PaletteEvent::Open(route) });
+        let _ = if new_window {
+            window::show_new(&self.app, route)
+        } else {
+            window::show(&self.app, route)
+        };
+        window.remove_window();
     }
 
     fn open_in_new_window(
@@ -239,197 +229,275 @@ impl SearchPalette {
         cx: &mut Context<Self>,
     ) {
         if let Some(index) = self.state.read(cx).selected_index() {
-            self.confirm(index, true, window, cx);
+            self.confirm(index, true, window);
         }
     }
 
     fn add_to_watchlist(
         &mut self,
         _: &actions::AddToWatchlist,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(Entry::Instrument { instrument, .. }) = self.selected(cx) else { return };
-        match api::add_to_watchlist(&self.app, instrument) {
-            Ok(_) => {
-                self.regroup();
-                cx.notify();
-            }
-            Err(error) => {
-                use gpui_kit::component::notification::Notification;
-                window.push_notification(Notification::error(error.to_string()), cx);
-            }
+        let selected =
+            self.state.read(cx).selected_index().and_then(|index| self.entry(index).cloned());
+        let Some(Entry::Instrument { instrument, .. }) = selected else { return };
+        if let Err(error) = api::add_to_watchlist(&self.app, instrument) {
+            log::warn!("cannot add to the watchlist: {error}");
+        }
+        self.regroup();
+        cx.notify();
+    }
+
+    fn line(&self, instrument: &Instrument, liquidity: Option<f64>, yours: bool) -> Line {
+        let name = InstrumentName::of(instrument);
+        let quote = self.app.shared().model().quotes.get(&instrument.id()).copied();
+        let mut source = vec![instrument.provider.name().to_owned()];
+        source.extend(name.venue.clone());
+        source.extend(liquidity.map(|value| {
+            t!("settings.watchlist.liquidity", value = format::compact(value)).to_owned()
+        }));
+        Line {
+            detail: name.detail.trim().trim_start_matches('/').to_owned(),
+            name: name.name,
+            source: source.join(" · "),
+            price: quote
+                .map(|q| format::price(q.last, format::decimals(q.last, instrument.decimals))),
+            change: quote
+                .and_then(|q| format::change_pct(q.last, q.open))
+                .map(|pct| (format::change_signed(pct), format::direction(pct))),
+            listed: !yours && self.listed.contains(&instrument.id()),
         }
     }
 
     fn item(&self, entry: &Entry, yours: bool, palette: Palette) -> CommandItem {
+        let tone = move |direction: Direction| match direction {
+            Direction::Up => palette.up,
+            Direction::Down => palette.down,
+            Direction::Flat => palette.muted,
+        };
         match entry {
             Entry::Holdings => {
+                let portfolio = api::get_portfolio(&self.app);
+                let currency = portfolio.valuation.currency;
+                let total = portfolio.total.map(|total| {
+                    format!("{}{}", currency.symbol(), format::price(total, currency.decimals()))
+                });
+                let change = portfolio.total.zip(portfolio.change).and_then(|(total, change)| {
+                    let pct = format::change_pct(total, total - change)?;
+                    Some((format::change_signed(pct), format::direction(pct)))
+                });
                 CommandItem::new().label(t!("workspace.holdings")).child(move |_, _| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .w_full()
-                        .child(
-                            gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Wallet)
-                                .size(px(14.))
-                                .text_color(palette.glow),
-                        )
-                        .child(
-                            div().font_weight(FontWeight::MEDIUM).child(t!("workspace.holdings")),
-                        )
+                    row(
+                        div()
+                            .size(px(26.))
+                            .flex_shrink_0()
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(palette.glow.alpha(0.14))
+                            .text_color(palette.glow)
+                            .child(Icon::new(IconName::Wallet).size(px(14.)))
+                            .into_any_element(),
+                        t!("workspace.holdings").to_owned(),
+                        String::new(),
+                        t!("workspace.holdingsCaption").to_owned(),
+                        total.clone(),
+                        change.clone().map(|(text, direction)| (text, tone(direction))),
+                        false,
+                        palette,
+                    )
                 })
             }
             Entry::Instrument { instrument, liquidity } => {
-                let name = InstrumentName::of(instrument);
-                let listed = !yours && self.listed.contains(&instrument.id());
-                let label = format!("{}{}", name.name, name.detail);
-                let liquidity = liquidity.map(|value| {
-                    t!("settings.watchlist.liquidity", value = crate::format::compact(value))
-                });
-                let quote = self.app.shared().model().quotes.get(&instrument.id()).copied();
-                let price = quote.map(|quote| {
-                    crate::format::price(
-                        quote.last,
-                        crate::format::decimals(quote.last, instrument.decimals),
-                    )
-                });
-                CommandItem::new().label(label).child(move |_, _| {
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_baseline()
-                                .when(!name.detail.starts_with('/'), |name| name.gap(px(6.)))
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(name.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_color(palette.muted)
-                                        .child(name.detail.trim().to_owned()),
-                                )
-                                .children(
-                                    name.venue
-                                        .clone()
-                                        .map(|venue| Tag::secondary().small().child(venue)),
-                                ),
+                let line = self.line(instrument, *liquidity, yours);
+                let keywords = [instrument.symbol.clone(), instrument.base.clone()];
+                CommandItem::new()
+                    .label(format!("{} {}", line.name, line.detail))
+                    .keywords(keywords)
+                    .child(move |_, _| {
+                        row(
+                            div().w(px(0.)).into_any_element(),
+                            line.name.clone(),
+                            line.detail.clone(),
+                            line.source.clone(),
+                            line.price.clone(),
+                            line.change.clone().map(|(text, direction)| (text, tone(direction))),
+                            line.listed,
+                            palette,
                         )
-                        .children(liquidity.clone().map(|liquidity| {
-                            div().text_size(px(12.)).text_color(palette.muted).child(liquidity)
-                        }))
-                        .children(price.clone().map(|price| {
-                            ui::tabular(
-                                div().text_size(px(12.)).text_color(palette.muted).child(price),
-                            )
-                        }))
-                        .when(listed, |row| {
-                            row.child(
-                                gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Check)
-                                    .size(px(13.))
-                                    .text_color(palette.glow),
-                            )
-                        })
-                })
+                    })
             }
         }
     }
 }
 
-struct KeysBound;
-impl gpui_kit::Global for KeysBound {}
+/// A two-line row in the sidebar's shape.
+#[allow(clippy::too_many_arguments)]
+fn row(
+    leading: gpui_kit::AnyElement,
+    name: String,
+    detail: String,
+    source: String,
+    price: Option<String>,
+    change: Option<(String, gpui_kit::Hsla)>,
+    listed: bool,
+    palette: Palette,
+) -> gpui_kit::Div {
+    div().w_full().py(px(3.)).flex().items_center().gap_2().child(leading).child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(6.))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.foreground)
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .text_color(palette.muted)
+                                    .child(detail),
+                            )
+                            .when(listed, |name| {
+                                name.child(
+                                    Tag::secondary().small().child(t!("workspace.watchlist")),
+                                )
+                            }),
+                    )
+                    .children(price.map(|price| {
+                        ui::tabular(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(14.))
+                                .text_color(palette.foreground)
+                                .child(price),
+                        )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.))
+                    .text_color(palette.muted)
+                    .child(div().flex_1().min_w_0().truncate().child(source))
+                    .children(change.map(|(text, color)| {
+                        ui::tabular(div().whitespace_nowrap().text_color(color).child(text))
+                    })),
+            ),
+    )
+}
 
-impl Render for SearchPalette {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for SearchWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::current(&self.app, cx);
         let weak: WeakEntity<Self> = cx.entity().downgrade();
         let query_owner = weak.clone();
         let confirm_owner = weak.clone();
         let full = self.listed.len() >= MAX_INSTRUMENTS;
-        let groups = self.groups.iter().enumerate().map(|(index, (label, entries))| {
-            let yours = index == 0 && self.yours;
-            CommandGroup::new()
-                .label(label.clone())
-                .items(entries.iter().map(|entry| self.item(entry, yours, palette)))
-        });
+        let searching = !self.query.trim().is_empty();
         let notes: Vec<String> =
             self.results.as_ref().map(|results| results.notes.clone()).unwrap_or_default();
-        let searching = !self.query.trim().is_empty();
-        let hint = |keys: &'static str, label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .children(gpui_kit::Keystroke::parse(keys).ok().map(|key| Kbd::new(key).outline()))
-                .child(label)
-        };
-        let _ = window;
         let mut command = Command::new(&self.state)
             .bordered(false)
             .filterable(false)
             .placeholder(t!("workspace.searchPlaceholder"))
-            .max_h(px(400.))
+            .size_full()
+            .max_h(px(HEIGHT))
             .on_query(move |query, window, cx| {
                 let query = query.to_owned();
-                let _ = query_owner.update(cx, |palette, cx| palette.search(query, window, cx));
+                let _ = query_owner.update(cx, |search, cx| search.search(query, window, cx));
             })
             .on_confirm(move |index, window, cx| {
-                let _ = confirm_owner
-                    .update(cx, |palette, cx| palette.confirm(index, false, window, cx));
+                let _ = confirm_owner.update(cx, |search, _| search.confirm(index, false, window));
             })
+            .on_cancel(|window, _| window.remove_window())
             .empty(move |_, _, _| {
-                div().py_6().flex().justify_center().text_color(palette.muted).child(if searching {
+                div().py_8().flex().justify_center().text_color(palette.muted).child(if searching {
                     t!("workspace.noResults")
                 } else {
                     t!("workspace.searchHint")
                 })
             })
             .footer(move |_, _, _| {
+                let hint = |key: &'static str, label: &'static str| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_color(palette.foreground).child(key))
+                        .child(label)
+                };
                 div()
                     .flex()
                     .items_center()
                     .gap_4()
-                    .px_3()
+                    .px_4()
                     .py_2()
                     .border_t_1()
                     .border_color(palette.border)
                     .text_size(px(11.))
                     .text_color(palette.muted)
-                    .child(hint("enter", t!("workspace.hintOpen")))
-                    .child(hint(primary!("enter"), t!("workspace.hintNewWindow")))
-                    .when(!full, |row| row.child(hint("alt-enter", t!("workspace.hintAdd"))))
-                    .children(notes.first().cloned().map(|note| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_ellipsis()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(note)
-                    }))
+                    .child(hint("↵", t!("workspace.hintOpen")))
+                    .child(hint(
+                        if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl ↵" },
+                        t!("workspace.hintNewWindow"),
+                    ))
+                    .when(!full, |row| {
+                        row.child(hint(
+                            if cfg!(target_os = "macos") { "⌥↵" } else { "Alt ↵" },
+                            t!("workspace.hintAdd"),
+                        ))
+                    })
+                    .children(
+                        notes
+                            .first()
+                            .cloned()
+                            .map(|note| div().flex_1().min_w_0().truncate().child(note)),
+                    )
             });
-        for group in groups {
-            command = command.group(group);
+        for (index, (label, entries)) in self.groups.iter().enumerate() {
+            let yours = index == 0 && self.yours;
+            command = command.group(
+                CommandGroup::new()
+                    .label(label.clone())
+                    .items(entries.iter().map(|entry| self.item(entry, yours, palette))),
+            );
         }
         div()
-            .key_context("SearchPalette")
+            .key_context("SearchWindow")
             .on_action(cx.listener(Self::open_in_new_window))
             .on_action(cx.listener(Self::add_to_watchlist))
+            .size_full()
+            .flex()
+            .flex_col()
+            .pt_1()
+            .bg(ui::theme::glass(cx))
+            .text_color(palette.foreground)
             .child(command)
     }
 }

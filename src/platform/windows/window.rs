@@ -23,6 +23,10 @@ pub fn will_show(_cx: &mut gpui_kit::App) {
     super::set_efficiency_mode(false);
 }
 
+pub fn will_show_panel(_cx: &mut gpui_kit::App) {
+    super::set_efficiency_mode(false);
+}
+
 pub fn raise(_app: &App, cx: &mut gpui_kit::App, window: AnyWindowHandle) {
     let _ = window.update(cx, |_, window, _| bring_to_front(window));
 }
