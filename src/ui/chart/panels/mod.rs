@@ -44,10 +44,24 @@ pub(crate) fn deepest(ask_totals: &[f64], bid_totals: &[f64]) -> f64 {
 }
 
 /// Share of resting size on the bid side across the visible depth, 0–100.
+/// None when the book has no multi-level depth (e.g. a top-of-book quote alone).
 pub fn bid_share(book: &Book) -> Option<f64> {
+    if !book.has_depth() {
+        return None;
+    }
     let bids: f64 = book.bids.iter().map(|level| level.qty).sum();
     let asks: f64 = book.asks.iter().map(|level| level.qty).sum();
     (bids + asks > 0.0).then(|| bids / (bids + asks) * 100.0)
+}
+
+/// Whether this instrument counts book and trade sizes in whole shares.
+pub(crate) fn whole_qty(instrument: Option<&Instrument>) -> bool {
+    instrument.is_some_and(|i| i.metadata().quantity_unit == crate::market::QuantityUnit::Shares)
+}
+
+/// Formats a book, quote or trade size according to the instrument's unit.
+pub(crate) fn format_qty(value: f64, whole: bool) -> String {
+    if whole { format::shares(value) } else { format::qty(value) }
 }
 
 /// Share of the day's swaps that bought the token, 0–100.
@@ -71,8 +85,8 @@ pub(crate) fn step_decimals(step: f64) -> usize {
     (-(step.log10() + 1e-9).floor()).max(0.0) as usize
 }
 
-/// Column heads and the loading spinner, shared with the trades panel.
-pub(crate) use self::order_book::{header_row, loading};
+/// Column heads, loading spinner and spread pill, shared across side panels.
+pub(crate) use self::order_book::{header_row, loading, spread_pill};
 
 /// The bid/ask (or buy/sell) split bar: a share filling from the left in the
 /// up color, the rest in the down color.
@@ -147,8 +161,10 @@ mod tests {
 
     #[test]
     fn shares_read_percent_of_their_totals() {
-        assert_eq!(bid_share(&book(&[(1.0, 3.0)], &[(2.0, 1.0)])), Some(75.0));
-        assert_eq!(bid_share(&book(&[], &[(2.0, 1.0)])), Some(0.0));
+        assert_eq!(bid_share(&book(&[(1.0, 3.0), (0.9, 1.0)], &[(2.0, 1.0)])), Some(80.0));
+        assert_eq!(bid_share(&book(&[], &[(2.0, 1.0), (2.1, 1.0)])), Some(0.0));
+        assert_eq!(bid_share(&book(&[(1.0, 3.0)], &[(2.0, 1.0)])), None);
+        assert_eq!(bid_share(&book(&[], &[(2.0, 1.0)])), None);
         assert_eq!(bid_share(&book(&[], &[])), None);
         assert_eq!(buy_share(&onchain(7, 3)), Some(70.0));
         assert_eq!(buy_share(&onchain(0, 0)), None);

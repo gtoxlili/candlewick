@@ -35,6 +35,8 @@
     "noOrders": "No orders",
     "bid": "Bid %{share}%",
     "ask": "%{share}% Ask",
+    "bestBid": "Bid",
+    "bestAsk": "Ask",
     "spread": "Spread %{value}",
     "buyers": "Buys %{share}%",
     "sellers": "%{share}% Sells",

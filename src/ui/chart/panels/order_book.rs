@@ -3,8 +3,8 @@
 //! the numbers.
 
 use super::{
-    PRICE_COLUMN, TRAILING_COLUMN, app_of, bar_share, bid_share, deepest, price_decimals,
-    share_bar, share_ends, step_decimals, totals,
+    PRICE_COLUMN, TRAILING_COLUMN, app_of, bar_share, bid_share, deepest, format_qty,
+    price_decimals, share_bar, share_ends, step_decimals, totals, whole_qty,
 };
 use crate::{
     format,
@@ -43,6 +43,7 @@ impl Render for OrderBookPanel {
         let step = model.book_step().min(steps.len().saturating_sub(1));
         let decimals =
             price_decimals(model.instrument(), market.and_then(|m| m.stats()).map(|s| s.last));
+        let whole = whole_qty(model.instrument());
         // Grouped prices need no more decimals than their step.
         let row_decimals =
             steps.get(step).map(|size| decimals.min(step_decimals(*size))).unwrap_or(decimals);
@@ -113,7 +114,7 @@ impl Render for OrderBookPanel {
                         t!("chart.total").to_owned(),
                         palette,
                     ))
-                    .child(asks(book, row_decimals, palette))
+                    .child(asks(book, row_decimals, whole, palette))
                     .child(middle_row(
                         &self.model,
                         last,
@@ -124,7 +125,7 @@ impl Render for OrderBookPanel {
                         step,
                         palette,
                     ))
-                    .child(bids(book, row_decimals, palette));
+                    .child(bids(book, row_decimals, whole, palette));
             }
         }
         column
@@ -175,7 +176,7 @@ pub(crate) fn header_row(
 
 /// The asks, best at the bottom next to the price; farther levels clip at
 /// the top.
-fn asks(book: &Book, decimals: usize, palette: Palette) -> Div {
+fn asks(book: &Book, decimals: usize, whole: bool, palette: Palette) -> Div {
     let ask_totals = totals(&book.asks);
     let scale = deepest(&ask_totals, &totals(&book.bids));
     div().flex().flex_1().min_h_0().flex_col().justify_end().overflow_hidden().children(
@@ -184,12 +185,12 @@ fn asks(book: &Book, decimals: usize, palette: Palette) -> Div {
             .take(ROWS)
             .rev()
             .zip(ask_totals.iter().take(ROWS).rev())
-            .map(|(level, total)| side_row(level, *total, scale, false, decimals, palette)),
+            .map(|(level, total)| side_row(level, *total, scale, false, decimals, whole, palette)),
     )
 }
 
 /// The bids, best at the top; farther levels clip at the bottom.
-fn bids(book: &Book, decimals: usize, palette: Palette) -> Div {
+fn bids(book: &Book, decimals: usize, whole: bool, palette: Palette) -> Div {
     let bid_totals = totals(&book.bids);
     let scale = deepest(&totals(&book.asks), &bid_totals);
     div().flex().flex_1().min_h_0().flex_col().overflow_hidden().children(
@@ -197,7 +198,7 @@ fn bids(book: &Book, decimals: usize, palette: Palette) -> Div {
             .iter()
             .take(ROWS)
             .zip(bid_totals.iter().take(ROWS))
-            .map(|(level, total)| side_row(level, *total, scale, true, decimals, palette)),
+            .map(|(level, total)| side_row(level, *total, scale, true, decimals, whole, palette)),
     )
 }
 
@@ -207,6 +208,7 @@ fn side_row(
     scale: f64,
     bid: bool,
     decimals: usize,
+    whole: bool,
     palette: Palette,
 ) -> Div {
     let side = if bid { palette.up } else { palette.down };
@@ -241,7 +243,7 @@ fn side_row(
                 .flex_1()
                 .text_right()
                 .whitespace_nowrap()
-                .child(tabular(div().child(format::qty(level.qty)))),
+                .child(tabular(div().child(format_qty(level.qty, whole)))),
         )
         .child(
             div()
@@ -250,7 +252,7 @@ fn side_row(
                 .text_right()
                 .whitespace_nowrap()
                 .text_color(palette.muted)
-                .child(tabular(div().child(format::qty(total)))),
+                .child(tabular(div().child(format_qty(total, whole)))),
         )
 }
 
@@ -297,7 +299,7 @@ fn middle_row(
         .child(div().ml_auto().child(trailing))
 }
 
-fn spread_pill(book: &Book, decimals: usize, palette: Palette) -> Div {
+pub(crate) fn spread_pill(book: &Book, decimals: usize, palette: Palette) -> Div {
     let spread = match (book.asks.first(), book.bids.first()) {
         (Some(ask), Some(bid)) => Some(ask.price - bid.price),
         _ => None,
@@ -310,7 +312,9 @@ fn spread_pill(book: &Book, decimals: usize, palette: Palette) -> Div {
             .text_size(px(10.))
             .text_color(palette.muted)
             .whitespace_nowrap()
-            .child(t!("chart.spread", value = format::price(spread, decimals)))
+            .child(tabular(
+                div().child(t!("chart.spread", value = format::price(spread, decimals))),
+            ))
     })
 }
 

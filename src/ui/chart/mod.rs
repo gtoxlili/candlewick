@@ -221,6 +221,12 @@ impl Render for ChartView {
         let model = self.model.read(cx);
         let presentation = model.presentation();
         let has_book = model.spec().is_none_or(|s| s.book);
+        // Crypto exchanges always deliver a full ladder; other feeds (such as
+        // Longbridge, where US LV1 only has top-of-book while HK LV2 has ten
+        // levels and CN LV1 has five) earn the ladder tab once depth arrives.
+        let has_depth = has_book
+            && (model.spec().is_none_or(|s| s.source.is_exchange())
+                || model.market().is_some_and(market::Market::has_deep_book));
         // A tape and a book are what a crypto pair, a pool and a share with a
         // book are about; the rest show their own facts beside the chart.
         let profile = model.instrument().is_some_and(|instrument| {
@@ -231,7 +237,7 @@ impl Render for ChartView {
                 AssetClass::Index | AssetClass::Fund | AssetClass::Gold => true,
             }
         });
-        let show_book = has_book && model.side_tab() == SideTab::Book;
+        let show_book = has_depth && model.side_tab() == SideTab::Book;
         let tabs = if presentation != Presentation::Trading {
             let ranges = [
                 (30_u32, t!("chart.overview.month")),
@@ -373,11 +379,13 @@ impl Render for ChartView {
                                     .pt_2()
                                     .flex()
                                     .flex_col()
-                                    .child(div().flex_shrink_0().px_3().child(if has_book {
+                                    .child(div().flex_shrink_0().px_3().child(if has_depth {
                                         let selected =
                                             usize::from(model.side_tab() == SideTab::Trades);
                                         let entity = self.model.clone();
                                         div()
+                                            .id("chart-side-tabs")
+                                            .test_support()
                                             .pb(px(10.))
                                             .child(widgets::pill_tabs(
                                                 "chart-side-tab",

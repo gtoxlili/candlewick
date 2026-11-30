@@ -1,15 +1,18 @@
-//! The day's figures under the chart, and the buy/sell split above the
-//! trades for pools, which have no order book.
+//! The day's figures under the chart, and the header above the trade tape
+//! when there is no full order book: a pool's buy/sell split, or a stock's
+//! top-of-book quote (best bid and ask).
 
-use super::{app_of, buy_share, price_decimals, share_bar, share_ends};
+use super::{
+    app_of, buy_share, format_qty, price_decimals, share_bar, share_ends, spread_pill, whole_qty,
+};
 use crate::{
     format,
-    market::Stats,
+    market::{Level, Stats},
     ui::{tabular, theme::Palette},
 };
 use gpui_kit::{
     Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    Styled, TestSupportExt as _, Window, div, prelude::FluentBuilder, px,
 };
 
 use crate::ui::chart::model_state::ChartModel;
@@ -277,14 +280,22 @@ impl Render for FlowHeader {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let app = app_of(&self.model, cx);
         let palette = Palette::current(&app, cx);
-        let share = self
-            .model
-            .read(cx)
-            .market()
-            .and_then(|m| m.stats())
-            .and_then(|s| s.onchain)
-            .as_ref()
-            .and_then(buy_share);
+        let (share, quote) = {
+            let model = self.model.read(cx);
+            let market = model.market();
+            let stats = market.and_then(|m| m.stats());
+            let share = stats.and_then(|s| s.onchain).as_ref().and_then(buy_share);
+            let quote = (share.is_none() && model.spec().is_some_and(|s| s.book))
+                .then(|| {
+                    let book = market?.books().first()?.clone();
+                    let decimals = price_decimals(model.instrument(), stats.map(|s| s.last));
+                    let whole = whole_qty(model.instrument());
+                    (!book.bids.is_empty() || !book.asks.is_empty())
+                        .then_some((book, decimals, whole))
+                })
+                .flatten();
+            (share, quote)
+        };
         div()
             .id("FlowHeader")
             .pb(px(10.))
@@ -294,6 +305,7 @@ impl Render for FlowHeader {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .text_size(px(12.))
@@ -309,6 +321,11 @@ impl Render for FlowHeader {
                                 .whitespace_nowrap()
                                 .child(t!("chart.span_rolling24h")),
                         )
+                    })
+                    .when_some(quote.as_ref(), |row, (book, decimals, _)| {
+                        row.when(!book.asks.is_empty() && !book.bids.is_empty(), |r| {
+                            r.child(spread_pill(book, *decimals, palette))
+                        })
                     }),
             )
             .when_some(share, |this, share| {
@@ -325,5 +342,80 @@ impl Render for FlowHeader {
                     ),
                 )
             })
+            .when_some(quote, |this, (book, decimals, whole)| {
+                this.child(
+                    div()
+                        .id("bbo-strip")
+                        .test_support()
+                        .mt(px(6.))
+                        .flex()
+                        .gap(px(6.))
+                        .child(bbo_tile(
+                            t!("chart.bestBid"),
+                            book.bids.first().copied(),
+                            palette.up,
+                            decimals,
+                            whole,
+                            palette,
+                        ))
+                        .child(bbo_tile(
+                            t!("chart.bestAsk"),
+                            book.asks.first().copied(),
+                            palette.down,
+                            decimals,
+                            whole,
+                            palette,
+                        )),
+                )
+            })
     }
+}
+
+/// One side of a top-of-book quote (best bid or best ask), echoing the stat
+/// tiles beneath the chart.
+fn bbo_tile(
+    label: &'static str,
+    level: Option<Level>,
+    color: gpui_kit::Hsla,
+    decimals: usize,
+    whole: bool,
+    palette: Palette,
+) -> Div {
+    let (price, qty, price_color) = match level {
+        Some(level) => {
+            (format::price(level.price, decimals), Some(format_qty(level.qty, whole)), color)
+        }
+        None => ("—".to_owned(), None, palette.faint),
+    };
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .rounded(px(10.))
+        .bg(palette.fill)
+        .px_2()
+        .py(px(7.))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap_1()
+                .text_size(px(10.))
+                .text_color(palette.muted)
+                .child(div().whitespace_nowrap().child(label))
+                .when_some(qty, |row, qty| {
+                    row.child(div().min_w_0().truncate().child(tabular(div().child(qty))))
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(price_color)
+                .truncate()
+                .child(tabular(div().child(price))),
+        )
 }

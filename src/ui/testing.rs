@@ -731,6 +731,190 @@ fn panels_samples(cx: &mut HeadlessAppContext, app: &App) {
     cx.run_until_parked();
 }
 
+/// Longbridge stocks: US LV1 (single top-of-book quote) shows live trades with
+/// a compact BBO strip and no ladder tab; HK LV2 (multi-level depth) keeps the
+/// full order book tab with whole-share quantities.
+fn stock_book_samples(cx: &mut HeadlessAppContext, app: &App) {
+    use crate::{
+        i18n::Locale,
+        market::{Book, FeedState, Level, LiveEvent, ProviderId, Stats, Trade},
+    };
+    use ui::chart::{market::Market, model_state::ChartModel};
+
+    let original = crate::i18n::current();
+    let provider = ProviderId::Longbridge.provider();
+
+    let mut nvda = provider.bare("NVDA.US").unwrap();
+    nvda.quote = "USD".into();
+    nvda.name = Some("NVIDIA".into());
+    nvda.decimals = Some(2);
+    let nvda_spec = provider.chart_spec(&nvda);
+    let mut nvda_market = Market::new(nvda_spec.intervals[2]);
+    let candles: Vec<_> = panels_candles(nvda_spec.intervals[2].secs)
+        .into_iter()
+        .map(|c| crate::market::Candle {
+            time: c.time,
+            open: 150.5 + (c.open - 67_400.) * 0.015,
+            high: 150.5 + (c.high - 67_400.) * 0.015,
+            low: 150.5 + (c.low - 67_400.) * 0.015,
+            close: 150.5 + (c.close - 67_400.) * 0.015,
+        })
+        .collect();
+    let end = candles.last().map_or(0.0, |c| c.time);
+    let load = nvda_market.begin_history();
+    nvda_market.finish_history(load, candles);
+    nvda_market.apply(LiveEvent::State { state: FeedState::Live });
+    nvda_market.apply(LiveEvent::Stats {
+        stats: Stats {
+            last: 150.50,
+            high: Some(151.98),
+            low: Some(145.39),
+            volume: Some(186_000_000.0),
+            turnover: Some(27_653_000_000.0),
+            source_time: None,
+            change: Some(0.01),
+            change_pct: Some(0.01),
+            onchain: None,
+        },
+    });
+    nvda_market.apply(LiveEvent::Book {
+        books: vec![Book {
+            bids: vec![Level { price: 150.52, qty: 52.0 }],
+            asks: vec![Level { price: 150.56, qty: 63.0 }],
+        }],
+    });
+    let newest = end * 1000.0;
+    let trades: Vec<_> = (0..40)
+        .map(|i| Trade {
+            id: 50_000 + i,
+            price: 150.48 + (i % 5) as f64 * 0.02,
+            qty: [52.0, 100.0, 25.0, 1_250.0, 300.0][i as usize % 5],
+            time: newest - (39 - i) as f64 * 1_500.0,
+            sell: i % 2 == 0,
+            extended: false,
+        })
+        .collect();
+    nvda_market.apply(LiveEvent::Trades { trades });
+
+    let nvda_model = cx.update(|cx| {
+        let model =
+            cx.new(|_| ChartModel::with_market(app.clone(), Some(nvda), nvda_spec, nvda_market));
+        model.update(cx, |m, cx| {
+            m.set_visible_stats(
+                Some(ui::chart::market::VisibleStats {
+                    live: true,
+                    span: 3.8 * 86_400.,
+                    from: 0.,
+                    to: 0.,
+                    change_pct: -0.63,
+                    amplitude_pct: 7.98,
+                }),
+                cx,
+            );
+        });
+        model
+    });
+    let nvda_window = chart_live_window(cx, app, 980.0, 640.0, nvda_model);
+    assert!(chart_settle(cx, nvda_window, 400));
+    cx.update_window(nvda_window, |_, window, _| {
+        assert!(window.try_find("bbo-strip").is_some(), "top-of-book shows compact BBO strip");
+        assert!(
+            window.try_find("chart-side-tabs").is_none(),
+            "single-level book does not show the ladder tab switcher"
+        );
+    })
+    .unwrap();
+    for (tag, locale) in [("en", Locale::En), ("zh", Locale::ZhCn), ("ja", Locale::Ja)] {
+        crate::i18n::set(locale);
+        app.notify(crate::app::Topic::Locale);
+        cx.run_until_parked();
+        for (name, dark) in [("light", false), ("dark", true)] {
+            cx.update(|cx| ui::theme::apply(app, dark, cx));
+            chart_png(cx, nvda_window, &format!("stock-bbo-{name}-{tag}"));
+        }
+    }
+    cx.update_window(nvda_window, |_, window, _| window.remove_window()).unwrap();
+
+    // Multi-level Longbridge HK LV2 stock keeps the ladder tab with whole shares.
+    let mut hk = provider.bare("700.HK").unwrap();
+    hk.quote = "HKD".into();
+    hk.name = Some("腾讯控股".into());
+    hk.decimals = Some(2);
+    let hk_spec = provider.chart_spec(&hk);
+    let mut hk_market = Market::new(hk_spec.intervals[2]);
+    let hk_load = hk_market.begin_history();
+    hk_market.finish_history(
+        hk_load,
+        panels_candles(hk_spec.intervals[2].secs)
+            .into_iter()
+            .map(|c| crate::market::Candle {
+                time: c.time,
+                open: 410. + (c.open - 67_400.) * 0.02,
+                high: 410. + (c.high - 67_400.) * 0.02,
+                low: 410. + (c.low - 67_400.) * 0.02,
+                close: 410. + (c.close - 67_400.) * 0.02,
+            })
+            .collect(),
+    );
+    hk_market.apply(LiveEvent::State { state: FeedState::Live });
+    hk_market.apply(LiveEvent::Stats {
+        stats: Stats {
+            last: 410.20,
+            high: Some(414.00),
+            low: Some(406.40),
+            volume: Some(12_400_000.0),
+            turnover: Some(5_090_000_000.0),
+            source_time: None,
+            change: Some(3.80),
+            change_pct: Some(0.94),
+            onchain: None,
+        },
+    });
+    hk_market.apply(LiveEvent::Book {
+        books: vec![Book {
+            bids: (0..10)
+                .map(|i| Level { price: 410.0 - i as f64 * 0.2, qty: (i + 1) as f64 * 200.0 })
+                .collect(),
+            asks: (0..10)
+                .map(|i| Level { price: 410.2 + i as f64 * 0.2, qty: (i + 2) as f64 * 100.0 })
+                .collect(),
+        }],
+    });
+    let hk_trades: Vec<_> = (0..40)
+        .map(|i| Trade {
+            id: 60_000 + i,
+            price: 409.80 + (i % 5) as f64 * 0.20,
+            qty: [200.0, 400.0, 1_000.0, 600.0, 200.0][i as usize % 5],
+            time: newest - (39 - i) as f64 * 1_500.0,
+            sell: i % 2 == 0,
+            extended: false,
+        })
+        .collect();
+    hk_market.apply(LiveEvent::Trades { trades: hk_trades });
+    let hk_model = cx.update(|cx| {
+        cx.new(|_| ChartModel::with_market(app.clone(), Some(hk), hk_spec, hk_market))
+    });
+    let hk_window = chart_live_window(cx, app, 980.0, 640.0, hk_model);
+    assert!(chart_settle(cx, hk_window, 400));
+    cx.update_window(hk_window, |_, window, _| {
+        assert!(window.try_find("chart-side-tabs").is_some(), "multi-level stock keeps ladder tab");
+        assert!(window.try_find("bbo-strip").is_none());
+    })
+    .unwrap();
+    crate::i18n::set(Locale::ZhCn);
+    app.notify(crate::app::Topic::Locale);
+    cx.run_until_parked();
+    for (name, dark) in [("light", false), ("dark", true)] {
+        cx.update(|cx| ui::theme::apply(app, dark, cx));
+        chart_png(cx, hk_window, &format!("stock-depth-{name}-zh"));
+    }
+    cx.update_window(hk_window, |_, window, _| window.remove_window()).unwrap();
+
+    crate::i18n::set(original);
+    app.notify(crate::app::Topic::Locale);
+    cx.run_until_parked();
+}
+
 /// A market with a long enough history for a chart, a forming candle, and
 /// nothing that reaches the network.
 fn live_market(
@@ -1620,6 +1804,8 @@ pub fn run() {
     keys_samples(&mut cx, &app);
     crate::ui::settings::settings_samples(&mut cx, &app, &render_png);
     panels_samples(&mut cx, &app);
+    stock_book_samples(&mut cx, &app);
+    collapsed_sidebar_sample(&mut cx, &app, &windows);
     hover_frame_sample(&mut cx, &app);
     chart_live_samples(&mut cx, &app);
     chart_reform_samples(&mut cx, &app);
@@ -1638,6 +1824,48 @@ pub fn run() {
     assert_eq!(normal.up, reversed.down);
     assert_eq!(normal.down, reversed.up);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Collapsing the workspace sidebar keeps the toggle button clear of the
+/// navigation arrows in the title bar.
+fn collapsed_sidebar_sample(
+    cx: &mut HeadlessAppContext,
+    app: &App,
+    windows: &[(&str, AnyWindowHandle)],
+) {
+    let workspace = windows.iter().find(|(kind, _)| *kind == "chart").unwrap().1;
+    let bounds = |cx: &mut HeadlessAppContext| {
+        cx.update_window(workspace, |_, window, cx| {
+            window.render_frame(cx);
+            let toggle = window.find("toggle-sidebar").bounds();
+            let back = window.find("nav-back").bounds();
+            (toggle, back)
+        })
+        .unwrap()
+    };
+    let (open_toggle, open_back) = bounds(cx);
+    assert!(
+        open_toggle.right() < open_back.left(),
+        "open sidebar title bar buttons must not overlap: toggle={open_toggle:?} back={open_back:?}"
+    );
+    cx.update_window(workspace, |_, window, cx| window.click("toggle-sidebar", cx)).unwrap();
+    cx.run_until_parked();
+    let (closed_toggle, closed_back) = bounds(cx);
+    assert!(
+        (f32::from(closed_toggle.origin.x) - f32::from(open_toggle.origin.x)).abs() < 1.0,
+        "sidebar toggle stays anchored: open={open_toggle:?} closed={closed_toggle:?}"
+    );
+    assert!(
+        closed_toggle.right() < closed_back.left(),
+        "collapsed sidebar title bar buttons must not overlap: toggle={closed_toggle:?} back={closed_back:?}"
+    );
+    for (name, dark) in [("light", false), ("dark", true)] {
+        cx.update(|cx| ui::theme::apply(app, dark, cx));
+        render_png(cx, workspace, &format!("workspace-collapsed-{name}"));
+    }
+    // Restore the open sidebar for subsequent samples on this window.
+    cx.update_window(workspace, |_, window, cx| window.click("toggle-sidebar", cx)).unwrap();
+    cx.run_until_parked();
 }
 
 /// The search palette over a workspace, empty and with a query.

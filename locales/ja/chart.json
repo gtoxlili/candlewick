@@ -35,6 +35,8 @@
     "noOrders": "注文はありません",
     "bid": "買 %{share}%",
     "ask": "%{share}% 売",
+    "bestBid": "買気配",
+    "bestAsk": "売気配",
     "spread": "スプレッド %{value}",
     "buyers": "買い %{share}%",
     "sellers": "%{share}% 売り",

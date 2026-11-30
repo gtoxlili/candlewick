@@ -140,6 +140,23 @@ fn qty_in(value: f64, locale: Locale) -> String {
     price(value, decimals)
 }
 
+/// Share counts in a book, quote strip or tape: whole numbers below 100,000,
+/// compact above.
+pub fn shares(value: f64) -> String {
+    shares_in(value, i18n::current())
+}
+
+fn shares_in(value: f64, locale: Locale) -> String {
+    let magnitude = value.abs();
+    if magnitude >= 100_000.0 {
+        return compact_in(value, locale);
+    }
+    if (value - value.round()).abs() < 1e-6 {
+        return price(value.round(), 0);
+    }
+    qty_in(value, locale)
+}
+
 /// Epoch milliseconds as the local wall clock, `14:03:27`.
 pub fn clock(ms: f64) -> String {
     let secs = (ms / 1000.0).floor() as i64;
@@ -617,6 +634,18 @@ mod tests {
         ] {
             assert_eq!(qty_in(value, Locale::En), en, "{value}");
             assert_eq!(qty_in(value, Locale::ZhCn), zh_cn, "{value}");
+        }
+        for (value, en, zh_cn) in [
+            (0.0, "0", "0"),
+            (52.0, "52", "52"),
+            (1250.0, "1,250", "1,250"),
+            (99999.0, "99,999", "99,999"),
+            (100_000.0, "100K", "10万"),
+            (123_456.0, "123.46K", "12.35万"),
+            (1.5, "1.5000", "1.5000"),
+        ] {
+            assert_eq!(shares_in(value, Locale::En), en, "{value}");
+            assert_eq!(shares_in(value, Locale::ZhCn), zh_cn, "{value}");
         }
     }
 

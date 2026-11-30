@@ -56,12 +56,9 @@ fn badge_label(change_pct: f64, change: f64, decimals: usize, span: &str) -> Str
     )
 }
 
-/// Share of the book's size on the bid side, 0–100.
+/// Share of the book's size on the bid side, 0–100, when the book has depth.
 fn bid_share(book: Option<&Book>) -> Option<f64> {
-    let book = book?;
-    let bids: f64 = book.bids.iter().map(|level| level.qty).sum();
-    let asks: f64 = book.asks.iter().map(|level| level.qty).sum();
-    (bids + asks > 0.).then(|| bids / (bids + asks) * 100.)
+    book.and_then(super::panels::bid_share)
 }
 
 /// Share of the day's swaps that bought the token, 0–100.
@@ -595,9 +592,19 @@ mod tests {
 
     #[test]
     fn book_pressure_names_the_leading_side() {
-        let book = |bids: f64, asks: f64| Book {
-            bids: vec![Level { price: 1., qty: bids }],
-            asks: vec![Level { price: 2., qty: asks }],
+        let deep = |bids: f64, asks: f64| Book {
+            bids: vec![
+                Level { price: 1., qty: bids * 0.6 },
+                Level { price: 0.99, qty: bids * 0.4 },
+            ],
+            asks: vec![
+                Level { price: 2., qty: asks * 0.6 },
+                Level { price: 2.01, qty: asks * 0.4 },
+            ],
+        };
+        let top_only = Book {
+            bids: vec![Level { price: 1., qty: 52. }],
+            asks: vec![Level { price: 2., qty: 63. }],
         };
         let live = || {
             Some(VisibleStats {
@@ -610,18 +617,23 @@ mod tests {
             })
         };
         assert_eq!(
-            insight_line(live(), Some(&book(60., 40.)), None),
+            insight_line(live(), Some(&deep(60., 40.)), None),
             Some("Last 1 hour +1.23% · Range 3.68% · Bids lead 60%".to_owned())
         );
         assert_eq!(
-            insight_line(live(), Some(&book(30., 70.)), None),
+            insight_line(live(), Some(&deep(30., 70.)), None),
             Some("Last 1 hour +1.23% · Range 3.68% · Asks lead 70%".to_owned())
         );
         assert_eq!(
-            insight_line(live(), Some(&book(52., 48.)), None),
+            insight_line(live(), Some(&deep(52., 48.)), None),
             Some("Last 1 hour +1.23% · Range 3.68% · Balanced book".to_owned())
         );
-        assert_eq!(bid_share(Some(&book(0., 0.))), None);
+        assert_eq!(
+            insight_line(live(), Some(&top_only), None),
+            Some("Last 1 hour +1.23% · Range 3.68%".to_owned())
+        );
+        assert_eq!(bid_share(Some(&deep(0., 0.))), None);
+        assert_eq!(bid_share(Some(&top_only)), None);
         assert_eq!(bid_share(None), None);
     }
 

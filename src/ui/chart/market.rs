@@ -416,6 +416,9 @@ pub struct Market {
     price: Option<f64>,
     stats: Option<Stats>,
     books: Vec<Book>,
+    /// Whether this stream has delivered a multi-level book, sticky per symbol
+    /// so thin markets do not flap between a ladder and top-of-book.
+    deep_book: bool,
     feed: FeedState,
     /// Newest first; the trade id orders them even within one millisecond.
     trades: Vec<Trade>,
@@ -440,6 +443,7 @@ impl Market {
             price: None,
             stats: None,
             books: Vec::new(),
+            deep_book: false,
             feed: FeedState::Connecting,
             trades: Vec::new(),
             refresh: BTreeSet::new(),
@@ -484,6 +488,10 @@ impl Market {
 
     pub fn books(&self) -> &[Book] {
         &self.books
+    }
+
+    pub fn has_deep_book(&self) -> bool {
+        self.deep_book
     }
 
     pub fn feed(&self) -> FeedState {
@@ -662,6 +670,9 @@ impl Market {
                 Action::None
             }
             LiveEvent::Book { books } => {
+                if books.iter().any(Book::has_depth) {
+                    self.deep_book = true;
+                }
                 self.books = books;
                 self.touch();
                 Action::None
@@ -1235,6 +1246,24 @@ mod tests {
         assert_eq!(market.apply(LiveEvent::Book { books: vec![book] }), Action::None);
         assert_eq!(market.books().len(), 1);
         assert_eq!(market.books()[0].bids[0].price, 100.0);
+        assert!(!market.has_deep_book());
+
+        let bbo = Book {
+            bids: vec![Level { price: 100.0, qty: 52.0 }],
+            asks: vec![Level { price: 100.04, qty: 63.0 }],
+        };
+        market.apply(LiveEvent::Book { books: vec![bbo.clone()] });
+        assert!(!market.has_deep_book());
+
+        let deep = Book {
+            bids: vec![Level { price: 100.0, qty: 52.0 }, Level { price: 99.99, qty: 100.0 }],
+            asks: vec![Level { price: 100.04, qty: 63.0 }],
+        };
+        market.apply(LiveEvent::Book { books: vec![deep] });
+        assert!(market.has_deep_book());
+        // Once multi-level depth arrives, a temporary single-level tick keeps the ladder.
+        market.apply(LiveEvent::Book { books: vec![bbo] });
+        assert!(market.has_deep_book());
 
         assert_eq!(market.apply(LiveEvent::State { state: FeedState::Live }), Action::LoadHistory);
         assert_eq!(market.feed(), FeedState::Live);

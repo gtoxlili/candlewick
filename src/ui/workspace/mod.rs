@@ -264,11 +264,6 @@ impl Workspace {
     }
 
     fn title_bar(&self, palette: Palette, cx: &mut Context<Self>) -> TitleBar {
-        let leading = if self.sidebar_open {
-            px(sidebar::WIDTH - platform::window::TITLE_BAR_LEADING)
-        } else {
-            px(0.)
-        };
         let (name, detail) = match &self.route {
             Route::Portfolio => (t!("workspace.holdings").to_owned(), String::new()),
             Route::Instrument(instrument) => {
@@ -323,7 +318,17 @@ impl Workspace {
         TitleBar::new()
             .bg(gpui_kit::transparent_black())
             .border_color(gpui_kit::transparent_black())
-            .child(div().w(leading).h_full().flex().items_center().child(toggle))
+            .child(
+                div()
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .when(self.sidebar_open, |leading| {
+                        leading.w(px(sidebar::WIDTH - platform::window::TITLE_BAR_LEADING))
+                    })
+                    .child(toggle),
+            )
             .child(
                 div()
                     .flex_1()
@@ -362,7 +367,7 @@ impl Workspace {
                             ),
                     ),
             )
-            .child(div().h_full().flex().items_center().pr_2().child(items))
+            .child(div().h_full().flex_shrink_0().flex().items_center().pr_2().child(items))
     }
 }
 

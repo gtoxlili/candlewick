@@ -435,6 +435,14 @@ pub struct Book {
     pub asks: Vec<Level>,
 }
 
+impl Book {
+    /// Whether either side has more than one price level: real depth worth a
+    /// ladder and an imbalance ratio, rather than a top-of-book quote alone.
+    pub fn has_depth(&self) -> bool {
+        self.asks.len() > 1 || self.bids.len() > 1
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct Trade {
     /// Increases with every trade of the instrument. Below 2^53, so a JSON

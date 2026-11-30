@@ -35,6 +35,8 @@
     "noOrders": "暂无挂单",
     "bid": "买 %{share}%",
     "ask": "%{share}% 卖",
+    "bestBid": "买一",
+    "bestAsk": "卖一",
     "spread": "价差 %{value}",
     "buyers": "买入 %{share}%",
     "sellers": "%{share}% 卖出",

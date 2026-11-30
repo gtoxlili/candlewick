@@ -3,7 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use super::{PRICE_COLUMN, TRAILING_COLUMN, app_of, header_row, loading, price_decimals};
+use super::{
+    PRICE_COLUMN, TRAILING_COLUMN, app_of, format_qty, header_row, loading, price_decimals,
+    whole_qty,
+};
 use crate::{
     format,
     market::{FeedState, Trade},
@@ -66,14 +69,21 @@ impl Render for TradesPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let app = app_of(&self.model, cx);
         let palette = Palette::current(&app, cx);
-        let (spec, decimals, connecting, rows) = {
+        let (spec, decimals, whole, connecting, rows) = {
             let model = self.model.read(cx);
             let market = model.market();
             let spec = model.spec().cloned();
             let decimals =
                 price_decimals(model.instrument(), market.and_then(|m| m.stats()).map(|s| s.last));
+            let whole = whole_qty(model.instrument());
             let connecting = market.is_none_or(|m| m.feed() == FeedState::Connecting);
-            (spec, decimals, connecting, market.map(|m| m.trades().to_vec()).unwrap_or_default())
+            (
+                spec,
+                decimals,
+                whole,
+                connecting,
+                market.map(|m| m.trades().to_vec()).unwrap_or_default(),
+            )
         };
         let volume_unit: SharedString = spec
             .as_ref()
@@ -110,7 +120,9 @@ impl Render for TradesPanel {
             // The list is virtualized: only the visible rows are built.
             let list = gpui_kit::uniform_list("trades", rows.len(), move |range, _, _| {
                 range
-                    .map(|ix| trade_row(ix, &rows[ix], flash_from, flashing, decimals, palette))
+                    .map(|ix| {
+                        trade_row(ix, &rows[ix], flash_from, flashing, decimals, whole, palette)
+                    })
                     .collect::<Vec<_>>()
             })
             .track_scroll(&self.scroll)
@@ -140,6 +152,7 @@ fn trade_row(
     flash_from: u64,
     flashing: bool,
     decimals: usize,
+    whole: bool,
     palette: Palette,
 ) -> AnyElement {
     let fresh = flashing && trade.id >= flash_from;
@@ -166,7 +179,7 @@ fn trade_row(
                 .flex_1()
                 .text_right()
                 .whitespace_nowrap()
-                .child(tabular(div().child(format::qty(trade.qty)))),
+                .child(tabular(div().child(format_qty(trade.qty, whole)))),
         )
         .child(
             div()
