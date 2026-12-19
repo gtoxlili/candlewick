@@ -398,21 +398,18 @@ mod tests {
         let app = cx.update(|cx| App::new(cx, runtime.handle().clone(), shared));
         let notifications = Arc::new(AtomicUsize::new(0));
         let counter = notifications.clone();
-        let mut section_slot = None;
-        let window = cx.update(|cx| {
-            let (window, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let view = cx.new(|cx| ApiKeysSection::new(app.clone(), window, cx));
+        let handle = app.clone();
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                let view = cx.new(|cx| ApiKeysSection::new(handle, window, cx));
                 cx.observe(&view, move |_, _| {
                     counter.fetch_add(1, Ordering::SeqCst);
                 })
                 .detach();
-                section_slot = Some(view.clone());
                 view
             })
-            .unwrap();
-            window
         });
-        let section = section_slot.unwrap();
+        let (window, section) = cx.foreground_executor().block_test(opening).unwrap();
 
         cx.update(|cx| {
             window

@@ -8,6 +8,7 @@
 建 `NSMenu` 和状态项，`install_event_handlers` 装上 `MenuEvent` 与
 `TrayIconEvent` 的处理器，把点击交给 `bar.rs`。
 菜单文字、状态说明和菜单栏价格都能在下拉菜单关闭时更新。
+单行报价用 `TrayIcon::set_attributed_title` 设置带等宽数字的系统字体，位数不变时价格更新不会挤动旁边的图标。双排报价继续由 AppKit 绘制。VoiceOver 用户也可以按下状态项打开菜单。
 填了交易所 API Key 时，菜单最上面多一行总资产和一条分隔线，自选行和状态行的
 下标随之后移（`Layout::row`）；按下状态项时会请求刷新超过 15 秒的持仓。
 

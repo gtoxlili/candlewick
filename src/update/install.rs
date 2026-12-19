@@ -21,7 +21,7 @@ mod macos {
         path::{Component, Path, PathBuf},
     };
 
-    use cargo_packager_updater::semver::Version;
+    use semver::Version;
 
     use crate::app::IDENTIFIER;
 

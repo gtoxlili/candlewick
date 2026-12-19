@@ -154,7 +154,7 @@ pub fn proxy_url(host: &str) -> Option<String> {
     platform::proxy::route(host).url()
 }
 
-/// The websockets' TLS setup (ring, platform certificate verifier).
+/// The websockets' TLS setup (AWS-LC, platform certificate verifier).
 pub fn tls_client_config() -> rustls::ClientConfig {
     (*tls_config()).clone()
 }
@@ -176,12 +176,12 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
     static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CONFIG
         .get_or_init(|| {
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             let config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .and_then(|builder| builder.with_platform_verifier())
                 // Only fails on Android (JVM not initialized); unreachable here.
-                .expect("ring + platform verifier");
+                .expect("AWS-LC + platform verifier");
             Arc::new(config.with_no_client_auth())
         })
         .clone()

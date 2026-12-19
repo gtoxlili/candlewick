@@ -16,7 +16,9 @@ pub(crate) const IDENTIFIER: &str = "com.influo.candlewick";
 #[derive(Clone)]
 pub struct App(Arc<Inner>);
 
-type MainTask = Box<dyn FnOnce(&mut gpui_kit::App) + Send>;
+// Finish an asynchronous window open before the next request looks up
+// the active workspace or decides whether a singleton already exists.
+type MainTask = Box<dyn FnOnce(&mut gpui_kit::App) -> gpui_kit::Task<()> + Send>;
 
 struct Inner {
     main: tokio::sync::mpsc::UnboundedSender<MainTask>,
@@ -45,7 +47,7 @@ impl App {
         let (main, mut receiver) = tokio::sync::mpsc::unbounded_channel::<MainTask>();
         cx.spawn(async move |cx| {
             while let Some(task) = receiver.recv().await {
-                cx.update(task);
+                cx.update(task).await;
             }
         })
         .detach();
@@ -103,6 +105,16 @@ impl App {
     }
 
     pub(crate) fn on_gpui(&self, f: impl FnOnce(&mut gpui_kit::App) + Send + 'static) -> bool {
+        self.on_gpui_task(move |cx| {
+            f(cx);
+            gpui_kit::Task::ready(())
+        })
+    }
+
+    pub(crate) fn on_gpui_task(
+        &self,
+        f: impl FnOnce(&mut gpui_kit::App) -> gpui_kit::Task<()> + Send + 'static,
+    ) -> bool {
         self.0.main.send(Box::new(f)).is_ok()
     }
 

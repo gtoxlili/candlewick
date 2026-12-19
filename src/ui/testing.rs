@@ -1,6 +1,6 @@
 //! Offscreen checks for window and widget rendering.
 
-use std::{cell::RefCell, path::Path, rc::Rc, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use crate::{
     api,
@@ -15,9 +15,22 @@ use gpui_kit::{
     size, test::TestWindowExt,
 };
 
+/// Drive the same Kit root and window options as the app on the headless
+/// executor. Only tests wait synchronously for a window to be ready.
+pub(crate) fn open_sample<V: Render>(
+    cx: &mut HeadlessAppContext,
+    mut options: WindowOptions,
+    build: impl FnOnce(&mut Window, &mut gpui_kit::App) -> Entity<V> + 'static,
+) -> (AnyWindowHandle, Entity<V>) {
+    options.show = false;
+    options.focus = false;
+    let opening = cx.update(|cx| gpui_kit::open_window(options, cx, build));
+    cx.foreground_executor().block_test(opening).unwrap()
+}
+
 pub(crate) struct Backdrop<V> {
     app: App,
-    view: Entity<V>,
+    pub(crate) view: Entity<V>,
 }
 impl<V: Render> Render for Backdrop<V> {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -148,47 +161,42 @@ fn overlay_sample(cx: &mut HeadlessAppContext, app: &App) {
             origin: Default::default(),
             size: size(px(800.), px(430.)),
         }));
-        options.focus = false;
-        options.show = false;
         options
     });
-    let window = cx.update(|cx| {
-        gpui_kit::open_window(options, cx, |_, cx| {
-            let mut model = ChartModel::with_market(handle.clone(), Some(instrument), spec, market);
-            model.frame.set(Some(frame));
-            let a = Anchor { time: start + step * 38., price: 95. };
-            let b = Anchor { time: start + step * 56., price: 115. };
-            let analysis = model.analysis_mut();
-            analysis.drawings = vec![
-                Drawing::Level { id: "level".into(), price: 104. },
-                Drawing::Trend { id: "trend".into(), a, b },
-                Drawing::Fib {
-                    id: "fib".into(),
-                    a: Anchor { time: start + step * 60., price: 98. },
-                    b: Anchor { time: start + step * 80., price: 120. },
-                },
-                Drawing::Measure {
-                    id: "measure".into(),
-                    a: Anchor { time: start + step * 30., price: 90. },
-                    b: Anchor { time: start + step * 45., price: 100. },
-                },
-            ];
-            analysis.selected = Some("trend".into());
-            analysis.set_indicator("ma1", Some(true), None);
-            analysis.set_indicator("boll", Some(true), None);
-            analysis.pointer_move(
-                ui::chart::geometry::Point { x: 500., y: 150. },
-                Some(&frame),
-                step,
-                false,
-            );
-            let model = cx.new(|_| model);
-            let overlay = cx.new(|cx| Overlay::new(model, cx));
-            backdrop(overlay, &handle, cx)
-        })
-        .unwrap()
-        .0
-    });
+    let window = open_sample(cx, options, move |_, cx| {
+        let mut model = ChartModel::with_market(handle.clone(), Some(instrument), spec, market);
+        model.frame.set(Some(frame));
+        let a = Anchor { time: start + step * 38., price: 95. };
+        let b = Anchor { time: start + step * 56., price: 115. };
+        let analysis = model.analysis_mut();
+        analysis.drawings = vec![
+            Drawing::Level { id: "level".into(), price: 104. },
+            Drawing::Trend { id: "trend".into(), a, b },
+            Drawing::Fib {
+                id: "fib".into(),
+                a: Anchor { time: start + step * 60., price: 98. },
+                b: Anchor { time: start + step * 80., price: 120. },
+            },
+            Drawing::Measure {
+                id: "measure".into(),
+                a: Anchor { time: start + step * 30., price: 90. },
+                b: Anchor { time: start + step * 45., price: 100. },
+            },
+        ];
+        analysis.selected = Some("trend".into());
+        analysis.set_indicator("ma1", Some(true), None);
+        analysis.set_indicator("boll", Some(true), None);
+        analysis.pointer_move(
+            ui::chart::geometry::Point { x: 500., y: 150. },
+            Some(&frame),
+            step,
+            false,
+        );
+        let model = cx.new(|_| model);
+        let overlay = cx.new(|cx| Overlay::new(model, cx));
+        backdrop(overlay, &handle, cx)
+    })
+    .0;
     for (name, dark) in [("light", false), ("dark", true)] {
         cx.update(|cx| ui::theme::apply(app, dark, cx));
         render_png(cx, window, &format!("overlay-{name}"));
@@ -209,7 +217,7 @@ fn holdings_samples(cx: &mut HeadlessAppContext, app: &App) {
 
     let mut sample_windows = Vec::new();
     for (width, height) in [(980., 640.), (800., 500.)] {
-        let mut options = cx.update(|cx| {
+        let options = cx.update(|cx| {
             let mut options = crate::window::window_options(
                 cx,
                 crate::window::Kind::Workspace,
@@ -219,21 +227,14 @@ fn holdings_samples(cx: &mut HeadlessAppContext, app: &App) {
                 origin: Default::default(),
                 size: size(px(width), px(height)),
             }));
-            options.focus = false;
-            options.show = false;
             options
         });
-        options.focus = false;
-        options.show = false;
         let handle = app.clone();
-        let window = cx.update(|cx| {
-            gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| ui::holdings::HoldingsView::new(handle.clone(), window, cx));
-                backdrop(view, &handle, cx)
-            })
-            .unwrap()
-            .0
-        });
+        let window = open_sample(cx, options, move |window, cx| {
+            let view = cx.new(|cx| ui::holdings::HoldingsView::new(handle.clone(), window, cx));
+            backdrop(view, &handle, cx)
+        })
+        .0;
         sample_windows.push((width, window));
     }
 
@@ -292,33 +293,26 @@ fn longbridge_state(state: &str) -> (api::LongbridgeView, bool, Option<SharedStr
 fn longbridge_samples(cx: &mut HeadlessAppContext, app: &App) {
     use crate::i18n::Locale;
 
-    let (section_window, section) = cx.update(|cx| {
-        let handle = app.clone();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                Default::default(),
-                size(px(460.), px(440.)),
-            ))),
-            focus: false,
-            show: false,
-            ..Default::default()
-        };
-        let mut created = None;
-        let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-            let view = cx.new(|cx| {
-                ui::settings::LongbridgeSection::with_view(
-                    handle.clone(),
-                    longbridge_state("empty").0,
-                    window,
-                    cx,
-                )
-            });
-            created = Some(view.clone());
-            backdrop(cx.new(|_| SectionStage { section: view }), &handle, cx)
-        })
-        .unwrap();
-        (window, created.unwrap())
+    let handle = app.clone();
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            Default::default(),
+            size(px(460.), px(440.)),
+        ))),
+        ..Default::default()
+    };
+    let (section_window, stage) = open_sample(cx, options, move |window, cx| {
+        let section = cx.new(|cx| {
+            ui::settings::LongbridgeSection::with_view(
+                handle.clone(),
+                longbridge_state("empty").0,
+                window,
+                cx,
+            )
+        });
+        backdrop(cx.new(|_| SectionStage { section }), &handle, cx)
     });
+    let section = cx.update(|cx| stage.read(cx).view.read(cx).section.clone());
 
     let (settings_window, settings) = ui::settings::samples::open(cx, app, 680., 480.);
     ui::settings::samples::navigate(cx, settings_window, &settings, ui::settings::Page::MarketData);
@@ -378,28 +372,20 @@ fn chart_toolbar_samples(cx: &mut HeadlessAppContext, app: &App) {
         model_state::ChartModel,
     };
 
-    let mut options = cx.update(|cx| {
+    let options = cx.update(|cx| {
         crate::window::window_options(cx, crate::window::Kind::Workspace, "chart".to_owned())
     });
-    options.focus = false;
-    options.show = false;
     let handle = app.clone();
-    let created = Rc::new(RefCell::new(None));
-    let filled = created.clone();
-    let window = cx.update(|cx| {
-        gpui_kit::open_window(options, cx, |window, cx| {
-            let instrument = handle.shared().model().settings.watchlist[0].clone();
-            let spec = crate::api::chart_spec(&instrument);
-            let market = Market::new(spec.intervals[0]);
-            let chart =
-                cx.new(|_| ChartModel::with_market(handle.clone(), Some(instrument), spec, market));
-            *filled.borrow_mut() = Some(chart.clone());
-            cx.new(|cx| ChartView::with_model(handle.clone(), chart, window, cx))
-        })
-        .unwrap()
-        .0
+    let instrument = app.shared().model().settings.watchlist[0].clone();
+    let spec = crate::api::chart_spec(&instrument);
+    let market = Market::new(spec.intervals[0]);
+    let model = cx.update(|cx| {
+        cx.new(|_| ChartModel::with_market(handle.clone(), Some(instrument), spec, market))
     });
-    let model = created.borrow().clone().expect("the chart model");
+    let chart = model.clone();
+    let (window, _) = open_sample(cx, options, move |window, cx| {
+        cx.new(|cx| ChartView::with_model(handle, chart, window, cx))
+    });
     cx.update_window(window, |_, window, _| {
         assert_eq!(window.viewport_size(), size(px(1200.), px(760.)));
     })
@@ -665,39 +651,6 @@ fn panels_model(
     })
 }
 
-fn panels_window(
-    cx: &mut HeadlessAppContext,
-    app: &App,
-    model: Entity<ui::chart::model_state::ChartModel>,
-    width: f64,
-    height: f64,
-    title: &str,
-) -> AnyWindowHandle {
-    let mut options = cx.update(|cx| {
-        let mut options =
-            crate::window::window_options(cx, crate::window::Kind::Workspace, title.to_owned());
-        options.window_bounds = Some(WindowBounds::Windowed(Bounds {
-            origin: Default::default(),
-            size: size(px(width as f32), px(height as f32)),
-        }));
-        options.focus = false;
-        options.show = false;
-        options
-    });
-    options.focus = false;
-    options.show = false;
-    let handle = app.clone();
-    cx.update(|cx| {
-        gpui_kit::open_window(options, cx, |window, cx| {
-            let view =
-                cx.new(|cx| ui::chart::ChartView::with_model(handle.clone(), model, window, cx));
-            backdrop(view, &handle, cx)
-        })
-        .unwrap()
-        .0
-    })
-}
-
 /// The chart's side panels with a book, the trades tab and a pool's flow
 /// header: both window widths, both themes, the two longest languages.
 fn panels_samples(cx: &mut HeadlessAppContext, app: &App) {
@@ -711,9 +664,9 @@ fn panels_samples(cx: &mut HeadlessAppContext, app: &App) {
         let flow = panels_model(app, cx, true, width);
         book.update(cx, |model, cx| model.set_side_tab(SideTab::Book, cx));
         trades.update(cx, |model, cx| model.set_side_tab(SideTab::Trades, cx));
-        let book_window = panels_window(cx, app, book, width, height, "panels-book");
-        let trades_window = panels_window(cx, app, trades, width, height, "panels-trades");
-        let flow_window = panels_window(cx, app, flow, width, height, "panels-flow");
+        let book_window = chart_live_window(cx, app, width, height, book);
+        let trades_window = chart_live_window(cx, app, width, height, trades);
+        let flow_window = chart_live_window(cx, app, width, height, flow);
         for (tag, locale) in [("en", Locale::En), ("ja", Locale::Ja)] {
             crate::i18n::set(locale);
             app.notify(crate::app::Topic::Locale);
@@ -1006,7 +959,7 @@ fn chart_live_window(
     model: Entity<ui::chart::model_state::ChartModel>,
 ) -> AnyWindowHandle {
     let handle = app.clone();
-    let mut options = cx.update(|cx| {
+    let options = cx.update(|cx| {
         let mut options = crate::window::window_options(
             cx,
             crate::window::Kind::Workspace,
@@ -1018,17 +971,11 @@ fn chart_live_window(
         }));
         options
     });
-    options.focus = false;
-    options.show = false;
-    cx.update(|cx| {
-        gpui_kit::open_window(options, cx, |window, cx| {
-            let view =
-                cx.new(|cx| ui::chart::ChartView::with_model(handle.clone(), model, window, cx));
-            backdrop(view, &handle, cx)
-        })
-        .unwrap()
-        .0
+    open_sample(cx, options, move |window, cx| {
+        let view = cx.new(|cx| ui::chart::ChartView::with_model(handle.clone(), model, window, cx));
+        backdrop(view, &handle, cx)
     })
+    .0
 }
 
 /// Draw one frame and deliver the frame requests it made. Returns how many
@@ -1136,22 +1083,17 @@ fn hover_frame_sample(cx: &mut HeadlessAppContext, app: &App) {
     });
 
     let handle = app.clone();
-    let shaped = cx.update(|cx| {
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin: Default::default(),
-                size: size(px(800.), px(400.)),
-            })),
-            focus: false,
-            show: false,
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |_, cx| {
-            let card = cx.new(|_| HoverCard::new(model.clone()));
-            backdrop(card, &handle, cx)
-        })
-        .unwrap()
-        .0
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds {
+            origin: Default::default(),
+            size: size(px(800.), px(400.)),
+        })),
+        ..Default::default()
+    };
+    let hover_model = model.clone();
+    let (shaped, _) = open_sample(cx, options, move |_, cx| {
+        let card = cx.new(|_| HoverCard::new(hover_model));
+        backdrop(card, &handle, cx)
     });
     let palette = cx.update(|cx| ui::theme::Palette::current(app, cx));
     render_png(cx, shaped, "chart-hover-frame-wide");
@@ -1642,7 +1584,7 @@ pub fn run() {
         ("widgets", 460., 640.),
     ] {
         let handle = app.clone();
-        let mut options = cx.update(|cx| {
+        let options = cx.update(|cx| {
             if kind == "widgets" {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -1666,11 +1608,9 @@ pub fn run() {
                 crate::window::window_options(cx, crate::window::Kind::Workspace, kind.to_owned())
             }
         });
-        options.focus = false;
-        options.show = false;
-        let window = cx.update(|cx| match kind {
+        let window = match kind {
             "chart" | "chart-narrow" => {
-                gpui_kit::open_window(options, cx, |window, cx| {
+                open_sample(&mut cx, options, move |window, cx| {
                     let instrument = handle.shared().model().settings.watchlist[0].clone();
                     let spec = crate::api::chart_spec(&instrument);
                     let mut market = ui::chart::market::Market::new(spec.intervals[0]);
@@ -1729,11 +1669,10 @@ pub fn run() {
                     });
                     backdrop(view, &handle, cx)
                 })
-                .unwrap()
                 .0
             }
             "holdings" => {
-                gpui_kit::open_window(options, cx, |window, cx| {
+                open_sample(&mut cx, options, move |window, cx| {
                     let view = cx.new(|cx| {
                         ui::workspace::Workspace::new(
                             handle.clone(),
@@ -1744,18 +1683,16 @@ pub fn run() {
                     });
                     backdrop(view, &handle, cx)
                 })
-                .unwrap()
                 .0
             }
             _ => {
-                gpui_kit::open_window(options, cx, |_, cx| {
+                open_sample(&mut cx, options, move |_, cx| {
                     let view = cx.new(|_| Gallery { app: handle.clone() });
                     backdrop(view, &handle, cx)
                 })
-                .unwrap()
                 .0
             }
-        });
+        };
         cx.update_window(window, |_, window, _| {
             assert_eq!(window.viewport_size(), size(px(width), px(height)));
         })
@@ -1884,35 +1821,21 @@ fn palette_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyW
             crate::model::Quote { last: 26.395, open: 25.69, ..Default::default() },
         );
     }
-    let handle = app.clone();
-    let search_options = |cx: &mut gpui_kit::App| {
-        let mut options =
-            crate::window::window_options(cx, crate::window::Kind::Search, String::new());
-        options.show = false;
-        options.focus = false;
-        options
+    let options = |cx: &mut gpui_kit::App| {
+        crate::window::window_options(cx, crate::window::Kind::Search, String::new())
     };
-    let bare_search = cx
-        .update(|cx| {
-            let options = search_options(cx);
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ui::workspace::palette::SearchWindow::new(handle.clone(), window, cx))
-            })
-        })
-        .unwrap()
-        .0;
-    let search = cx
-        .update(|cx| {
-            let options = search_options(cx);
-            gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| {
-                    ui::workspace::palette::SearchWindow::new(handle.clone(), window, cx)
-                });
-                backdrop(view, &handle, cx)
-            })
-        })
-        .unwrap()
-        .0;
+    let handle = app.clone();
+    let bare_options = cx.update(options);
+    let (bare_search, _) = open_sample(cx, bare_options, move |window, cx| {
+        cx.new(|cx| ui::workspace::palette::SearchWindow::new(handle, window, cx))
+    });
+    let handle = app.clone();
+    let search_options = cx.update(options);
+    let (search, _) = open_sample(cx, search_options, move |window, cx| {
+        let view =
+            cx.new(|cx| ui::workspace::palette::SearchWindow::new(handle.clone(), window, cx));
+        backdrop(view, &handle, cx)
+    });
     cx.run_until_parked();
     for (name, dark) in [("light", false), ("dark", true)] {
         cx.update(|cx| ui::theme::apply(app, dark, cx));

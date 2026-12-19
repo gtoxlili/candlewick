@@ -1,12 +1,12 @@
 //! The windows: any number of workspaces and one settings window, created and
-//! raised on the main thread. Other threads ask through [`App::on_gpui`] and
+//! raised on the main thread. Other threads ask through [`App::on_gpui_task`] and
 //! return at once.
 
 use std::io;
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext, Bounds, Global, Point, WeakEntity, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, AppContext, Bounds, Entity, Global, Point, Render, Task, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, px, size,
 };
 
 use crate::{
@@ -51,6 +51,8 @@ pub enum Kind {
 
 #[derive(Default)]
 struct Windows {
+    /// Count the pending open even if the previous window closes in the meantime.
+    opening: bool,
     settings: Option<AnyWindowHandle>,
     search: Option<AnyWindowHandle>,
     /// The least recently active first, each with whether it shows the
@@ -63,6 +65,7 @@ impl Global for Windows {}
 impl Windows {
     fn count(&self) -> usize {
         self.workspaces.len()
+            + usize::from(self.opening)
             + usize::from(self.settings.is_some())
             + usize::from(self.search.is_some())
     }
@@ -107,6 +110,7 @@ pub fn show(app: &App, route: Route) -> io::Result<()> {
                 workspace.update(cx, |workspace, cx| workspace.navigate(route, window, cx))
             });
             raise(&handle, cx, window);
+            Task::ready(())
         }
         None => open_workspace(&handle, cx, route),
     })
@@ -133,21 +137,21 @@ pub fn search(app: &App) -> io::Result<()> {
                 }
                 window.activate_window();
             });
-            return;
+            return Task::ready(());
         }
         platform::window::will_show_panel(cx);
         let options = window_options(cx, Kind::Search, String::new());
-        let view_app = handle.clone();
-        match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| SearchWindow::new(view_app, window, cx))
-        }) {
-            Ok((window, _)) => {
+        open(
+            handle,
+            cx,
+            options,
+            |app, window, cx| cx.new(|cx| SearchWindow::new(app, window, cx)),
+            |app, cx, window, _| {
                 cx.global_mut::<Windows>().search = Some(window);
-                handle.set_window_count(cx.global::<Windows>().count());
+                app.set_window_count(cx.global::<Windows>().count());
                 let _ = window.update(cx, |_, window, _| window.activate_window());
-            }
-            Err(error) => opening_failed(cx, &error),
-        }
+            },
+        )
     })
 }
 
@@ -184,26 +188,28 @@ fn open_settings_at(app: &App, page: Option<ui::settings::Page>) -> io::Result<(
                 }
             });
             raise(&handle, cx, window);
-            return;
+            return Task::ready(());
         }
         platform::window::will_show(cx);
         let options = window_options(cx, Kind::Settings, t!("window.settings").to_owned());
-        let view_app = handle.clone();
-        match gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| {
-                let mut view = SettingsView::new(view_app, window, cx);
-                if let Some(page) = page {
-                    view.show_page(page, window, cx);
-                }
-                view
-            })
-        }) {
-            Ok((window, _)) => {
+        open(
+            handle,
+            cx,
+            options,
+            move |app, window, cx| {
+                cx.new(|cx| {
+                    let mut view = SettingsView::new(app, window, cx);
+                    if let Some(page) = page {
+                        view.show_page(page, window, cx);
+                    }
+                    view
+                })
+            },
+            |app, cx, window, _| {
                 cx.global_mut::<Windows>().settings = Some(window);
-                remembered(&handle, cx, window);
-            }
-            Err(error) => opening_failed(cx, &error),
-        }
+                remembered(app, cx, window);
+            },
+        )
     })
 }
 
@@ -275,18 +281,20 @@ pub fn reopen(app: &App) -> io::Result<()> {
             .collect();
         if open.is_empty() {
             let route = Route::start(&handle);
-            open_workspace(&handle, cx, route);
-        } else if !platform::window::ACTIVATION_RAISES_WINDOWS
+            return open_workspace(&handle, cx, route);
+        }
+        if !platform::window::ACTIVATION_RAISES_WINDOWS
             || !open.iter().any(|window| {
                 window.update(cx, |_, w, _| platform::window::is_unminimized(w)).unwrap_or(false)
             })
         {
             raise(&handle, cx, open[0]);
         }
+        Task::ready(())
     })
 }
 
-fn latest_workspace(cx: &gpui_kit::App) -> Option<(AnyWindowHandle, gpui_kit::Entity<Workspace>)> {
+fn latest_workspace(cx: &gpui_kit::App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
     cx.global::<Windows>()
         .workspaces
         .iter()
@@ -294,7 +302,7 @@ fn latest_workspace(cx: &gpui_kit::App) -> Option<(AnyWindowHandle, gpui_kit::En
         .find_map(|(window, workspace, _)| Some((*window, workspace.upgrade()?)))
 }
 
-fn open_workspace(app: &App, cx: &mut gpui_kit::App, route: Route) {
+fn open_workspace(app: &App, cx: &mut gpui_kit::App, route: Route) -> Task<()> {
     platform::window::will_show(cx);
     let mut options = window_options(cx, Kind::Workspace, ui::workspace::title(&route));
     // A second workspace opens a step down and right of the one in front,
@@ -306,18 +314,51 @@ fn open_workspace(app: &App, cx: &mut gpui_kit::App, route: Route) {
         options.window_bounds =
             Some(WindowBounds::Windowed(Bounds { origin: bounds.origin + offset, ..bounds }));
     }
-    let view_app = app.clone();
-    match gpui_kit::open_window(options, cx, |window, cx| {
-        cx.new(|cx| Workspace::new(view_app, route, window, cx))
-    }) {
-        Ok((window, workspace)) => {
+    open(
+        app.clone(),
+        cx,
+        options,
+        move |app, window, cx| cx.new(|cx| Workspace::new(app, route, window, cx)),
+        |app, cx, window, workspace| {
             let holdings = matches!(workspace.read(cx).route(), Route::Portfolio);
             cx.global_mut::<Windows>().workspaces.push((window, workspace.downgrade(), holdings));
             remembered(app, cx, window);
             sync_holdings_open(app, cx);
-        }
-        Err(error) => opening_failed(cx, &error),
-    }
+        },
+    )
+}
+
+fn open<V: Render>(
+    app: App,
+    cx: &mut gpui_kit::App,
+    options: WindowOptions,
+    build: impl FnOnce(App, &mut Window, &mut gpui_kit::App) -> Entity<V> + 'static,
+    register: impl FnOnce(&App, &mut gpui_kit::App, AnyWindowHandle, Entity<V>) + 'static,
+) -> Task<()> {
+    cx.global_mut::<Windows>().opening = true;
+    app.set_window_count(cx.global::<Windows>().count());
+    let view_app = app.clone();
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| build(view_app, window, cx));
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| {
+            cx.global_mut::<Windows>().opening = false;
+            match result {
+                // A search panel can lose focus and close before this task resumes.
+                Ok((window, view)) if cx.windows().contains(&window) => {
+                    register(&app, cx, window, view);
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => log::error!("cannot open a window: {error}"),
+            }
+            let count = cx.global::<Windows>().count();
+            app.set_window_count(count);
+            if count == 0 {
+                platform::window::did_close_all(cx);
+            }
+        });
+    })
 }
 
 fn remembered(app: &App, cx: &mut gpui_kit::App, window: AnyWindowHandle) {
@@ -325,15 +366,11 @@ fn remembered(app: &App, cx: &mut gpui_kit::App, window: AnyWindowHandle) {
     raise(app, cx, window);
 }
 
-fn opening_failed(cx: &mut gpui_kit::App, error: &dyn std::fmt::Display) {
-    log::error!("cannot open a window: {error}");
-    if cx.global::<Windows>().count() == 0 {
-        platform::window::did_close_all(cx);
-    }
-}
-
-fn dispatch(app: &App, f: impl FnOnce(&mut gpui_kit::App) + Send + 'static) -> io::Result<()> {
-    if app.on_gpui(f) { Ok(()) } else { Err(io::Error::other("main thread unavailable")) }
+fn dispatch(
+    app: &App,
+    f: impl FnOnce(&mut gpui_kit::App) -> Task<()> + Send + 'static,
+) -> io::Result<()> {
+    if app.on_gpui_task(f) { Ok(()) } else { Err(io::Error::other("main thread unavailable")) }
 }
 
 fn raise(app: &App, cx: &mut gpui_kit::App, window: AnyWindowHandle) {
@@ -388,5 +425,79 @@ pub(crate) fn window_options(cx: &mut gpui_kit::App, kind: Kind, title: String) 
         window_min_size: Some(size(px(min_width), px(min_height))),
         is_resizable: true,
         ..gpui_kit::component::TitleBar::window_options()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{
+        TestAppContext,
+        test::{TestQueryExt as _, TestWindowExt as _},
+    };
+
+    #[test]
+    fn queued_opens_reuse_windows_and_apply_the_last_request() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cx = TestAppContext::single();
+        let (shared, control) = crate::model::Shared::new(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let app = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let app = App::new(cx, runtime.handle().clone(), shared);
+            init(&app, cx);
+            app
+        });
+        // No event-loop turn between requests. The second one must find the
+        // window the first one is still opening.
+        open_settings(&app).unwrap();
+        open_settings_page(&app, ui::settings::Page::MarketData).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cx.windows().len(), 1);
+            let settings = cx.global::<Windows>().settings.unwrap();
+            settings
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    assert!(window.try_find("ths-connect").is_some());
+                })
+                .unwrap();
+        });
+        show(&app, Route::Portfolio).unwrap();
+        show(&app, Route::Portfolio).unwrap();
+        show_new(&app, Route::Portfolio).unwrap();
+        cx.run_until_parked();
+        assert!(control.borrow().holdings_open);
+        cx.update(|cx| {
+            assert_eq!(cx.global::<Windows>().workspaces.len(), 2);
+            assert_eq!(cx.windows().len(), 3);
+            for window in cx.windows() {
+                window.update(cx, |_, window, _| window.remove_window()).unwrap();
+            }
+        });
+        cx.run_until_parked();
+        assert!(!control.borrow().holdings_open);
+        assert!(!app.windows_open());
+
+        search(&app).unwrap();
+        search(&app).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let search = cx.global::<Windows>().search.unwrap();
+            assert_eq!(cx.windows(), [search]);
+            search
+                .update(cx, |_, window, cx| {
+                    window.render_frame(cx);
+                    assert!(window.try_find_by_label(t!("workspace.search")).is_some());
+                    window.remove_window();
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        assert!(!app.windows_open());
     }
 }

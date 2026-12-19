@@ -17,7 +17,7 @@ pub(crate) fn open(
     width: f32,
     height: f32,
 ) -> (AnyWindowHandle, Entity<SettingsView>) {
-    cx.update(|cx| {
+    let options = cx.update(|cx| {
         let mut options = crate::window::window_options(
             cx,
             crate::window::Kind::Settings,
@@ -27,18 +27,15 @@ pub(crate) fn open(
             Default::default(),
             size(px(width), px(height)),
         )));
-        options.focus = false;
-        options.show = false;
-        let mut created = None;
-        let (window, _) = gpui_kit::open_window(options, cx, |window, cx| {
-            assert_eq!(window.viewport_size(), size(px(width), px(height)));
-            let view = cx.new(|cx| SettingsView::new(app.clone(), window, cx));
-            created = Some(view.clone());
-            ui::testing::backdrop(view, app, cx)
-        })
-        .unwrap();
-        (window, created.unwrap())
-    })
+        options
+    });
+    let app = app.clone();
+    let (window, stage) = ui::testing::open_sample(cx, options, move |window, cx| {
+        assert_eq!(window.viewport_size(), size(px(width), px(height)));
+        let view = cx.new(|cx| SettingsView::new(app.clone(), window, cx));
+        ui::testing::backdrop(view, &app, cx)
+    });
+    (window, cx.update(|cx| stage.read(cx).view.clone()))
 }
 
 pub(crate) fn navigate(

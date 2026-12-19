@@ -458,11 +458,8 @@ jobs:
 
       # The installers under their release names, the updater's manifest
       # (latest.json: each platform's package, its signature and its format),
-      # and the notes: the app's commits since the previous release, how to
-      # install, and the checksums. The platform keys and formats are
-      # cargo-packager-updater's: `macos-aarch64` with `app` and
-      # `windows-x86_64` with `nsis`; src/update.rs holds the public key that
-      # checks these signatures.
+      # and the notes. Keep platform keys and formats in sync with the
+      # manifest reader and signature checks in src/update/mod.rs.
       - name: Assemble the release
         shell: bash
         env:

@@ -5,6 +5,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use crate::app::App;
+use aws_lc_rs::{hmac, rand::SystemRandom};
 use axum::{
     Json, Router,
     extract::{
@@ -16,7 +17,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use ring::{hmac, rand::SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{

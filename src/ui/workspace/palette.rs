@@ -426,6 +426,7 @@ impl Render for SearchWindow {
         let mut command = Command::new(&self.state)
             .bordered(false)
             .filterable(false)
+            .aria_label(t!("workspace.search"))
             .placeholder(t!("workspace.searchPlaceholder"))
             // `Command` defaults to the nearly opaque `popover` fill, which
             // would hide the window's translucent glass material.

@@ -155,8 +155,7 @@ pub fn registered_samples(
         notes: Vec::new(),
     };
     let open = |cx: &mut gpui_kit::HeadlessAppContext, width: f32, height: f32| {
-        let mut root = None;
-        let window = cx.update(|cx| {
+        let options = cx.update(|cx| {
             let mut options = crate::window::window_options(
                 cx,
                 crate::window::Kind::Workspace,
@@ -166,24 +165,21 @@ pub fn registered_samples(
                 Default::default(),
                 size(px(width), px(height)),
             )));
-            options.show = false;
-            options.focus = false;
-            gpui_kit::open_window(options, cx, |window, cx| {
-                let view = cx.new(|cx| {
-                    ui::workspace::Workspace::new(
-                        app.clone(),
-                        crate::window::Route::Portfolio,
-                        window,
-                        cx,
-                    )
-                });
-                root = Some(view.clone());
-                ui::testing::backdrop(view, app, cx)
-            })
-            .unwrap()
-            .0
+            options
         });
-        (window, root.unwrap())
+        let app = app.clone();
+        let (window, stage) = ui::testing::open_sample(cx, options, move |window, cx| {
+            let view = cx.new(|cx| {
+                ui::workspace::Workspace::new(
+                    app.clone(),
+                    crate::window::Route::Portfolio,
+                    window,
+                    cx,
+                )
+            });
+            ui::testing::backdrop(view, &app, cx)
+        });
+        (window, cx.update(|cx| stage.read(cx).view.clone()))
     };
     i18n::set(Locale::ZhCn);
     let (window, _root) = open(cx, 980., 640.);

@@ -1,126 +1,74 @@
-//! The icons the app draws.
-//!
-//! GPUI resolves every SVG through the application's asset source. This source
-//! embeds the icons named by app code and the icons GPUI Kit's components use
-//! by default, so the binary carries no part of the full Lucide catalog. The
-//! SVG files and their license live in `assets/icons`.
-
-use std::borrow::Cow;
-
-use gpui_kit::{AssetSource, Result, SharedString};
-
-#[cfg(test)]
-use gpui_kit::assets::IconName;
-
-struct Icon {
-    path: &'static str,
-    bytes: &'static [u8],
-}
+//! Only the icons Candlewick and its Kit components display. The Lucide
+//! license is in `assets/icons/LICENSE-LUCIDE`.
 
 macro_rules! icons {
-    ($($name:ident => $file:literal),* $(,)?) => {
-        const ICONS: &[Icon] = &[
-            $(Icon {
-                path: concat!("icons/", $file, ".svg"),
-                bytes: include_bytes!(concat!("../../assets/icons/", $file, ".svg")),
-            }),*
+    ($($name:ident),* $(,)?) => {
+        gpui_kit::assets::icon_assets!(pub Assets, [$($name),*]);
+
+        #[cfg(test)]
+        const ICONS: &[(&str, gpui_kit::assets::IconName)] = &[
+            $((stringify!($name), gpui_kit::assets::IconName::$name)),*
         ];
-
-        /// The source name of an embedded icon, for tests.
-        #[cfg(test)]
-        fn icon_name_of(path: &str) -> Option<&'static str> {
-            match path {
-                $(concat!("icons/", $file, ".svg") => Some(stringify!($name)),)*
-                _ => None,
-            }
-        }
-
-        /// The `IconName` a source name stands for, for tests.
-        #[cfg(test)]
-        fn icon_name(name: &str) -> Option<IconName> {
-            match name {
-                $(stringify!($name) => Some(IconName::$name),)*
-                _ => None,
-            }
-        }
     };
 }
 
 icons! {
     // Named by the chart view.
-    ChartCandlestick => "chart-candlestick",
-    ChartLine => "chart-line",
-    ChartNoAxesGantt => "chart-no-axes-gantt",
-    ChevronsUpDown => "chevrons-up-down",
-    Eraser => "eraser",
-    ExternalLink => "external-link",
-    Minus => "minus",
-    MousePointer2 => "mouse-pointer-2",
-    Ruler => "ruler",
-    Sigma => "sigma",
-    TrendingUp => "trending-up",
-    Undo2 => "undo-2",
+    ChartCandlestick,
+    ChartLine,
+    ChartNoAxesGantt,
+    ChevronsUpDown,
+    Eraser,
+    ExternalLink,
+    Minus,
+    MousePointer2,
+    Ruler,
+    Sigma,
+    TrendingUp,
+    Undo2,
 
     // Named by the workspace: its title bar, sidebar, menus and alerts.
-    AppWindow => "app-window",
-    ArrowLeft => "arrow-left",
-    ArrowRight => "arrow-right",
-    Bell => "bell",
-    BellPlus => "bell-plus",
-    BellRing => "bell-ring",
-    Copy => "copy",
-    PanelLeft => "panel-left",
-    Pencil => "pencil",
-    Pin => "pin",
-    PinOff => "pin-off",
-    Settings => "settings",
-    Star => "star",
-    StarFill => "star-fill",
-    Wallet => "wallet",
+    AppWindow,
+    ArrowLeft,
+    ArrowRight,
+    Bell,
+    BellPlus,
+    BellRing,
+    Copy,
+    PanelLeft,
+    Pencil,
+    Pin,
+    PinOff,
+    Settings,
+    Star,
+    StarFill,
+    Wallet,
 
     // Drawn by GPUI Kit components the windows use: the select, text inputs,
     // title bar controls, alerts, buttons and spinner, plus the searchable
     // list and menu rows inside them.
-    Asterisk => "asterisk",
-    CaseSensitive => "case-sensitive",
-    Check => "check",
-    ChevronDown => "chevron-down",
-    ChevronLeft => "chevron-left",
-    ChevronRight => "chevron-right",
-    CircleCheck => "circle-check",
-    CircleX => "circle-x",
-    Close => "close",
-    Eye => "eye",
-    EyeOff => "eye-off",
-    Inbox => "inbox",
-    Info => "info",
-    Loader => "loader",
-    Plus => "plus",
-    Replace => "replace",
-    Search => "search",
-    TriangleAlert => "triangle-alert",
-    WindowClose => "window-close",
-    WindowMaximize => "window-maximize",
-    WindowMinimize => "window-minimize",
-    WindowRestore => "window-restore",
-}
-
-/// Embeds [`ICONS`] and nothing else.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Assets;
-
-impl AssetSource for Assets {
-    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        Ok(ICONS.iter().find(|icon| icon.path == path).map(|icon| Cow::Borrowed(icon.bytes)))
-    }
-
-    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        Ok(ICONS
-            .iter()
-            .filter(|icon| icon.path.starts_with(path))
-            .map(|icon| icon.path.into())
-            .collect())
-    }
+    Asterisk,
+    CaseSensitive,
+    Check,
+    ChevronDown,
+    ChevronLeft,
+    ChevronRight,
+    CircleCheck,
+    CircleX,
+    Close,
+    Eye,
+    EyeOff,
+    Inbox,
+    Info,
+    Loader,
+    Plus,
+    Replace,
+    Search,
+    TriangleAlert,
+    WindowClose,
+    WindowMaximize,
+    WindowMinimize,
+    WindowRestore,
 }
 
 #[cfg(test)]
@@ -132,22 +80,17 @@ mod tests {
     };
 
     use super::*;
+    use gpui_kit::AssetSource as _;
 
     #[test]
-    fn each_embedded_icon_matches_its_icon_name() {
-        for icon in ICONS {
-            let name = icon_name_of(icon.path).expect("a name for every embedded path");
-            let name = icon_name(name).expect("the table names a real IconName");
-            assert_eq!(name.path().as_ref(), icon.path);
-            assert!(!icon.bytes.is_empty(), "{}", icon.path);
-        }
-    }
-
-    #[test]
-    fn each_embedded_path_appears_once() {
-        let mut paths = BTreeSet::new();
-        for icon in ICONS {
-            assert!(paths.insert(icon.path), "duplicate path {}", icon.path);
+    fn selected_icons_are_unique_and_loadable() {
+        let paths = Assets.list("icons/").unwrap();
+        let expected: BTreeSet<_> = ICONS.iter().map(|(_, icon)| icon.path()).collect();
+        assert_eq!(expected.len(), ICONS.len());
+        assert_eq!(paths.len(), expected.len());
+        assert_eq!(paths.into_iter().collect::<BTreeSet<_>>(), expected);
+        for path in expected {
+            assert!(!Assets.load(&path).unwrap().unwrap().is_empty(), "{path}");
         }
     }
 
@@ -162,17 +105,14 @@ mod tests {
         for file in files {
             let source = fs::read_to_string(&file).expect("source file");
             for name in icon_names(&source) {
-                let embedded = ICONS
-                    .iter()
-                    .any(|icon| icon_name_of(icon.path).is_some_and(|embedded| embedded == name));
-                if !embedded {
+                if !ICONS.iter().any(|(embedded, _)| *embedded == name) {
                     missing.push(format!("{}: IconName::{name}", file.display()));
                 }
             }
         }
         assert!(
             missing.is_empty(),
-            "icons named in source but not embedded in assets/icons:\n{}",
+            "icons missing from the selection in src/ui/assets.rs:\n{}",
             missing.join("\n")
         );
     }

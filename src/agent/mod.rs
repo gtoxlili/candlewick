@@ -16,7 +16,7 @@ use std::{
 };
 
 use crate::app::{App, Topic};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use tokio::{net::TcpListener, sync::oneshot};
 
 use crate::{credentials, sign};

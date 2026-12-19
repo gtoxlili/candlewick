@@ -6,8 +6,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use aws_lc_rs::digest;
 use base64::Engine as _;
-use ring::digest;
 use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{

@@ -257,7 +257,10 @@ impl Sidebar {
                 },
             )
         };
-        let menu = menu.item(new_window).separator();
+        let menu = menu
+            .accessibility_label(format!("{} {}", row.name, row.detail))
+            .item(new_window)
+            .separator();
         let pin = {
             let app = app.clone();
             let id = id.clone();
@@ -272,11 +275,13 @@ impl Sidebar {
         };
         let remove = {
             let app = app.clone();
-            PopupMenuItem::new(t!("workspace.removeFromWatchlist")).on_click(move |_, _, _| {
-                if let Err(error) = api::remove_from_watchlist(&app, &id) {
-                    log::warn!("cannot remove from the watchlist: {error}");
-                }
-            })
+            PopupMenuItem::new(t!("workspace.removeFromWatchlist")).danger().on_click(
+                move |_, _, _| {
+                    if let Err(error) = api::remove_from_watchlist(&app, &id) {
+                        log::warn!("cannot remove from the watchlist: {error}");
+                    }
+                },
+            )
         };
         menu.item(pin).separator().item(remove)
     }

@@ -281,7 +281,7 @@ impl Painter {
                 self.target.FillRoundedRectangle(&rounded, brush);
             }
             for ((text, x, baseline, _), brush) in runs.iter().zip(&brushes) {
-                let origin = Vector2 { X: x.round(), Y: baseline - text.baseline };
+                let origin = Vector2::new(x.round(), baseline - text.baseline);
                 self.target.DrawTextLayout(
                     origin,
                     &text.layout,

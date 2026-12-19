@@ -30,6 +30,7 @@ pub(crate) fn verify_closed_menu_refresh(app: &App) {
         assert!(item.menu(mtm).is_none(), "exercise the closed dropdown");
         item.button(mtm).unwrap()
     });
+    let mut previous_width = None;
     for (price, expected) in [(84_001.0, "BTC 84,001"), (84_002.0, "BTC 84,002")] {
         shared.model().quotes.insert(
             "binance:BTCUSDT".into(),
@@ -37,6 +38,11 @@ pub(crate) fn verify_closed_menu_refresh(app: &App) {
         );
         bar::request_render(app);
         assert_eq!(button.title().to_string(), expected);
+        let width = button.attributedTitle().size().width;
+        assert!(width > 0.0);
+        if let Some(previous) = previous_width.replace(width) {
+            assert_eq!(previous, width, "equal-length quotes keep a stable menu bar width");
+        }
     }
     UI.with_borrow(|ui| {
         let menu = ui.as_ref().unwrap().menu.as_ref().unwrap();

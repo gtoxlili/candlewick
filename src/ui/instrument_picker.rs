@@ -187,6 +187,8 @@ impl InstrumentPicker {
             || modifiers.function
             || self.query.trim().is_empty()
             || self.selected.is_some()
+            // The IME owns Enter, Escape and arrows until it commits the text.
+            || self.input.read(cx).is_composing()
         {
             return;
         }
@@ -428,13 +430,14 @@ mod tests {
     }
     // The event tells the caller when the clicked instrument is ready to read.
     #[test]
-    fn popover_emits_selected_instruments() {
+    fn popover_waits_for_ime_and_emits_the_clicked_instrument() {
         use crate::{
             market::{Candidate, ProviderId},
             model::{Settings, Shared},
         };
         use gpui_kit::{
-            Bounds, TestAppContext, WindowBounds, WindowOptions, size, test::TestWindowExt as _,
+            Bounds, EntityInputHandler as _, TestAppContext, WindowBounds, WindowOptions, size,
+            test::TestWindowExt as _,
         };
         struct Stage {
             picker: Entity<InstrumentPicker>,
@@ -460,8 +463,7 @@ mod tests {
         );
         let app = cx.update(|cx| App::new(cx, runtime.handle().clone(), shared));
         {
-            let mut stage = None;
-            let window = cx.update(|cx| {
+            let opening = cx.update(|cx| {
                 gpui_kit::open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -471,7 +473,7 @@ mod tests {
                         ..Default::default()
                     },
                     cx,
-                    |window, cx| {
+                    move |window, cx| {
                         let picker = cx.new(|cx| {
                             InstrumentPicker::new(
                                 app.clone(),
@@ -481,7 +483,7 @@ mod tests {
                                 cx,
                             )
                         });
-                        let view = cx.new(|cx| {
+                        cx.new(|cx| {
                             let subscription = cx.subscribe(
                                 &picker,
                                 |this: &mut Stage, picker, _: &Selected, cx| {
@@ -490,15 +492,11 @@ mod tests {
                                 },
                             );
                             Stage { picker, selected: None, _subscription: subscription }
-                        });
-                        stage = Some(view.clone());
-                        view
+                        })
                     },
                 )
-                .unwrap()
-                .0
             });
-            let stage = stage.unwrap();
+            let (window, stage) = cx.foreground_executor().block_test(opening).unwrap();
             cx.update(|cx| {
                 let picker = stage.read(cx).picker.clone();
                 picker.update(cx, |picker, cx| {
@@ -518,6 +516,26 @@ mod tests {
                 });
                 window
                     .update(cx, |_, window, cx| {
+                        // A previous result is still visible while the user
+                        // confirms an IME candidate for the next query.
+                        let input = picker.read(cx).input.clone();
+                        input.update(cx, |state, cx| {
+                            state.replace_and_mark_text_in_range(
+                                None,
+                                "jin",
+                                Some(3..3),
+                                window,
+                                cx,
+                            );
+                        });
+                        let enter = gpui_kit::KeyDownEvent {
+                            keystroke: gpui_kit::Keystroke::parse("enter").unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        };
+                        picker.update(cx, |picker, cx| picker.key(&enter, window, cx));
+                        assert!(picker.read(cx).selection().is_none());
+                        assert!(input.read(cx).is_composing());
                         window.click(SharedString::from("sample-pick-eastmoney:118.AU9999"), cx)
                     })
                     .unwrap();

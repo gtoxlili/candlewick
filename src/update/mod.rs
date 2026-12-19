@@ -16,13 +16,16 @@
 mod install;
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
 
 use crate::app::{App, Topic};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use cargo_packager_updater::{RemoteRelease, UpdateFormat, semver::Version, url::Url};
+use reqwest::Url;
+use semver::Version;
+use serde::Deserialize;
 
 use crate::{
     bar, http, net,
@@ -77,6 +80,47 @@ pub struct UpdateView {
     /// The running version.
     pub current: String,
     pub state: UpdateState,
+}
+
+/// The subset of latest.json written by the release workflow that we consume.
+#[derive(Deserialize)]
+struct Manifest {
+    version: Version,
+    platforms: HashMap<String, Package>,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    url: String,
+    signature: String,
+    format: String,
+}
+
+impl Manifest {
+    fn select(
+        mut self,
+        current: &Version,
+        os: &str,
+        arch: &str,
+    ) -> Result<Option<Release>, UpdateError> {
+        if self.version <= *current {
+            return Ok(None);
+        }
+        let (target, format) = match (os, arch) {
+            ("macos", "aarch64") => ("macos-aarch64", "app"),
+            ("windows", "x86_64") => ("windows-x86_64", "nsis"),
+            _ => return Err("unsupported update target".into()),
+        };
+        let package = self.platforms.remove(target).ok_or("missing update package")?;
+        if package.format != format {
+            return Err("unsupported update format".into());
+        }
+        Ok(Some(Release {
+            version: self.version,
+            download_url: Url::parse(&package.url)?,
+            signature: package.signature,
+        }))
+    }
 }
 
 /// A release the manifest says is newer, still to be downloaded.
@@ -332,13 +376,10 @@ fn client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
         .use_preconfigured_tls(net::tls_client_config())
         .proxy(http::system_proxy())
+        .https_only(true)
         .user_agent(concat!("Candlewick/", env!("CARGO_PKG_VERSION")))
         .timeout(timeout)
         .build()
-}
-
-fn newer(release: &RemoteRelease) -> bool {
-    release.version > Version::parse(env!("CARGO_PKG_VERSION")).expect("valid package version")
 }
 
 async fn check() -> Result<Option<Release>, UpdateError> {
@@ -346,45 +387,42 @@ async fn check() -> Result<Option<Release>, UpdateError> {
     if response.status() == reqwest::StatusCode::NO_CONTENT {
         return Ok(None);
     }
-    let release: RemoteRelease = response.json().await?;
-    if !newer(&release) {
-        return Ok(None);
-    }
-    let target = cargo_packager_updater::target().ok_or("unsupported update target")?;
-    let format = release.format(&target)?;
-    if !matches!(
-        (std::env::consts::OS, format),
-        ("macos", UpdateFormat::App) | ("windows", UpdateFormat::Nsis)
-    ) {
-        return Err("unsupported update format".into());
-    }
-    Ok(Some(Release {
-        version: release.version.clone(),
-        download_url: release.download_url(&target)?.clone(),
-        signature: release.signature(&target)?.clone(),
-    }))
+    let release: Manifest = response.json().await?;
+    let current = Version::parse(env!("CARGO_PKG_VERSION")).expect("valid package version");
+    release.select(&current, std::env::consts::OS, std::env::consts::ARCH)
 }
 
 async fn download(release: &Release) -> Result<Vec<u8>, UpdateError> {
-    let bytes = client(DOWNLOAD_TIMEOUT)?
+    let response = client(DOWNLOAD_TIMEOUT)?
         .get(release.download_url.clone())
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?
-        .to_vec();
-    verify(&bytes, &release.signature, PUBLIC_KEY)?;
-    Ok(bytes)
+        .error_for_status()?;
+    verified_bytes(response, &release.signature, PUBLIC_KEY).await
 }
 
-fn verify(bytes: &[u8], signature: &str, public_key: &str) -> Result<(), UpdateError> {
+/// cargo-packager signs prehashed archives. Verify as chunks arrive, keeping
+/// a single copy for installation and releasing it only after the final check.
+async fn verified_bytes(
+    mut response: reqwest::Response,
+    signature: &str,
+    public_key: &str,
+) -> Result<Vec<u8>, UpdateError> {
     let key = String::from_utf8(STANDARD.decode(public_key)?)?;
     let signature = String::from_utf8(STANDARD.decode(signature)?)?;
     let key = minisign_verify::PublicKey::decode(&key)?;
     let signature = minisign_verify::Signature::decode(&signature)?;
-    key.verify(bytes, &signature, true)?;
-    Ok(())
+    let mut verifier = key.verify_stream(&signature)?;
+    // Reserve at most one typical archive up front, even for an inflated
+    // Content-Length. A larger package grows the buffer as it arrives.
+    let capacity = response.content_length().unwrap_or_default().min(32 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(capacity as usize);
+    while let Some(chunk) = response.chunk().await? {
+        verifier.update(&chunk);
+        bytes.extend_from_slice(&chunk);
+    }
+    verifier.finalize()?;
+    Ok(bytes)
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -412,22 +450,41 @@ mod tests {
     }
 
     #[test]
-    fn compares_release_version_to_the_running_package() {
-        let current = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
-        let manifest = |version: &str| -> RemoteRelease {
-            serde_json::from_value(serde_json::json!({
-                "version": version,
-                "platforms": {}
+    fn selects_only_newer_packages_for_the_running_platform() {
+        let manifest = || {
+            serde_json::from_value::<Manifest>(serde_json::json!({
+                "version": "0.10.0",
+                "platforms": {
+                    "macos-aarch64": {
+                        "format": "app", "url": "https://example.org/app.tar.gz", "signature": "mac"
+                    },
+                    "windows-x86_64": {
+                        "format": "nsis", "url": "https://example.org/setup.exe", "signature": "win"
+                    }
+                }
             }))
             .unwrap()
         };
-        assert!(!newer(&manifest(&current.to_string())));
-        assert!(newer(&manifest(&format!("{}.0.0", current.major + 1))));
-        assert!(!newer(&manifest("0.0.0")));
+        let current = Version::new(0, 9, 9);
+        let mac = manifest().select(&current, "macos", "aarch64").unwrap().unwrap();
+        assert_eq!(mac.signature, "mac");
+        assert_eq!(mac.download_url.path(), "/app.tar.gz");
+        let win = manifest().select(&current, "windows", "x86_64").unwrap().unwrap();
+        assert_eq!(win.signature, "win");
+        assert_eq!(win.download_url.path(), "/setup.exe");
+        assert!(manifest().select(&mac.version, "macos", "aarch64").unwrap().is_none());
+        assert!(manifest().select(&Version::new(1, 0, 0), "windows", "x86_64").unwrap().is_none());
+        assert!(manifest().select(&current, "macos", "x86_64").is_err());
+        let mut broken = manifest();
+        broken.platforms.remove("macos-aarch64");
+        assert!(broken.select(&current, "macos", "aarch64").is_err());
+        let mut broken = manifest();
+        broken.platforms.get_mut("windows-x86_64").unwrap().format = "app".into();
+        assert!(broken.select(&current, "windows", "x86_64").is_err());
     }
 
-    #[test]
-    fn verifies_signed_artifacts_and_rejects_changes() {
+    #[tokio::test]
+    async fn verifies_signed_artifacts_and_rejects_changes() {
         // Upstream minisign-verify's signed "test" vector, in the release feed's encoding.
         let key = "untrusted comment: minisign public key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\n";
         let signature = concat!(
@@ -438,7 +495,10 @@ mod tests {
         );
         let key = STANDARD.encode(key);
         let signature = STANDARD.encode(signature);
-        assert!(verify(b"test", &signature, &key).is_ok());
-        assert!(verify(b"tampered", &signature, &key).is_err());
+        let body = |s: &'static str| reqwest::Response::from(axum::http::Response::new(s));
+        assert_eq!(verified_bytes(body("test"), &signature, &key).await.unwrap(), b"test");
+        for invalid in ["", "tes", "tampered"] {
+            assert!(verified_bytes(body(invalid), &signature, &key).await.is_err());
+        }
     }
 }

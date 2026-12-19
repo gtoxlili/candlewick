@@ -6,7 +6,7 @@
 
 use crate::app::App;
 
-use std::{cell::RefCell, error::Error, io::Cursor};
+use std::{cell::RefCell, error::Error, io::Cursor, sync::Arc};
 
 use objc2::{AnyThread, MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
@@ -58,12 +58,12 @@ thread_local! {
 
 /// Installs the process-wide native event handlers before the event loop starts.
 pub fn install_event_handlers() {
-    MenuEvent::set_event_handler(Some(|event| {
+    MenuEvent::set_event_handler(Some(Arc::new(|event| {
         let app = APP.with_borrow(Clone::clone);
         if let Some(app) = app {
             on_menu_event(&app, event);
         }
-    }));
+    })));
     TrayIconEvent::set_event_handler(Some(|event| {
         if let TrayIconEvent::Click { button_state: MouseButtonState::Down, .. } = event {
             let app = APP.with_borrow(Clone::clone);
@@ -102,6 +102,8 @@ struct Ui {
 }
 
 struct Fonts {
+    /// Tabular digits keep the status item from changing width every tick.
+    ticker: Retained<NSFont>,
     /// The menu font with tabular digits, so prices line up digit by digit.
     row: Retained<NSFont>,
     caption: Retained<NSFont>,
@@ -181,8 +183,7 @@ pub fn create(app: &App) -> Result<()> {
     become_accessory(mtm)?;
     let icon = template_icon()?;
     let tray = TrayIconBuilder::new()
-        .with_icon(icon.clone())
-        .with_icon_as_template(true)
+        .with_icon_templated(icon.clone())
         .with_tooltip("Candlewick")
         .with_menu_on_left_click(true)
         .build()?;
@@ -190,7 +191,7 @@ pub fn create(app: &App) -> Result<()> {
     let menu_font_size = NSFont::menuFontOfSize(0.0).pointSize();
     // SAFETY: reading an immutable AppKit constant.
     let regular = unsafe { NSFontWeightRegular };
-    let status_item = tray.ns_status_item().inspect(|item| use_tabular_digits(item));
+    let status_item = tray.ns_status_item();
     UI.set(Some(Ui {
         tray,
         icon,
@@ -198,6 +199,10 @@ pub fn create(app: &App) -> Result<()> {
         submenu: None,
         status_item,
         fonts: Fonts {
+            ticker: NSFont::monospacedDigitSystemFontOfSize_weight(
+                NSFont::menuBarFontOfSize(0.0).pointSize(),
+                regular,
+            ),
             row: NSFont::monospacedDigitSystemFontOfSize_weight(menu_font_size, regular),
             caption: NSFont::menuFontOfSize(NSFont::smallSystemFontSize()),
         },
@@ -382,7 +387,7 @@ impl Ui {
         match ticker {
             None => {
                 self.tray.set_title(Some(""));
-                self.tray.set_icon_with_as_template(Some(self.icon.clone()), true)?;
+                self.tray.set_icon_templated(Some(self.icon.clone()))?;
             }
             Some(ticker) if ticker.two_rows => {
                 log::trace!("ticker: {ticker:?}");
@@ -401,7 +406,8 @@ impl Ui {
                 if !was_text {
                     self.tray.set_icon(None)?;
                 }
-                self.tray.set_title(Some(&ticker.line()));
+                self.tray
+                    .set_attributed_title(Some(&attributed(&ticker.line(), &self.fonts.ticker)));
             }
         }
         Ok(())
@@ -476,17 +482,6 @@ impl Columns {
             change: self.change.max(change),
         }
     }
-}
-
-/// Tabular digits keep the status item from changing width every tick.
-fn use_tabular_digits(item: &NSStatusItem) {
-    let Some(button) = MainThreadMarker::new().and_then(|mtm| item.button(mtm)) else {
-        return;
-    };
-    let size = NSFont::menuBarFontOfSize(0.0).pointSize();
-    // SAFETY: reading an immutable AppKit constant.
-    let font = NSFont::monospacedDigitSystemFontOfSize_weight(size, unsafe { NSFontWeightRegular });
-    button.setFont(Some(&font));
 }
 
 /// Right-aligned stops at the end of the price and change columns.

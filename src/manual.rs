@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, fs, io, path::Path};
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::{

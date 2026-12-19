@@ -1,8 +1,8 @@
 //! What signing requests to exchange and broker APIs takes: HMAC-SHA256 (via
-//! ring) and its text forms.
+//! AWS-LC) and its text forms.
 
+use aws_lc_rs::hmac;
 use base64::Engine as _;
-use ring::hmac;
 
 pub fn hmac_sha256(secret: &str, message: &str) -> hmac::Tag {
     hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()), message.as_bytes())

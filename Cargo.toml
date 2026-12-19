@@ -31,7 +31,7 @@ serde_json = "1"
 embed-resource = "3"
 
 [dependencies]
-gpui-kit = { version = "0.11", default-features = false, features = ["gpui-fast", "component", "assets"] }
+gpui-kit = { version = "1", default-features = false, features = ["gpui-fast", "component", "assets"] }
 raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -41,24 +41,24 @@ log = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "process"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
-# The TLS config comes from net.rs (ring, platform verifier), so no provider here.
+# The TLS config comes from net.rs (AWS-LC, platform verifier), so no provider here.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks", "json"] }
-# Longbridge's quote socket: protobuf bodies, sometimes gzipped; ring (already
+# Longbridge's quote socket: protobuf bodies, sometimes gzipped; AWS-LC (already
 # rustls' crypto) signs its REST requests.
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-ring = "0.17"
-# Exchange API signatures (OKX) are base64; reqwest already builds it in.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+# Exchange API signatures (OKX) and update signatures are base64.
 base64 = "0.23"
 # The local API agents read through (agent/api.rs); hyper and tower already
 # come with reqwest.
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 sys-locale = "0.3"
-dirs = "6"
-cargo-packager-updater = { version = "0.2.3", default-features = false }
-minisign-verify = "0.2"
+dirs = "7"
+semver = { version = "1", features = ["serde"] }
+minisign-verify = "0.3.2"
 
 # The status item uses AppKit; Windows draws its own (platform/windows). A
 # downloaded update is unpacked and swapped in on macOS only (update/install.rs).
@@ -66,7 +66,7 @@ minisign-verify = "0.2"
 plist = "1"
 tar = "0.4"
 tempfile = "3"
-tray-icon = { version = "0.25", default-features = false }
+tray-icon = { version = "0.28", default-features = false }
 png = "0.18"
 objc2 = "0.6"
 block2 = "0.6"
@@ -91,7 +91,7 @@ objc2-system-configuration = { version = "0.3", default-features = false, featur
 ] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
@@ -102,8 +102,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-numerics = "0.3"
-windows-version = "0.100"
+windows-numerics = "0.101"
+windows-version = "0.101"
 
 [package.metadata.packager]
 product-name = "Candlewick"
@@ -161,7 +161,7 @@ opt-level = 1
 debug = false
 
 [dev-dependencies]
-gpui-kit = { version = "0.11", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
+gpui-kit = { version = "1", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
 tempfile = "3"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 

@@ -4,11 +4,13 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, LazyLock},
+    sync::LazyLock,
     task::{Context as TaskContext, Poll},
 };
 
-use gpui_kit::{Context, FontFeatures, Hsla, Rgba, Styled, Task, Window, WindowAppearance};
+use gpui_kit::{
+    Context, FontFeatureTag, FontFeatures, Hsla, Rgba, Styled, Task, Window, WindowAppearance,
+};
 
 use crate::app::{App, Topic};
 
@@ -112,8 +114,8 @@ where
 
 /// Shared OpenType `tnum` feature list without per-call heap allocations.
 pub fn tabular_features() -> FontFeatures {
-    static TABULAR: LazyLock<FontFeatures> =
-        LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+    const TNUM: FontFeatureTag = FontFeatureTag::expect_valid(*b"tnum");
+    static TABULAR: LazyLock<FontFeatures> = LazyLock::new(|| FontFeatures::new([(TNUM, 1)]));
     TABULAR.clone()
 }
 
