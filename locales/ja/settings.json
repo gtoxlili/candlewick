@@ -39,26 +39,13 @@
       "getKeys": "%{source} の開発者センターで取得"
     },
     "ths": {
-      "footnote": "入力すると、中国 A 株・指数・業種・ETF を追加できます。",
-      "getKey": "同花順データ API でキーを取得",
-      "watchlist": "同花順のウォッチリスト",
-      "watchlistDetail": "ログインするとメニューに表示・読み取りのみ",
-      "watchlistDetail_windows": "ログインするとメニューに表示・読み取りのみ",
-      "signIn": "ログイン",
-      "signInAgain": "再ログイン",
-      "signOut": "ログアウト",
-      "reading": "ウォッチリストを読み込み中…",
-      "signedOut": "ログインが切れました",
-      "readFailed": "読み込めませんでした：%{error}",
-      "account": "同花順アカウント",
-      "scan": "同花順アプリでスキャンして確認",
-      "qrExpired": "コードの期限が切れました",
-      "newCode": "新しいコード",
-      "count": "%{count} 銘柄",
-      "skipped": "相場なし %{count} 件",
-      "groups": "グループ %{count} 件",
-      "countOne": "%{count} 銘柄",
-      "groupsOne": "グループ %{count} 件"
+      "connect": "接続",
+      "disconnect": "切断",
+      "markets": "A 株、指数、セクター、上場投信",
+      "footnote": "同花順公式 CLI をインストールし、「接続」を押してください。",
+      "install": "導入ガイド",
+      "authorizing": "接続中です。ブラウザで認証を完了してください。",
+      "enabled": "切断すると Candlewick での相場取得だけが停止します。"
     },
     "onchain": {
       "title": "CoinGecko",

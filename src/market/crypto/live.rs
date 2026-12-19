@@ -12,7 +12,7 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{Exchange, KEEPALIVE};
+use super::{Exchange, KEEPALIVE, inverse};
 use crate::{
     market::{BoxFuture, FeedState, LiveEvent, Trade},
     model::Instrument,
@@ -109,7 +109,9 @@ pub async fn run<E: Exchange>(
     mut stop: oneshot::Receiver<()>,
     events: UnboundedSender<LiveEvent>,
 ) {
-    let mut session = E::live(&instrument);
+    let native = inverse::native::<E>(&instrument);
+    let mut session = E::live(&native);
+    let inverted = matches!(native, std::borrow::Cow::Owned(_));
     let path = session.path();
     // Consecutive failures walk through the servers.
     let mut server = 0;
@@ -127,7 +129,7 @@ pub async fn run<E: Exchange>(
         let reason = match connected {
             Ok(Ok((socket, _))) => {
                 failures = 0;
-                match pump(&mut session, E::PING, socket, &mut stop, &events).await {
+                match pump(&mut session, E::PING, inverted, socket, &mut stop, &events).await {
                     Ended::Stopped => return,
                     Ended::Lost(reason) => reason,
                 }
@@ -151,6 +153,7 @@ pub async fn run<E: Exchange>(
 async fn pump<S: Session>(
     session: &mut S,
     ping: Option<&'static str>,
+    inverted: bool,
     mut socket: net::Socket,
     stop: &mut oneshot::Receiver<()>,
     events: &UnboundedSender<LiveEvent>,
@@ -176,6 +179,9 @@ async fn pump<S: Session>(
         }
         fetches.extend(out.fetches.drain(..));
         for event in out.events.drain(..) {
+            let Some(event) = (if inverted { inverse::event(event) } else { Some(event) }) else {
+                continue;
+            };
             if !send(events, event) {
                 return Ended::Stopped;
             }
@@ -184,7 +190,11 @@ async fn pump<S: Session>(
             if batch.is_empty() {
                 flush.as_mut().reset(Instant::now() + FLUSH);
             }
-            batch.append(&mut out.trades);
+            if inverted {
+                batch.extend(out.trades.drain(..).filter_map(inverse::trade));
+            } else {
+                batch.append(&mut out.trades);
+            }
         }
 
         tokio::select! {

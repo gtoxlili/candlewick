@@ -39,26 +39,13 @@
       "getKeys": "在%{source}开发者中心获取"
     },
     "ths": {
-      "footnote": "填写后可添加 A 股、指数、同花顺板块和场内基金。",
-      "getKey": "到同花顺金融数据 API 获取 Key",
-      "watchlist": "同花顺自选",
-      "watchlistDetail": "登录后显示在菜单栏菜单里，只读不改",
-      "watchlistDetail_windows": "登录后显示在任务栏菜单里，只读不改",
-      "signIn": "扫码登录",
-      "signInAgain": "重新登录",
-      "signOut": "退出登录",
-      "reading": "正在读取自选…",
-      "signedOut": "登录已过期",
-      "readFailed": "读取失败：%{error}",
-      "account": "同花顺账号",
-      "scan": "用同花顺 App 扫码，并在手机上确认",
-      "qrExpired": "二维码已过期",
-      "newCode": "刷新二维码",
-      "count": "自选 %{count} 只",
-      "skipped": "%{count} 项无行情",
-      "groups": "%{count} 个分组",
-      "countOne": "自选 %{count} 只",
-      "groupsOne": "%{count} 个分组"
+      "connect": "连接",
+      "disconnect": "断开",
+      "markets": "A 股、指数、板块和场内基金",
+      "footnote": "需先安装同花顺官方 CLI，再点「连接」。",
+      "install": "安装指南",
+      "authorizing": "正在连接，请在浏览器中完成授权。",
+      "enabled": "断开后仅停止 Candlewick 的同花顺行情更新。"
     },
     "onchain": {
       "title": "CoinGecko",

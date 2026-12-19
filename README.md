@@ -15,7 +15,7 @@
 
 <p align="center"><a href="README.zh-CN.md">简体中文</a></p>
 
-Crypto comes from Binance, Bybit or OKX public market data, no account needed; tokens that only trade on-chain come from DEX Screener and GeckoTerminal, also without an account. US, Hong Kong and China A-share stocks come from Longbridge, with your own OpenAPI keys; China A-shares, indexes, sector boards and ETFs can also come from Tonghuashun, with a free API key. It speaks English, Simplified Chinese and Japanese.
+Crypto comes from Binance, Bybit or OKX public market data, no account needed; tokens that only trade on-chain come from DEX Screener and GeckoTerminal, also without an account. US, Hong Kong and China A-share stocks come from Longbridge, with your own OpenAPI keys; China A-shares, indexes, sector boards and ETFs can also come from Tonghuashun through its optional CLI. It speaks English, Simplified Chinese and Japanese.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/chart-dark.png">
@@ -27,7 +27,7 @@ Crypto comes from Binance, Bybit or OKX public market data, no account needed; t
 - One instrument or your total always in the menu bar or taskbar, and up to 30 in the dropdown
 - A workspace window: holdings and the live watchlist in a sidebar you reorder by dragging and edit by right-clicking, beside a chart or your holdings; open several side by side
 - Search (⌘K, Ctrl+K on Windows) every source at once, and open any instrument's full chart without adding it
-- Crypto: Binance, Bybit or OKX, any spot pair
+- Crypto: Binance, Bybit or OKX, including inverse quotes such as BTC/ETH
 - On-chain: any pool DEX Screener lists, on Solana, Ethereum, Base, BNB Chain and the rest, priced in USD; add your own CoinGecko API key and candles come on your quota, faster on a paid plan
 - Stocks: US (including pre-market, after-hours and overnight), Hong Kong and China A-shares from Longbridge, by code; China A-shares, indexes, Tonghuashun's sector boards and ETFs from Tonghuashun, by code or Chinese name
 - A chart that moves with every trade, with the order book and recent trades, and your registered cost drawn on it
@@ -44,15 +44,18 @@ Crypto comes from Binance, Bybit or OKX public market data, no account needed; t
 
 **Windows**: run `Candlewick_<version>_x64-setup.exe`. It needs Windows 10 or 11. If SmartScreen stops it, click More info, then Run anyway. The price appears beside the taskbar clock.
 
+## Crypto pairs
+
+Search for `BTC` or `ETH` to see spot markets on your selected exchange. Search for `BTC/ETH` to see how much ETH one BTC buys. When only ETH/BTC is listed, the chart and search result identify the inverse quote. The exchange link opens the original market.
+
 ## Stocks
 
-1. Get credentials from either source, or both:
-   - Longbridge, for US, Hong Kong and China A-shares: the App Key, App Secret and Access Token from the user center at [open.longbridge.com](https://open.longbridge.com/).
-   - Tonghuashun, for China A-shares, indexes, sector boards and ETFs, without a brokerage account: sign in at [fuyao.aicubes.cn](https://fuyao.aicubes.cn/admin) with a Tonghuashun account and create an API key.
-2. Paste them into Settings → Market data, under Longbridge or Tonghuashun.
-3. Search for stocks in a workspace by code, such as AAPL, 700 or 600519, and with Tonghuashun by Chinese name too, such as 茅台. ⌥↵ adds one to the watchlist, ↵ opens it.
+Choose either or both sources under **Settings → Market data**.
 
-Tonghuashun's quotes refresh every few seconds while the market trades, and its charts have daily and weekly candles. Sign in there under Tonghuashun as well (scan the code with the Tonghuashun app) and your watchlist there and its groups join the dropdown and the workspace sidebar, read only.
+- **Longbridge** covers US, Hong Kong and China A-shares. Paste the App Key, App Secret and Access Token from [Longbridge OpenAPI](https://open.longbridge.com/).
+- **Tonghuashun** covers A-shares, indexes, sector boards and listed funds. Install the [official CLI](https://fuyao.aicubes.cn/docs/developer-tools/cli/) separately with Node.js 22.x (22.13 or later) or 24+ using `npm install -g --ignore-scripts @hithink-tech/hithink-finance-cli`. Click **Connect** to reuse an existing login or authorize in your browser. Disconnecting only stops quotes in Candlewick. Watchlists are local to Candlewick.
+
+Search by code, such as AAPL, 700 or 600519, or by the current Chinese short name on Tonghuashun, such as 平安银行. Press ⌥↵ to add a result to the watchlist or ↵ to open it. Tonghuashun quotes refresh every few seconds during trading. Stocks, indexes and ETFs have daily and weekly charts. LOFs have quotes only.
 
 ## Holdings
 
@@ -80,7 +83,7 @@ cargo run              # run from source
 cargo build --release  # the binary lands in target/release/
 ```
 
-The first build downloads thsdk's runtime (for Tonghuashun sign-in) into `thsdk/`, pinned by hash. A run from source loads it from `target/Frameworks/` on macOS and from beside the executable on Windows, so copy `thsdk/hq.dylib` there (or `thsdk/hq.dll` beside the executable); a bundle carries it in `Contents/Frameworks`. Set `CANDLEWICK_CONFIG_DIR` to a directory of your own to keep a development run away from your real settings and keys.
+Set `CANDLEWICK_CONFIG_DIR` to a directory of your own to keep a development run away from your real settings and keys. Tonghuashun authorization is shared across installations for the current OS user.
 
 [docs/windows.md](docs/windows.md) covers the Windows side and [docs/release.md](docs/release.md) covers releases.
 
@@ -101,4 +104,4 @@ Built with Rust and GPUI, through [gpui-fast](https://github.com/longbridge/gpui
 
 ## License
 
-[GPL-3.0](LICENSE). Candlewick is not affiliated with Binance, Bybit, OKX, DEX Screener, CoinGecko, Longbridge or Tonghuashun. Signing in to Tonghuashun uses the runtime of [thsdk](https://pypi.org/project/thsdk/) (MIT), which the app carries with its license. Prices are for reference only and are not financial advice.
+[GPL-3.0](LICENSE). Candlewick is not affiliated with Binance, Bybit, OKX, DEX Screener, CoinGecko, Longbridge or Tonghuashun. Prices are for reference only and are not financial advice.

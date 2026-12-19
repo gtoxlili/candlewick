@@ -39,26 +39,13 @@
       "getKeys": "Get them from the %{source} developer center"
     },
     "ths": {
-      "footnote": "Fill this in to add China A-shares, indexes, boards and ETFs.",
-      "getKey": "Get a key from the Tonghuashun data API",
-      "watchlist": "Tonghuashun watchlist",
-      "watchlistDetail": "Shows in the menu bar menu once signed in; read only",
-      "watchlistDetail_windows": "Shows in the taskbar menu once signed in; read only",
-      "signIn": "Sign in",
-      "signInAgain": "Sign in again",
-      "signOut": "Sign out",
-      "reading": "Reading the watchlist…",
-      "signedOut": "Signed out: the login ran out",
-      "readFailed": "Couldn't read it: %{error}",
-      "account": "Tonghuashun account",
-      "scan": "Scan with the Tonghuashun app, then confirm",
-      "qrExpired": "The code expired",
-      "newCode": "New code",
-      "count": "%{count} entries",
-      "skipped": "%{count} not quoted",
-      "groups": "%{count} groups",
-      "countOne": "%{count} entry",
-      "groupsOne": "%{count} group"
+      "connect": "Connect",
+      "disconnect": "Disconnect",
+      "markets": "A-shares, indexes, sectors and listed funds",
+      "footnote": "Install the official Tonghuashun CLI, then click Connect.",
+      "install": "Setup guide",
+      "authorizing": "Connecting. Complete sign-in in your browser.",
+      "enabled": "Disconnecting only turns off quotes in Candlewick."
     },
     "onchain": {
       "title": "CoinGecko",

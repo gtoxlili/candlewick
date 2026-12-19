@@ -104,6 +104,15 @@ pub(crate) fn pages(
                 navigate(cx, window, &view, page);
                 let name = format!("settings-{}-{width}x{height}-{tag}", page.id());
                 themes(cx, app, window, &name, render);
+                if page == Page::MarketData && width == 680. {
+                    app.shared().model().settings.ths_enabled = true;
+                    app.notify(Topic::Settings);
+                    cx.run_until_parked();
+                    themes(cx, app, window, &format!("settings-ths-{tag}"), render);
+                    app.shared().model().settings.ths_enabled = false;
+                    app.notify(Topic::Settings);
+                    cx.run_until_parked();
+                }
             }
         }
         cx.update_window(window, |_, window, _| window.remove_window()).unwrap();

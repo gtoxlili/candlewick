@@ -1,29 +1,14 @@
-//! Tonghuashun (同花顺): China A-shares, indexes (the exchanges' and
-//! Tonghuashun's own sector boards) and exchange-traded funds, through its
-//! financial data API with the user's own key (`credentials.rs`). No
-//! brokerage account is needed, only a Tonghuashun login to issue the key.
+//! Tonghuashun (同花顺) through the official hithink-finance CLI. The CLI
+//! owns authorization. All consumers share one snapshot poller. There is
+//! no public tape or order book. Daily candles also supply weekly history.
 //!
-//! It is REST only: quotes are snapshots polled while Shanghai trades
-//! (`session.rs`), candles are daily (weekly ones are summed from them), and
-//! there is no order book or trade list; the chart's trades are what the
-//! day's volume grew by between snapshots (`stream.rs`).
-//!
-//! A symbol is Tonghuashun's code: `600519.SH` (a share), `000001.SH` (an
-//! index), `885525.TI` (a board), `510300.SH` (an ETF). Each kind has its own
-//! endpoints, and which kind a code is comes from Tonghuashun's search
-//! (`api::kind`); the instrument's `base` is the six digits, its `quote`
-//! always `CNY`.
-//!
-//! Signed in to a Tonghuashun account as well (thsdk's runtime, `thsdk.rs`),
-//! the user's watchlist there and its groups join the dropdown as a submenu
-//! (`account.rs`).
+//! A symbol is a thscode: 600519.SH (share), 000001.SH (index), 885525.TI
+//! (board), 510300.SH (ETF). The quote currency is CNY.
 
-mod account;
 mod api;
+mod cli;
 mod quotes;
 mod session;
-mod stream;
-mod thsdk;
 
 use std::time::Duration;
 
@@ -38,28 +23,7 @@ use crate::model::{FeedControl, Instrument};
 
 pub struct Ths;
 
-/// Checks with Tonghuashun that `key` works.
-pub async fn check(key: &str) -> Result<(), Error> {
-    api::check(key).await
-}
-
-/// The key to use from now on, as the settings keep it.
-pub fn configure(key: Option<String>) {
-    api::configure(key);
-}
-
-pub use self::{
-    account::{
-        AccountView, SignIn, SignInState, SyncState, cancel_sign_in, sign_in, sign_in_view,
-        sign_out, view as account_view,
-    },
-    thsdk::serve_if_asked,
-};
-
-/// Keeps the user's Tonghuashun watchlist current while signed in there.
-pub async fn sync_watchlist(app: App, control: watch::Receiver<FeedControl>) {
-    account::run(app, control).await;
-}
+pub use cli::{configure, connect, problem};
 
 const ID: ProviderId = ProviderId::Ths;
 const QUOTE: &str = "CNY";
@@ -81,7 +45,7 @@ const FIVE_YEARS: i64 = 5 * 365;
 const TEN_YEARS: i64 = 10 * 365;
 
 /// What a code is, which decides where its quotes and candles come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Stock,
     /// An exchange's index or one of Tonghuashun's boards.
@@ -91,7 +55,7 @@ enum Kind {
     Lof,
 }
 
-/// What a code is: as Tonghuashun's search said when it was looked up, else
+/// What a code is: from the official directory when loaded, else
 /// as the exchanges number them (`.TI` boards; Shanghai `000` and Shenzhen
 /// `399` indexes; Shanghai `5x` and Shenzhen `15`/`16` funds).
 fn asset_class(symbol: &str) -> super::AssetClass {
@@ -114,6 +78,14 @@ fn asset_class(symbol: &str) -> super::AssetClass {
 }
 
 impl Kind {
+    fn domain(self) -> &'static str {
+        match self {
+            Self::Stock => "market",
+            Self::Index => "index",
+            Self::Etf | Self::Lof => "fund",
+        }
+    }
+
     /// From the `asset_type` Tonghuashun gives.
     fn of(asset_type: &str) -> Option<Self> {
         match asset_type {
@@ -196,7 +168,7 @@ impl Provider for Ths {
         ChartSpec {
             source: ID,
             presentation: super::Presentation::Trading,
-            trades: true,
+            trades: false,
             refresh_secs: 30,
             intervals: [DAY, WEEK]
                 .map(|secs| IntervalSpec {
@@ -228,7 +200,7 @@ impl Provider for Ths {
         Box::pin(history(instrument, interval, end, limit))
     }
 
-    /// Tonghuashun keeps no trades; the stream makes its own.
+    /// Volume changes between snapshots are not trades.
     fn recent_trades<'a>(
         &'a self,
         _instrument: &'a Instrument,
@@ -243,15 +215,7 @@ impl Provider for Ths {
         stop: oneshot::Receiver<()>,
         events: tokio::sync::mpsc::UnboundedSender<LiveEvent>,
     ) -> BoxFuture<'static, ()> {
-        Box::pin(async move {
-            let closed = events.clone();
-            let (_keep, inner_stop) = oneshot::channel();
-            tokio::select! {
-                _ = stop => {},
-                () = closed.closed() => {},
-                () = stream::run(instrument, inner_stop, events) => {},
-            }
-        })
+        Box::pin(quotes::stream(instrument.symbol, stop, events))
     }
 }
 
@@ -282,7 +246,7 @@ fn unknown(symbol: &str) -> Error {
 /// their six digits; indexes go by codes of Tonghuashun's own.
 fn link(symbol: &str) -> Option<String> {
     let symbol = parse(symbol)?;
-    match api::known(&symbol)? {
+    match api::known_kind(&symbol)? {
         Kind::Stock | Kind::Etf | Kind::Lof => {
             Some(format!("https://stockpage.10jqka.com.cn/{}/", code(&symbol)))
         }
@@ -290,7 +254,7 @@ fn link(symbol: &str) -> Option<String> {
     }
 }
 
-/// What someone typed, as Tonghuashun's search reads it: `sh600519` as
+/// Normalize exchange prefixes before matching the directory: `sh600519` as
 /// `600519.SH`, everything else as it is.
 fn query_text(query: &str) -> Option<String> {
     let query: String = query.split_whitespace().collect();
@@ -306,12 +270,16 @@ fn query_text(query: &str) -> Option<String> {
 }
 
 async fn search(query: &str) -> Search {
+    if *cli::ACCESS.borrow() == cli::Access::Disabled {
+        return Search::default();
+    }
     let Some(query) = query_text(query) else {
         return Search::default();
     };
-    match api::search(&query, SEARCH_LIMIT).await {
-        Ok(found) => Search {
-            candidates: found
+    match api::directory().await {
+        Ok(directory) => Search {
+            candidates: directory
+                .search(&query, SEARCH_LIMIT)
                 .into_iter()
                 .map(|found| Candidate {
                     instrument: Instrument {
@@ -346,7 +314,7 @@ async fn history(
         _ => return Err(Error::Message(t!("error.unsupportedInterval", seconds = interval))),
     };
     let symbol = &instrument.symbol;
-    let kind = api::kind(symbol).await?.ok_or_else(|| unknown(symbol))?;
+    let kind = api::directory().await?.kind(symbol).ok_or_else(|| unknown(symbol))?;
     let Some(reach) = kind.reach() else {
         return Ok(Vec::new());
     };
@@ -372,12 +340,15 @@ fn range(
     limit: usize,
     now: i64,
 ) -> Option<(i64, i64)> {
-    let last = end.map_or(now, |end| (end * 1000.0) as i64 - 1);
+    if limit == 0 || end.is_some_and(|end| !end.is_finite() || end <= 0.) {
+        return None;
+    }
+    let last = end.map_or(now, |end| ((end * 1000.0) as i64 - 1).min(now));
     let limit = limit as i64;
     // About 245 trading days a year: three calendar days for two candles,
     // and a fortnight more for the holidays.
     let days = if weekly { limit * 7 } else { limit * 3 / 2 + 14 };
-    let mut start = last - days.min(reach.span) * DAY_MS;
+    let mut start = (last - days.min(reach.span) * DAY_MS).max(0);
     if let Some(back) = reach.back {
         start = start.max(now - back * DAY_MS);
     }
@@ -479,6 +450,9 @@ mod tests {
         assert!(last - start <= 10 * 365 * DAY_MS);
         assert_eq!(session::week_start(start / 1000) * 1000, start);
         assert!(Kind::Lof.reach().is_none());
+        assert!(range(stock, true, Some(f64::NEG_INFINITY), 1000, NOW).is_none());
+        assert!(range(stock, false, Some(0.), 1000, NOW).is_none());
+        assert!(!Ths.chart_spec(&Ths.bare("600519.SH").unwrap()).trades);
     }
 
     #[test]

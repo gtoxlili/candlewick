@@ -1,6 +1,4 @@
-//! The workspace's sidebar: the holdings, the watchlist with live prices, and
-//! the Tonghuashun watchlist while signed in. A row opens what it names; the
-//! watchlist reorders by dragging and edits through each row's menu.
+//! Holdings and the live watchlist. Drag to reorder, right-click to edit.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -113,8 +111,6 @@ pub struct Sidebar {
     app: App,
     selected: Option<Selected>,
     rows: Vec<Row>,
-    synced: Vec<(Option<String>, Vec<Row>)>,
-    synced_open: bool,
     holdings: Holdings,
     caption: String,
     /// Each price's last value and how many times it moved, so a move
@@ -130,7 +126,6 @@ impl Sidebar {
         let observers = vec![
             ui::observe(&app, Topic::Quotes, cx, |this, _| this.refresh_rows()),
             ui::observe(&app, Topic::Settings, cx, |this, _| this.refresh_rows()),
-            ui::observe(&app, Topic::Ths, cx, |this, _| this.refresh_rows()),
             ui::observe(&app, Topic::Alerts, cx, |this, _| this.refresh_rows()),
             ui::observe(&app, Topic::Locale, cx, |this, _| {
                 this.refresh_rows();
@@ -142,8 +137,6 @@ impl Sidebar {
             app,
             selected: None,
             rows: Vec::new(),
-            synced: Vec::new(),
-            synced_open: true,
             holdings: Holdings { total: None, change: None, any: false },
             caption: String::new(),
             ticks: HashMap::new(),
@@ -166,11 +159,6 @@ impl Sidebar {
     pub fn step(&self, delta: isize) -> Option<Route> {
         let mut order = vec![Route::Portfolio];
         order.extend(self.rows.iter().map(|row| Route::Instrument(row.instrument.clone())));
-        if self.synced_open {
-            for (_, rows) in &self.synced {
-                order.extend(rows.iter().map(|row| Route::Instrument(row.instrument.clone())));
-            }
-        }
         let current = self
             .selected
             .as_ref()
@@ -219,14 +207,6 @@ impl Sidebar {
             }
         };
         self.rows = model.settings.watchlist.iter().map(row).collect();
-        self.synced = model.synced.as_ref().map_or_else(Vec::new, |synced| {
-            std::iter::once((None, synced.instruments.iter().map(row).collect::<Vec<_>>()))
-                .chain(synced.groups.iter().map(|group| {
-                    (Some(group.name.clone()), group.instruments.iter().map(row).collect())
-                }))
-                .filter(|(_, rows)| !rows.is_empty())
-                .collect()
-        });
         self.caption = crate::bar::caption(&model);
         for (id, quote) in &model.quotes {
             match self.ticks.get_mut(id) {
@@ -264,18 +244,11 @@ impl Sidebar {
         cx.emit(if new_window { SidebarEvent::OpenNew(route) } else { SidebarEvent::Open(route) });
     }
 
-    fn row_menu(
-        app: &App,
-        row: &Row,
-        listed: bool,
-        sidebar: Entity<Self>,
-        menu: PopupMenu,
-    ) -> PopupMenu {
-        let instrument = row.instrument.clone();
+    fn row_menu(app: &App, row: &Row, sidebar: Entity<Self>, menu: PopupMenu) -> PopupMenu {
         let id = row.id.clone();
         let new_window = {
             let sidebar = sidebar.clone();
-            let instrument = instrument.clone();
+            let instrument = row.instrument.clone();
             PopupMenuItem::new(t!("workspace.openInNewWindow")).icon(IconName::AppWindow).on_click(
                 move |_, _, cx| {
                     sidebar.update(cx, |_, cx| {
@@ -285,18 +258,6 @@ impl Sidebar {
             )
         };
         let menu = menu.item(new_window).separator();
-        if !listed {
-            let app = app.clone();
-            return menu.item(
-                PopupMenuItem::new(t!("workspace.addToWatchlist")).icon(IconName::Plus).on_click(
-                    move |_, _, _| {
-                        if let Err(error) = api::add_to_watchlist(&app, instrument.clone()) {
-                            log::warn!("cannot add to the watchlist: {error}");
-                        }
-                    },
-                ),
-            );
-        }
         let pin = {
             let app = app.clone();
             let id = id.clone();
@@ -323,7 +284,7 @@ impl Sidebar {
     fn render_row(
         &self,
         row: &Row,
-        index: Option<usize>,
+        index: usize,
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -354,8 +315,8 @@ impl Sidebar {
         let sidebar = cx.entity();
         let app = self.app.clone();
         let menu_row = row.clone();
-        let listed = index.is_some();
-        let element = div()
+        let dragged = DraggedRow { id: row.id.clone(), name: row.name.clone() };
+        div()
             .id(SharedString::from(format!("row-{}", row.id)))
             .mx_2()
             .px_2()
@@ -436,23 +397,14 @@ impl Sidebar {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.open(route.clone(), event, cx)
             }))
-            .when_some(index, |element, index| {
-                let dragged = DraggedRow { id: row.id.clone(), name: row.name.clone() };
-                element
-                    .on_drag(dragged, move |row, _, _, cx| {
-                        cx.new(|_| DragPreview { name: row.name.clone(), palette })
-                    })
-                    .drag_over::<DraggedRow>(move |style, _, _, _| {
-                        style.bg(palette.glow.alpha(0.12))
-                    })
-                    .on_drop(cx.listener(move |this, dragged: &DraggedRow, _, _| {
-                        this.move_row(&dragged.id, index);
-                    }))
-            });
-        element
-            .context_menu(move |menu, _, _| {
-                Self::row_menu(&app, &menu_row, listed, sidebar.clone(), menu)
+            .on_drag(dragged, move |row, _, _, cx| {
+                cx.new(|_| DragPreview { name: row.name.clone(), palette })
             })
+            .drag_over::<DraggedRow>(move |style, _, _, _| style.bg(palette.glow.alpha(0.12)))
+            .on_drop(cx.listener(move |this, dragged: &DraggedRow, _, _| {
+                this.move_row(&dragged.id, index);
+            }))
+            .context_menu(move |menu, _, _| Self::row_menu(&app, &menu_row, sidebar.clone(), menu))
             .into_any_element()
     }
 
@@ -636,7 +588,7 @@ impl Render for Sidebar {
             .rows
             .iter()
             .enumerate()
-            .map(|(index, row)| self.render_row(row, Some(index), palette, cx))
+            .map(|(index, row)| self.render_row(row, index, palette, cx))
             .collect();
         list = list.children(rows).child(
             // Dropping below the last row puts an entry at the end.
@@ -650,49 +602,6 @@ impl Render for Sidebar {
                     this.move_row(&dragged.id, count);
                 })),
         );
-        if !self.synced.is_empty() {
-            let open = self.synced_open;
-            list = list.child(
-                section_header(t!("tray.thsWatchlist"), palette)
-                    .id("synced-toggle")
-                    .child(
-                        Icon::new(if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .size(px(12.)),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.synced_open = !this.synced_open;
-                        cx.notify();
-                    })),
-            );
-            if open {
-                let groups: Vec<AnyElement> = self
-                    .synced
-                    .iter()
-                    .flat_map(|(name, rows)| {
-                        let label = name.clone().map(|name| {
-                            div()
-                                .px_4()
-                                .pt_2()
-                                .pb_1()
-                                .text_size(px(11.))
-                                .text_color(palette.faint)
-                                .child(name)
-                                .into_any_element()
-                        });
-                        let rows: Vec<AnyElement> = rows
-                            .iter()
-                            .map(|row| self.render_row(row, None, palette, cx))
-                            .collect();
-                        label.into_iter().chain(rows)
-                    })
-                    .collect();
-                list = list.children(groups);
-            }
-        }
 
         div()
             .size_full()

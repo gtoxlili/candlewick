@@ -34,7 +34,6 @@ pub enum Topic {
     Settings,
     Locale,
     Portfolio,
-    Ths,
     Update,
     /// A quote or a feed's status changed: windows listing prices redraw.
     Quotes,

@@ -1,12 +1,12 @@
 # 行情数据源：接入说明与调研记录
 
-币安和长桥调研于 2026-09-26，Bybit、OKX 和各家的账户接口于 2026-10-01，DEX Screener 和 GeckoTerminal 于 2026-10-11，同花顺于 2026-10-28。结论会随时间变化，接入前请在目标网络（大陆直连或代理）下实测一次。
+币安和长桥调研于 2026-09-26，Bybit、OKX 和各家的账户接口于 2026-10-01，DEX Screener 和 GeckoTerminal 于 2026-10-11，同花顺官方 CLI 与反向币对实测于 2026-12-19。结论会随时间变化，接入前请在目标网络（大陆直连或代理）下实测一次。
 
 ## 怎么接入一个新数据源
 
 所有取数都在 Rust 端，窗口调用 `src/api.rs` 的函数拿数据。
 
-加密货币交易所同一时间只用一家：设置里的 `Settings.exchange` 选定，自选只保留这家的币对（`Settings::validated` 会移除别家的，换交易所就是这样清掉旧币对的），搜索搜这家、长桥、同花顺和 DEX Screener。
+加密货币交易所同一时间只用一家：设置里的 `Settings.exchange` 选定，自选只保留这家的币对（`Settings::validated` 会移除别家的，换交易所就是这样清掉旧币对的），搜索包括这家、长桥、已启用的同花顺、DEX Screener 和东方财富。
 
 ### 加一家加密货币交易所
 
@@ -45,12 +45,12 @@
 - `history`：数据源每页上限比请求的 `limit` 小时就返回能给的（OKX 一页 300 根）；只有返回空才表示没有更早的了，窗口据此停止往前翻。
 - `ChartSpec.day_offset`：日线开盘时刻相对 UTC 的秒数，用于日期标签。
 - `ChartSpec.book_steps`：盘口可选的合并档位，从细到粗；`LiveEvent::Book.books` 按同样顺序各给一份合并好的盘口。留空表示不合并，`books` 只放一份原样的盘口。
-- `ChartSpec.book` 为 false 表示这个数据源没有盘口（链上池子），行情图侧栏只放成交，AI 接口的 `/v1/market` 也不等盘口；`ChartSpec.onchain` 为 true 表示统计是池子的：`Stats.volume` 为空（只有美元成交额），`Stats.onchain` 带流动性、市值、FDV 和 24 小时买卖笔数。`Stats.high` / `low` / `volume` / `change` / `change_pct` 都是 `Option`，数据源给不出的填 `None`，价格仍可展示，未知涨跌不显示胶囊。
+- `ChartSpec.book` 为 false 表示这个数据源没有盘口，是否有逐笔成交由 `ChartSpec.trades` 单独声明。AI 接口的 `/v1/market` 也不等盘口；`ChartSpec.onchain` 为 true 表示统计是池子的：`Stats.volume` 为空（只有美元成交额），`Stats.onchain` 带流动性、市值、FDV 和 24 小时买卖笔数。`Stats.high` / `low` / `volume` / `change` / `change_pct` 都是 `Option`，数据源给不出的填 `None`，价格仍可展示，未知涨跌不显示胶囊。
 - `LiveEvent::Tick`：没有成交记录的价格（轮询到的报价），只推动正在形成的 K 线，不进成交列表。
 - `ChartSpec.volume_unit` 是成交数量的单位（池子是代币符号），与 `Stats.volume` 是否有值无关。
 - 本地盘口的价格存成 10^-18 为单位的 `u128` 整数（Bybit 的 tick 细到 10^-13，币安 BTC/IDR 价格到 15 亿），同一价格总能落到同一档；转回 `f64` 时与直接解析原字符串的结果一致。
 - `Trade.id` 必须随时间递增、对同一笔成交稳定（查询和推送会各来一次，行情图按 id 去重），而且小于 2^53，否则按 JSON 读到的数字会把相邻的 id 并成一个。
-- 需要账户的数据源：凭证放在 `credentials.rs` 管理的 `credentials.json`（0600），缺凭证时用 `Status::NoCredentials` 提示，不要重试空转。
+- 需要账户的数据源：同花顺委托官方 CLI 管理授权，其余凭证放在 `credentials.rs` 管理的 `credentials.json`（0600），缺凭证时用 `Status::NoCredentials` 提示，不要重试空转。
 - `Quote.open` 是涨跌幅的参考价：币是 24 小时前的价格，股票是最近一次收盘价；`Quote.session` 标注盘前、盘后、夜盘。
 - 菜单栏每秒最多重绘一次：OKX 每个币对每秒最多推 10 次，币安是每秒一批。
 - 返回 429 的数据源：`http::get_json` 把它映射成 `http::Error::Throttled(Retry-After)`，调用方自己决定退避。GeckoTerminal 的客户端据此关一道闸（见下文）。
@@ -59,10 +59,16 @@
 
 三家交易所都是公开行情，不需要账号。菜单栏一条 WS 订阅所有自选币对的 ticker；行情图一条 WS 订阅成交、盘口和 ticker。涨跌幅都相对 24 小时前的价格，日线都从 UTC 0 点开始。
 
+### 反向币对（`src/market/crypto/inverse.rs`）
+
+完整输入 `BTC/ETH`、`BTC-ETH`、`BTC_ETH` 或 `BTCETH` 时优先使用交易所直接挂牌的市场。若仅有 ETH/BTC，返回同一交易所的反向视图，例如 `binance:~BTC-ETH`。前缀 `~` 表示按显示方向写出的反向报价，身份与原生币对分开。单独搜索 BTC、ETH 仍优先显示 USDT 计价的现货。目录下载失败时三家交易所均可手动使用这两组 USDT 币对及 BTC/ETH。
+
+自选、登记持仓与提醒共用原生交易对的一次订阅。图表历史、逐笔、盘口和跳转链接也使用原生市场。现价和 24 小时参考价分别取倒数再求涨跌幅，K 线高低互换后取倒数。成交方向、盘口买卖侧对调，原数量乘原价换成新基础币数量，24 小时成交量和成交额互换。反向价格没有等距最小变动单位，盘口按原始档位换算，显示精度随价格量级变化。
+
 ### 币安
 
 - REST：`api.binance.com`，备用 `data-api.binance.vision`；WS：`stream.binance.com`，备用 `data-stream.binance.vision`。服务器每 20 秒发一次 ping，tungstenite 自动回 pong。
-- 订阅写在 URL 里（`/stream?streams=…`）。菜单栏用 `<symbol>@miniTicker`；行情图用 `@aggTrade`、`@depth`（增量，每秒一次）、`@ticker`，连上后用 REST 补一次 24hr 统计。
+- 订阅写在 URL 里（`/stream?streams=…`）。菜单栏用 `<symbol>@miniTicker`，连接 1.5 秒后仍未收到推送的币对用 `/api/v3/ticker/24hr` 每 20 个一批补一次快照，期间已收到推送的跳过。行情图用 `@aggTrade`、`@depth`（增量，每秒一次）、`@ticker`，连上后用 REST 补一次 24hr 统计。
 - 盘口按币安的 "How to manage a local order book correctly" 在本地维护：`/api/v3/depth?limit=5000`（权重 250）做快照，增量按 `U`/`u` 衔接，断档后退避重拉。快照之外的价位只有变动时才知道，所以合并时每边只算到快照覆盖的范围，价格走到快照边缘也重拉。合并档位是 tick 的 1、10、100、1000 倍（三家相同）。
 - K 线一页 1000 根，周期 1 秒到 1 天；交易对列表来自 `exchangeInfo`（数 MB），只在搜索时下载，最后一个工作区关闭即释放（三家相同）。
 
@@ -128,58 +134,26 @@ WS 帧（大端）：首字节低 4 位为类型（1 请求、2 响应、3 推�
 - 实测一个大陆账户的权限：美股 LV1（纳斯达克实时成交和最优一档，含夜盘，仅限 OpenAPI）、港股 LV2（十档，限大陆）、A 股 LV1（五档，限大陆）。默认的港股基础行情（BMP）延迟 15 分钟、没有推送。
 - 条款：行情仅限个人非商业用途、不得转发。应用只作为用户自带凭证的客户端。
 
-### 同花顺金融数据 API（`src/market/ths/`）
+### 同花顺官方 CLI（`src/market/ths/`）
 
-只有 A 股一个市场：股票（沪、深、北）、指数（交易所的指数，以及同花顺自己的概念、行业板块）、ETF 和 LOF。不需要证券账户，用同花顺账号登录 `fuyao.aicubes.cn` 就能签发 Key，所以没有长桥账户也能看 A 股。用一把真实的 Key 实测过。
+`ths` 与长桥共存，`ths:600519.SH` 和 `longbridge:600519.SH` 的行情、图表和提醒相互独立。支持沪深北 A 股、交易所指数、同花顺板块、ETF 和场内 LOF。自选由 Candlewick 管理，官方 CLI 的公开命令没有账号自选及分组读取能力。
 
-和长桥并存：两家的 A 股代码写法相同（`600519.SH`），品种 id 靠来源区分（`longbridge:600519.SH`、`ths:600519.SH`）。搜索两家都搜，同一个代码同时出现时，设置页在这几行后面标出来源；没有「A 股用哪家」的开关。长桥逐笔推送，有分钟 K 和盘口；同花顺只有快照和日 K，但不要账户，能按中文名搜，有同花顺板块和北交所。
+#### 连接与授权
 
-接入点与约定：
+同花顺是可选数据源。使用者按[官方指南](https://fuyao.aicubes.cn/docs/developer-tools/cli/)安装 hithink-finance（实测 0.2.11）。使用 Node.js 22.x（至少 22.13）或 24 及以上版本，执行 `npm install -g --ignore-scripts @hithink-tech/hithink-finance-cli`。`--ignore-scripts` 跳过 CLI 的 Agent Skills 自动安装。Candlewick 的构建、打包和其他数据源均不依赖 Node.js 或 npm。
 
-- `https://fuyao.aicubes.cn`，请求头 `X-api-key`。响应信封 `{code, message, request_id, data}`，`code == 0` 为成功，业务错误也是 HTTP 200。Key 错误或已吊销实测返回 2003（文档写的是 2001）；3001 标的不存在，3002 暂无数据，3004 这类标的不支持该能力，4001 或 HTTP 429 为限流。
-- 文档里标着「同花顺AI客户端专用」的能力（高频动向、主力资金等）对外返回 2004。个股的分时、分钟 K、逐笔成交和盘口都没有对外开放。
-- 限频：文档说不限累计次数，按负载动态限流；实测连发 25 次没有被拒。
-- 连续请求会落到不同的服务器：`data.timestamp` 前后跳几秒，成交量偶尔比上一次少一点。
+在「设置 → 行情数据 → 同花顺」点「连接」。程序按需从 PATH 的绝对路径查找已安装的 CLI。macOS 还检查 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 和 `~/.npm-global/bin`。Windows 还检查用户的 npm 目录和 Program Files 下的 nodejs 目录，直接用 node.exe 执行 npm 包入口，避免将参数交给命令解释器。找不到时可在设置页打开安装指南，安装后重试。
 
-按品种分接口。品种类型来自搜索结果的 `asset_type`，在进程里缓存（`api::kind`）；自选里只存代码，重启后第一次用到时按代码搜一次。
+设置中的「连接」先读 `auth status`。未登录时由 `auth login --method oauth` 打开浏览器授权，CLI 已选择的 API Key 也可以复用。用上证指数快照验证远端访问后才保存 `settings.json` 中的 `thsEnabled`。取消或关闭设置会停止等待。Candlewick 不读取 CLI 的凭证文件，断开时仅停用本应用的访问。CLI 用户登录独立于 `CANDLEWICK_CONFIG_DIR`。凭证失效时在设置中断开再连接。
 
-| 类型 | 报价 | 日 K |
-|---|---|---|
-| 股票 `a-share` | `/api/a-share/prices/snapshot?thscodes=a,b`，一次多个，混进别的类型会被静默略去 | `/api/a-share/prices/historical`，`adjust=forward`，一次最多跨 10 年，能翻到上市之初 |
-| 指数 `a-share-index` | `/api/a-share-index/prices/snapshot?thscodes=`，一次多个，一个指数都没有时返回 3001；`.CSI` 后缀的中证指数报 1002，所以不收 | `/api/a-share-index/prices/historical`，只有近 5 年 |
-| ETF `fund-etf` | `/api/fund/market/snapshot?thscode=`，一次一个 | `/api/fund/market/historical`，前复权，只有近 5 年 |
-| LOF `fund-lof` | 同 ETF | 没有（3004），行情图显示「暂无 K 线数据」 |
+`cli.rs` 直接传入参数，行情指定 `--source remote`，由官方 CLI 管理查询进程和 HTTP 连接复用。使用 `--format ndjson`，校验退出码、`ok` 和 `data`。未连接的 `auth status` 可以返回退出码 3 且 `ok=true`。失败只处理 stderr 的结构化错误，不记录授权地址或原始输出。行情超时 15 秒，授权超时 5 分钟。遇到短期限流退避，日额度耗尽后暂停自动取数到上海次日零点。
 
-- 快照字段：`last_price`、`prev_price`（昨收）、`open_price`、`high_price`、`low_price`、`volume`（股；基金是份，指数是成分股合计的股数）、`turnover`（元）。指数的 `ticker` 是同花顺的内部码（上证指数是 `1A0001`），只用 `thscode`。
-- 「近 5 年」是硬边界：起点早于 5 年前的请求整段返回空，哪怕终点在 5 年之内。所以请求的起点钳在边界内（`Kind::reach`），翻页越过边界就不再发请求。
-- 同花顺的前复权是减去分红，越早价格越低，茅台 2005 年的前复权开盘价是 -310。价格不为正的日 K 丢掉，翻页翻到那里就停。
-- 周 K 由日 K 在本地合成，周一 0 点（北京时间）开盘。接口其实接受文档没写的 `interval=1w`、`1mo`（只限股票），但时间戳落在该周、该月最后一个交易日上，形成中的那根每天换一次时间，所以没用。
-- 搜索 `/api/meta/tickers/search?q=&asset_type=a-share,a-share-index,fund-etf,fund-lof&limit=8`：代码、完整代码、中文名的子串都能搜到，拼音不行；名字只有中文。输入 `sh600519` 时先改写成 `600519.SH`。
-- 交易日历 `/api/a-share/calendar/trading-days`：一年前到今天的交易日，今天在列表里就是交易日。
+#### 行情与搜索
 
-轮询（`session.rs`）：
-
-- 交易时段 9:15–11:30、13:00–15:00（各多留 5 分钟等收盘价落定），菜单栏和行情图各自每 3 秒读一次快照：沪深交易所的 L1 快照每 3 秒发布一次，读得再快也是同一份。
-- 休市时读一次收盘价，然后歇到下一个时段开始，最多睡 10 分钟就看一次钟（机器睡过了开盘，醒来后很快能接上）。周末不发请求；工作日先查一次交易日历，节假日整天不读行情（再隔一小时问一次日历，以防日历当天还没更新）。日历读不到时按工作日处理。
-- 行情图没有盘口和逐笔成交。两次快照之间成交量的增量记作一笔成交，价格取新快照的最新价，方向按价格涨跌判断（价格不变就沿用上一笔），和 L1 行情软件里的「分笔成交」一样；价格变了而成交量没变（集合竞价）只推动 K 线。成交量比上一次少一半以上视为新的一天；少得不多是落后的服务器给的旧数据，整份跳过。
-- `recent_trades` 返回空：同花顺不保存成交，打开行情图后成交从第一笔增量开始出现。
-
-条款：文档站没有单独的使用条款页；Key 与同花顺账号绑定，签发数量有上限。应用只作为用户自带 Key 的客户端。
-
-#### 账号自选（`account.rs`、`thsdk.rs`）
-
-在「设置 → 行情数据」的同花顺一栏扫码登录同花顺账号后，用户在同花顺里的自选和自建分组出现在下拉菜单的「同花顺自选」二级菜单里，也出现在工作区边栏里：先是「我的自选」各行，再是每个分组一个子菜单，都带报价，点一行打开它的行情图。只读，从不写回。报价走上面的数据 API，所以要先填 Key。
-
-同花顺的网页登录走不通：登录页对 curl 返回 401 和一段反爬脚本（chameleon），被 DevTools 控制的 Chrome 被拒（「Nginx forbidden」），普通浏览器能打开页面但登录不进去（2026-10-28）。所以用 thsdk 的运行组件，它走同花顺客户端自己的登录和自选同步协议。
-
-- 运行组件：PyPI 上 thsdk 包（MIT）里的闭源库 `hq.dylib` / `hq.dll`（Go 编译，各约 11 MB，压缩后约 4 MB），接口是 `CallAlloc(json) -> json` 加 `FreeResult`：请求 `{method, params?, timeout_ms?}`，回答 `{ok, data?, error?: {code, message, retry_after_ms?}}`。两次调用至少间隔 50 ms，太快会回 `rate_limited` 和要等的毫秒数。构建时 `build.rs` 按哈希下载 thsdk 2.0.2，取出目标平台的库和许可证放到 `thsdk/`；应用从 `Contents/Frameworks` 加载它，Windows 上从 exe 旁边加载。`build.rs` 在编译前取它，所以连 `cargo check` 都会下载。
-- 隔离：库只在辅助进程里加载，也就是这个可执行文件带 `--thsdk-helper <库路径>` 启动，`main` 一开头就转去服务它，不碰窗口、菜单栏和单实例。两边按行交换上面的 JSON；每次同步或扫码起一个，用完关掉 stdin 它就退出。闭源代码因此读不到主进程内存里的交易所 Key，它的 Go 运行时（线程、内存、信号处理）不常驻，崩了也只是辅助进程。同一会话目录同时只开一个。
-- 会话：存在配置目录的 `thsdk/account.session`（目录 0700），是运行组件自己的格式（Go gob，里面有它模拟的客户端标识）。`credentials.json` 只记 `thsSignedIn`。约一个月有效；过期后 `auth` 回 `session_unavailable`（读自选回 `not_authenticated`），菜单和设置页提示重新登录，不再重试。退出登录调 `logout` 并删掉文件。
-- 扫码：`auth_qrcode {session_dir, timeout_seconds, poll_interval_ms}` 返回 `{state: created, image_url, scan_url}`，之后不带参数每秒问一次（`waiting`…），`authenticated` 即成；放弃时传 `{cancel: true}`。`image_url`（`upass.10jqka.com.cn/scan/creatImg?qrid=…`）是一张 252×252 的 PNG，普通请求就能取到，转成 data URL 显示在设置页；三分钟没扫或关掉设置窗口就作废。
-- 读取：先 `auth {session_dir}` 恢复会话，再 `get_account_watchlist`（「我的自选」，`securities: [{code, market}]`）和 `get_account_watchlist_groups`（`{group_order, groups: {id: {name, securities}}}`，`group_order` 里 id 会重复）。市场是同花顺客户端的写法：`USHA`、`USZA` 是沪深 A 股，`USHJ`、`USZJ` 是沪深基金。每 10 分钟读一次，失败后按 1、2、4、8 分钟重试。
-- 对应到数据 API 的代码：自选里是同花顺自己的代码（上证指数是 `1A0001`）。代码表 `/api/meta/tickers/list?asset_type=…&limit=10000` 一次给全（约 9,100 条，1.9 MB），它的 `ticker` 就是同花顺的代码，全表不重复，按它对上；市场以 `USH`、`USZ` 开头时先按 `代码.SH`、`代码.SZ` 找，以防写的是交易所代码。只有出现没见过的条目时才下载代码表，用完即放；港股、美股、期货等对不上的只计数。实测一个账号的 7 项自选和 11 个分组 60 多项全部对上。
-- 报价：这些代码交给菜单栏的报价轮询（`quotes.rs`），交易时段每 30 秒一轮，打开下拉菜单时立即一轮，休市时只在收盘后读一次。股票和指数每 50 个一批。
-- 行情图能打开任何品种：工作区把整个 `Instrument` 交给行情图，不要求它在自选、登记持仓或同花顺自选里。
+- `symbol list` 按 `a-share,a-share-index,fund-etf,fund-lof` 分页读取目录，每页最多 10,000 条。按上海日期缓存，搜索和自选恢复共用。按完整代码、六位代码和当日简称匹配，支持 `sh600519`。除权日简称带 XD 等前缀时可能截断，用代码可准确定位。以 `thscode` 为准，例如上证指数是 `000001.SH`，它的内部 `ticker` 是 `1A0001`。目录里的 `.CSI` 代码无法查询快照，不作为搜索结果。
+- `quotes.rs` 将自选、持仓、提醒、独立图表和 AI 请求的代码合并去重。股票使用 `market snapshot --thscodes`，指数和板块使用 `index snapshot --thscodes`。ETF 和 LOF 共用 `fund snapshot --thscode`，每批最多 100 个。只接收请求内的代码。参考价取昨收，开盘前无最新价时沿用昨收。缺失的昨收、成交量、成交额保留未知。时间取批次中最新的上游时间 `data.timestamp`，与本机接收时间分开。
+- `market calendar` 决定交易日。上海时间 09:15–11:35、13:00–15:05 每轮结束后等 3 秒，其他时间取一次收盘快照后休眠。暂停、关闭图表或修改订阅都会通知取数任务。没有真实盘口或逐笔数据，图表只接收价格与统计。
+- `market history` 取前复权日线，`index history` 和 `fund history` 取指数与 ETF 日线。以 `--start-ms` 和 `--end-ms` 给出闭区间，向上层提供排他的秒级翻页游标。个股每次至多十年，指数和 ETF 取近五年。剔除非正价格，按上海周一聚合周线。LOF 没有历史 K 线。
 
 ## 持仓（交易所 API Key）
 
@@ -260,7 +234,7 @@ GeckoTerminal 的数据和 CoinGecko API 的 `/onchain/*` 是同一份：路径�
 
 ## 候选数据源（未接入）
 
-结论先说：A 股有了同花顺（见上文：官方接口、免费的 Key，但只有快照和日 K）；美股和港股仍然没有一个数据源能同时做到免费、实时、条款允许、大陆可直连。下面的非官方接口都在网页抓取的灰色地带，放进公开仓库有条款风险，而且随时可能被封。
+结论先说：A 股有了同花顺（见上文：官方 CLI，有快照和日 K）；美股和港股仍然没有一个数据源能同时做到免费、实时、条款允许、大陆可直连。下面的非官方接口都在网页抓取的灰色地带，放进公开仓库有条款风险，而且随时可能被封。
 
 ### A 股（非官方，均无需 key，只能 REST 轮询）
 

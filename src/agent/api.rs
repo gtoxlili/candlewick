@@ -133,7 +133,7 @@ struct Index {
     /// Exchanges whose holdings `/v1/portfolio` reads.
     holdings: Vec<ProviderId>,
     manual_holdings: bool,
-    /// Stock sources whose credentials are set.
+    /// Stock sources enabled by the user.
     stocks: Vec<ProviderId>,
     /// History intervals in seconds, by source; instrument-specific capabilities are in /market.
     intervals: BTreeMap<ProviderId, Vec<u32>>,
@@ -141,12 +141,15 @@ struct Index {
 
 async fn index(State(api): State<Api>) -> Json<Index> {
     let shared = api.app.shared();
-    let exchange = shared.model().settings.exchange;
+    let (exchange, ths_enabled) = {
+        let model = shared.model();
+        (model.settings.exchange, model.settings.ths_enabled)
+    };
     let (holdings, stocks) = {
         let credentials = shared.credentials();
         let stocks = [
             (ProviderId::Longbridge, credentials.longbridge.is_some()),
-            (ProviderId::Ths, credentials.ths.is_some()),
+            (ProviderId::Ths, ths_enabled),
         ];
         let stocks = stocks.into_iter().filter_map(|(source, set)| set.then_some(source)).collect();
         (credentials.exchanges.keys().copied().collect(), stocks)

@@ -39,11 +39,6 @@ use crate::{market::ProviderId, model::Shared};
 
 /// Runs the app until it quits.
 pub fn run() {
-    // Started as thsdk's helper: serve it, and nothing else of the app.
-    if let Some(code) = market::ths::serve_if_asked() {
-        std::process::exit(code);
-    }
-
     #[cfg(debug_assertions)]
     init_debug_logger();
 
@@ -73,6 +68,7 @@ pub fn run() {
         let credentials_path = config_dir.join("credentials.json");
         let settings = model::load(&settings_path);
         i18n::set(settings.language.locale());
+        market::ths::configure(settings.ths_enabled);
         let (shared, control) = Shared::new(
             settings,
             settings_path,
@@ -107,7 +103,6 @@ pub fn run() {
         }
         market::watch_accounts(&handle, &control);
         handle.spawn(currency::watch(handle.clone(), control.clone()));
-        handle.spawn(market::ths::sync_watchlist(handle.clone(), control.clone()));
         update::start(&handle);
 
         let marker = config_dir.join("login-item-registered");

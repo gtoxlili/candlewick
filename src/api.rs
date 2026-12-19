@@ -8,7 +8,7 @@ use crate::{
     agent::{self, AgentStatus},
     alerts::{self, Alert, Error as AlertError},
     bar,
-    credentials::{self, ApiKey, CoinGeckoKey, LongbridgeKeys, ThsKey},
+    credentials::{self, ApiKey, CoinGeckoKey, LongbridgeKeys},
     i18n::{self, Locale},
     market::{
         self, Candle, ChartSpec, LiveEvent, ProviderId, Search, Trade, dexscreener, longbridge, ths,
@@ -59,6 +59,9 @@ pub fn save_settings(app: &App, settings: Settings) -> CmdResult<Settings> {
         model::save(&shared.settings_path, &settings)?;
         Ok(std::mem::replace(&mut model.settings, settings.clone()))
     })?;
+    if settings.ths_enabled != before.ths_enabled {
+        ths::configure(settings.ths_enabled);
+    }
     if settings.agent_access != before.agent_access {
         agent::sync(app);
     }
@@ -168,61 +171,14 @@ pub async fn check_longbridge() -> CmdResult<longbridge::Account> {
     Ok(longbridge::account().await?)
 }
 
-/// Tonghuashun as the settings window shows it: the key, the account whose
-/// watchlist the dropdown shows, and a QR sign-in under way.
-pub struct ThsView {
-    /// The key's ends, enough to recognize it; the key never leaves.
-    pub key: Option<String>,
-    pub account: Option<ths::AccountView>,
-    pub sign_in: Option<ths::SignIn>,
+pub fn ths_problem() -> Option<&'static str> {
+    ths::problem()
 }
 
-pub fn get_ths(app: &App) -> ThsView {
-    let shared = app.shared();
-    let credentials = shared.credentials().clone();
-    let model = shared.model();
-    ThsView {
-        key: credentials.ths.as_ref().map(|k| masked(&k.key)),
-        account: credentials.ths_signed_in.then(|| ths::account_view(model.synced.as_ref())),
-        sign_in: ths::sign_in_view(),
-    }
-}
-
-/// Starts a QR sign-in; its code and how it ends arrive as `ths` events.
-pub fn ths_sign_in(app: &App) {
-    ths::sign_in(app);
-}
-
-pub fn ths_sign_in_cancel(app: &App) {
-    ths::cancel_sign_in();
-    app.notify(Topic::Ths);
-}
-
-pub fn ths_sign_out(app: &App) -> ThsView {
-    ths::sign_out(app);
-    get_ths(app)
-}
-
-/// Saves (or with `None`, removes) the Tonghuashun key, once Tonghuashun
-/// takes it.
-pub async fn set_ths(app: &App, key: Option<String>) -> CmdResult<ThsView> {
-    let key = key
-        .map(|key| key.chars().filter(|c| !c.is_whitespace()).collect::<String>())
-        .filter(|key| !key.is_empty());
-    if let Some(key) = &key {
-        ths::check(key).await?;
-    }
-    let shared = app.shared();
-    {
-        let mut stored = shared.credentials();
-        stored.ths = key.clone().map(|key| ThsKey { key });
-        credentials::save(&shared.credentials_path, &stored)?;
-        let credentials = stored.clone();
-        shared.control.send_modify(|control| control.credentials = credentials);
-    }
-    ths::configure(key.clone());
-    bar::request_render(app);
-    Ok(get_ths(app))
+/// Reuse the current CLI login or request browser authorization. Only an
+/// explicit action in Settings may open the browser.
+pub async fn connect_ths() -> CmdResult<()> {
+    Ok(ths::connect().await?)
 }
 
 /// The CoinGecko key as the settings window shows it.
@@ -475,7 +431,7 @@ fn masked(key: &str) -> String {
 }
 
 /// The instrument an id names, when the watchlist, a registered holding or
-/// the synced Tonghuashun watchlist uses it.
+/// a price alert uses it.
 pub fn known_instrument(app: &App, id: &str) -> Option<Instrument> {
     app.shared().model().instrument(id).cloned()
 }

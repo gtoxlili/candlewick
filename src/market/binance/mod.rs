@@ -93,6 +93,23 @@ impl Exchange for Binance {
         Ok(trades.iter().map(RawTrade::trade).collect())
     }
 
+    async fn initial_quotes(symbols: &[&str]) -> Vec<Tick<'static>> {
+        // Up to 20 symbols cost the same request weight as a single one.
+        let mut ticks = Vec::new();
+        for group in symbols.chunks(20) {
+            let encoded = net::percent_encode(&serde_json::to_string(group).expect("symbols"));
+            let path =
+                format!("/api/v3/ticker/24hr?symbols={encoded}&type=MINI&symbolStatus=TRADING");
+            let Ok(rows) = get::<Vec<RestTicker>>(&path).await else { break };
+            ticks.extend(rows.into_iter().map(|row| Tick {
+                symbol: Cow::Owned(row.symbol),
+                last: crypto::num(&row.last_price),
+                open: crypto::num(&row.open_price),
+            }));
+        }
+        ticks
+    }
+
     /// `/stream?streams=btcusdt@miniTicker/ethusdt@miniTicker`
     fn quotes_path(symbols: &[String]) -> String {
         let streams: Vec<String> = symbols
@@ -245,6 +262,7 @@ impl RawTrade {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RestTicker {
+    symbol: String,
     last_price: String,
     open_price: String,
     high_price: String,

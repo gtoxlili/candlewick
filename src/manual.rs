@@ -425,9 +425,9 @@ mod tests {
         );
         let mut model = shared.model();
         let path = dir.path().join("manual-holdings.json");
-        model.manual.create(&path, input(ProviderId::Bybit, "BTCETH", "BTC", "ETH", 2.)).unwrap();
-        assert_eq!(model.symbols()[&ProviderId::Bybit], ["BTCETH", "ETHUSDT"]);
-        for (id, last, open) in [("bybit:BTCETH", 30., 29.), ("bybit:ETHUSDT", 10., 9.)] {
+        model.manual.create(&path, input(ProviderId::Bybit, "~BTC-ETH", "BTC", "ETH", 2.)).unwrap();
+        assert_eq!(model.symbols()[&ProviderId::Bybit], ["ETHUSDT", "~BTC-ETH"]);
+        for (id, last, open) in [("bybit:~BTC-ETH", 30., 29.), ("bybit:ETHUSDT", 10., 9.)] {
             crate::market::record_quote(
                 &mut model,
                 id.into(),

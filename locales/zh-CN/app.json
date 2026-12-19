@@ -1,5 +1,6 @@
 {
   "common": {
+    "inversePair": "%{pair} 的倒数",
     "provider": {
       "binance": "币安",
       "bybit": "Bybit",
@@ -40,10 +41,6 @@
     "update": "更新到 %{version} 并重新启动",
     "settings": "设置…",
     "quit": "退出 Candlewick",
-    "thsWatchlist": "同花顺自选",
-    "thsSignedOut": "登录已过期 · 在设置中重新登录",
-    "thsReadFailed": "读取失败：%{error}",
-    "thsSkipped": "另有 %{count} 项无行情",
     "search": "搜索行情…"
   },
   "alerts": {
@@ -68,7 +65,7 @@
     "paused": "已暂停",
     "connecting": "正在连接%{source}…",
     "retrying": "%{source}连接失败 · %{seconds} 秒后重试",
-    "noCredentials": "未填写%{source}凭证"
+    "noCredentials": "请在设置中连接%{source}"
   },
   "window": {
     "settings": "Candlewick 设置",
@@ -139,8 +136,9 @@
     "rateLimited": "%{source}限流中 · %{seconds} 秒后重试",
     "coingeckoKey": "CoinGecko 不认识这个 API Key",
     "coingeckoKeyMissing": "还没有保存 CoinGecko API Key",
-    "thsKey": "同花顺不接受这个 API Key",
-    "thsdkMissing": "这个 Candlewick 副本缺少同花顺账号组件",
+    "thsCli": "无法启动 hithink-finance。请按安装指南检查 CLI 和 Node.js。",
+    "thsLogin": "请在行情数据设置中重新连接同花顺。",
+    "thsDailyLimit": "同花顺今日额度已用完，明天自动恢复。",
     "noQuote": "%{source}没有这只股票的报价",
     "unknownSymbol": "%{source}查不到 %{symbol}",
     "sourceBadData": "%{source}返回的数据格式有误",

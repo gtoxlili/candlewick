@@ -1873,8 +1873,17 @@ fn palette_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyW
     let workspace = windows.iter().find(|(kind, _)| *kind == "chart").unwrap().1;
     // A still frame shows the dialog where its entrance ends.
     cx.update(|cx| cx.set_reduce_motion(true));
-    // The search panel, a window of its own; a query would ask the sources,
-    // so it shows the user's own entries.
+    // Show a saved inverse quote alongside the native markets without
+    // contacting any exchange from the headless renderer.
+    let inverse = crate::market::ProviderId::Binance.provider().bare("~BTC-ETH").unwrap();
+    {
+        let mut model = app.shared().model();
+        model.settings.watchlist.push(inverse.clone());
+        model.quotes.insert(
+            inverse.id(),
+            crate::model::Quote { last: 26.395, open: 25.69, ..Default::default() },
+        );
+    }
     let handle = app.clone();
     let search_options = |cx: &mut gpui_kit::App| {
         let mut options =
@@ -1926,6 +1935,17 @@ fn palette_sample(cx: &mut HeadlessAppContext, app: &App, windows: &[(&str, AnyW
             );
         }
         render_png(cx, search, &format!("search-{name}"));
+    }
+    let original = crate::i18n::current();
+    for (tag, locale) in [("zh-CN", crate::i18n::Locale::ZhCn), ("ja", crate::i18n::Locale::Ja)] {
+        ui::settings::samples::locale(cx, app, locale);
+        ui::settings::samples::themes(cx, app, search, &format!("search-{tag}"), &render_png);
+    }
+    ui::settings::samples::locale(cx, app, original);
+    {
+        let mut model = app.shared().model();
+        assert_eq!(model.settings.watchlist.pop(), Some(inverse.clone()));
+        model.quotes.remove(&inverse.id());
     }
     cx.update_window(bare_search, |_, window, _| window.remove_window()).unwrap();
     cx.update_window(search, |_, window, _| window.remove_window()).unwrap();

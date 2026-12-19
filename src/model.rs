@@ -168,6 +168,8 @@ pub struct Settings {
     /// The crypto exchange every pair comes from (one of
     /// [`ProviderId::EXCHANGES`]); the watchlist holds no other's.
     pub exchange: ProviderId,
+    /// Use the official CLI’s current Tonghuashun session.
+    pub ths_enabled: bool,
     pub watchlist: Vec<Instrument>,
     pub show_symbol: bool,
     pub show_change: bool,
@@ -188,6 +190,7 @@ impl Default for Settings {
         Self {
             currency: crate::currency::Currency::default(),
             exchange: ProviderId::Binance,
+            ths_enabled: false,
             watchlist: vec![
                 Instrument::preset("BTC", true),
                 Instrument::preset("ETH", false),
@@ -366,51 +369,6 @@ pub struct FeedControl {
     /// Goes up when someone is about to look at the holdings (the dropdown
     /// opened), so old ones refresh.
     pub holdings_wanted: u32,
-    /// The codes of the user's Tonghuashun watchlist the data API quotes,
-    /// sorted: their quotes are wanted too, less often than the watchlist's.
-    pub ths_synced: Vec<String>,
-    /// Goes up when the dropdown opens with that watchlist in it, so its
-    /// quotes refresh.
-    pub menu_opened: u32,
-}
-
-/// The user's Tonghuashun watchlist, as last read from their account.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Synced {
-    /// What the app can quote, in the account's order.
-    pub instruments: Vec<Instrument>,
-    /// The user's own groups, in their order; those with nothing quoted left
-    /// out.
-    pub groups: Vec<SyncedGroup>,
-    /// Entries nothing here quotes: Hong Kong and US stocks, futures, bonds.
-    pub skipped: usize,
-    /// Epoch milliseconds of the last good read; none before the first.
-    pub updated: Option<f64>,
-    pub status: SyncStatus,
-}
-
-impl Synced {
-    /// Every instrument, the watchlist's and the groups' (some in both).
-    pub fn all(&self) -> impl Iterator<Item = &Instrument> {
-        self.instruments.iter().chain(self.groups.iter().flat_map(|group| &group.instruments))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SyncedGroup {
-    pub name: String,
-    pub instruments: Vec<Instrument>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum SyncStatus {
-    #[default]
-    Reading,
-    Read,
-    /// The login ran out: only signing in again helps.
-    SignedOut,
-    /// The last read failed, and why; the instruments are the read before.
-    Failed(String),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -448,8 +406,6 @@ pub struct Model {
     pub(crate) alerts: crate::alerts::Store,
     /// Quotes recorded before the last resume cannot set an alert direction.
     pub(crate) alert_quotes_since: Option<std::time::Instant>,
-    /// The user's Tonghuashun watchlist, while signed in there.
-    pub synced: Option<Synced>,
 }
 
 impl Model {
@@ -485,7 +441,6 @@ impl Model {
             .instrument(id)
             .or_else(|| self.manual.instruments.get(id))
             .or_else(|| self.alerts.armed.get(id))
-            .or_else(|| self.synced.as_ref()?.all().find(|instrument| instrument.id() == id))
     }
 
     /// Whether the quote of `id` arrived before its feed last came back
@@ -554,21 +509,10 @@ impl Shared {
         model.quotes.retain(|id, _| kept.contains(id));
         let symbols = model.symbols();
         let manual_holdings = !model.manual.entries.is_empty();
-        let mut ths_synced: Vec<_> = model
-            .synced
-            .iter()
-            .flat_map(Synced::all)
-            .map(|instrument| instrument.symbol.clone())
-            .collect();
-        ths_synced.sort();
-        ths_synced.dedup();
         self.control.send_if_modified(|control| {
-            let changed = control.symbols != symbols
-                || control.manual_holdings != manual_holdings
-                || control.ths_synced != ths_synced;
+            let changed = control.symbols != symbols || control.manual_holdings != manual_holdings;
             control.symbols = symbols;
             control.manual_holdings = manual_holdings;
-            control.ths_synced = ths_synced;
             changed
         });
     }
@@ -610,7 +554,6 @@ impl Shared {
                 manual,
                 alerts,
                 alert_quotes_since: None,
-                synced: None,
             }),
             control,
             render_pending: AtomicBool::new(false),

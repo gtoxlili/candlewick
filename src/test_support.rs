@@ -40,14 +40,7 @@ pub fn run_native_checks() {
 fn verify_topics(app: &crate::app::App) {
     use crate::app::Topic;
 
-    let topics = [
-        Topic::Settings,
-        Topic::Locale,
-        Topic::Portfolio,
-        Topic::Ths,
-        Topic::Update,
-        Topic::Quotes,
-    ];
+    let topics = [Topic::Settings, Topic::Locale, Topic::Portfolio, Topic::Update, Topic::Quotes];
     for topic in topics {
         app.notify(topic);
         let mut receiver = app.subscribe(topic);

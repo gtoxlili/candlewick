@@ -14,7 +14,7 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{Exchange, KEEPALIVE};
+use super::{Exchange, KEEPALIVE, inverse};
 use crate::{
     market,
     model::{FeedControl, Quote, Status},
@@ -63,7 +63,8 @@ pub async fn run<E: Exchange>(app: App, mut control: watch::Receiver<FeedControl
         let server = (preferred + failures as usize) % E::SOCKETS.len();
         let (host, port) = E::SOCKETS[server];
         let started = Instant::now();
-        let path = E::quotes_path(symbols);
+        let routes = Routes::new::<E>(symbols);
+        let path = E::quotes_path(&routes.symbols);
         let connecting = net::connect(host, port, &path);
         let end = tokio::select! {
             result = timeout(CONNECT_TIMEOUT, connecting) => match result {
@@ -72,7 +73,7 @@ pub async fn run<E: Exchange>(app: App, mut control: watch::Receiver<FeedControl
                 Ok(Ok((socket, route))) => {
                     log::info!("streaming {} quotes from {host} ({route})", E::ID.key());
                     preferred = server;
-                    pump::<E>(&app, &mut control, &wanted, socket).await
+                    pump::<E>(&app, &mut control, &wanted, &routes, socket).await
                 }
             },
             changed = market::changed(&mut control, E::ID, &wanted) => match changed {
@@ -108,9 +109,10 @@ async fn pump<E: Exchange>(
     app: &App,
     control: &mut watch::Receiver<FeedControl>,
     wanted: &(Vec<String>, u8),
+    routes: &Routes,
     mut socket: net::Socket,
 ) -> End {
-    for frame in E::quotes_subscribe(&wanted.0) {
+    for frame in E::quotes_subscribe(&routes.symbols) {
         if let Err(e) = socket.send(Message::text(frame)).await {
             return End::Lost(e.to_string());
         }
@@ -120,7 +122,9 @@ async fn pump<E: Exchange>(
     keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let silence = sleep(SILENCE_LIMIT);
     let flush = sleep(Duration::ZERO);
-    tokio::pin!(silence, flush);
+    let initial = fill_missing::<E>(app, routes);
+    let mut starting = true;
+    tokio::pin!(silence, flush, initial);
     let mut dirty = false;
     let mut redrawn: Option<Instant> = None;
 
@@ -129,11 +133,12 @@ async fn pump<E: Exchange>(
             changed = market::changed(control, E::ID, wanted) => {
                 return if changed.is_ok() { End::Reconfigure } else { End::Shutdown };
             }
+            () = &mut initial, if starting => starting = false,
             message = socket.next() => {
                 silence.as_mut().reset(Instant::now() + SILENCE_LIMIT);
                 match message {
                     Some(Ok(Message::Text(text))) => {
-                        if apply::<E>(app, &text) && !dirty {
+                        if apply::<E>(app, routes, &text) && !dirty {
                             dirty = true;
                             let mut at = Instant::now() + COALESCE;
                             if let Some(redrawn) = redrawn {
@@ -169,17 +174,86 @@ async fn pump<E: Exchange>(
     }
 }
 
-/// Stores one frame's quote. Returns whether anything visible changed.
-fn apply<E: Exchange>(app: &App, text: &str) -> bool {
-    let Some(tick) = E::quote(text) else {
-        return false;
-    };
-    if !tick.last.is_finite() {
-        return false;
+/// Subscribe once per listed symbol even when both directions are watched.
+struct Routes {
+    symbols: Vec<String>,
+    targets: HashMap<String, Vec<(String, bool)>>,
+}
+
+impl Routes {
+    fn new<E: Exchange>(wanted: &[String]) -> Self {
+        let mut targets = HashMap::<_, Vec<_>>::new();
+        for symbol in wanted {
+            let pair = inverse::split(symbol);
+            let native =
+                pair.map_or_else(|| symbol.clone(), |(base, quote)| E::symbol(quote, base));
+            targets
+                .entry(native)
+                .or_default()
+                .push((market::instrument_id(E::ID, symbol), pair.is_some()));
+        }
+        let mut symbols: Vec<_> = targets.keys().cloned().collect();
+        symbols.sort();
+        Self { symbols, targets }
     }
-    let quote = Quote { last: tick.last, open: tick.open, session: None, ..Default::default() };
-    let id = market::instrument_id(E::ID, &tick.symbol);
-    market::record_live_quotes(app, E::ID, std::time::Instant::now(), [(id, quote, None)])
+
+    fn quotes(
+        &self,
+        tick: super::Tick<'_>,
+    ) -> impl Iterator<Item = (String, Quote, Option<f64>)> + '_ {
+        self.targets.get(tick.symbol.as_ref()).into_iter().flatten().filter_map(
+            move |(id, inverted)| {
+                let (last, open) = if *inverted {
+                    (inverse::reciprocal(tick.last)?, inverse::reciprocal(tick.open).unwrap_or(0.))
+                } else {
+                    (tick.last, tick.open)
+                };
+                Some((id.clone(), Quote { last, open, ..Default::default() }, None))
+            },
+        )
+    }
+}
+
+/// Give the first socket frames a chance. Check again after the REST call
+/// so a late response can never replace a live tick.
+async fn fill_missing<E: Exchange>(app: &App, routes: &Routes) {
+    sleep(Duration::from_millis(1500)).await;
+    let missing = |model: &crate::model::Model, id: &str| {
+        !model.quotes.contains_key(id) || model.quote_predates_feed(id, E::ID)
+    };
+    let symbols: Vec<_> = {
+        let model = app.shared().model();
+        routes
+            .symbols
+            .iter()
+            .filter(|symbol| routes.targets[*symbol].iter().any(|(id, _)| missing(&model, id)))
+            .map(String::as_str)
+            .collect()
+    };
+    if symbols.is_empty() {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let ticks = E::initial_quotes(&symbols).await;
+    if ticks.is_empty() {
+        return;
+    }
+    let quotes: Vec<_> = {
+        let model = app.shared().model();
+        ticks
+            .into_iter()
+            .flat_map(|tick| routes.quotes(tick))
+            .filter(|(id, _, _)| missing(&model, id))
+            .collect()
+    };
+    if market::record_live_quotes(app, E::ID, started, quotes) {
+        market::quotes_changed(app);
+    }
+}
+
+fn apply<E: Exchange>(app: &App, routes: &Routes, text: &str) -> bool {
+    let Some(tick) = E::quote(text) else { return false };
+    market::record_live_quotes(app, E::ID, std::time::Instant::now(), routes.quotes(tick))
 }
 
 /// How long [`snapshot`] waits for pairs to answer once subscribed; a pair
@@ -247,4 +321,19 @@ pub async fn snapshot<E: Exchange>(symbols: &[String]) -> Result<Snapshot, Strin
     }
     let _ = socket.close(None).await;
     Ok(Snapshot { prices, whole })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market::{crypto::Tick, okx::Okx};
+
+    #[test]
+    fn one_subscription_prices_both_watchlist_directions() {
+        let routes = Routes::new::<Okx>(&["ETH-BTC".into(), "~BTC-ETH".into()]);
+        assert_eq!(routes.symbols, ["ETH-BTC"]);
+        let tick = Tick { symbol: "ETH-BTC".into(), last: 0.04, open: 0.05 };
+        let quotes = routes.quotes(tick).map(|(id, q, _)| (id, q.last, q.open)).collect::<Vec<_>>();
+        assert_eq!(quotes, [("okx:ETH-BTC".into(), 0.04, 0.05), ("okx:~BTC-ETH".into(), 25., 20.)]);
+    }
 }

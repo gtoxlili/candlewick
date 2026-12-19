@@ -335,6 +335,9 @@ fn candidate_labels(item: &Instrument) -> (String, String) {
     }
     let (name, detail) = item.row_label();
     let detail = detail.trim();
+    if let Some(pair) = item.inverse_of() {
+        return (name, format!("{detail} · {}", t!("common.inversePair", pair = pair)));
+    }
     let market = if item.provider == ProviderId::Ths
         || item.symbol.ends_with(".SH")
         || item.symbol.ends_with(".SZ")

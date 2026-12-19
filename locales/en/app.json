@@ -1,5 +1,6 @@
 {
   "common": {
+    "inversePair": "Inverse of %{pair}",
     "provider": {
       "binance": "Binance",
       "bybit": "Bybit",
@@ -40,10 +41,6 @@
     "update": "Update to %{version} and Restart",
     "settings": "Settings…",
     "quit": "Quit Candlewick",
-    "thsWatchlist": "Tonghuashun Watchlist",
-    "thsSignedOut": "Signed out · sign in again in Settings",
-    "thsReadFailed": "Couldn't read it: %{error}",
-    "thsSkipped": "%{count} more not quoted here",
     "search": "Search Markets…"
   },
   "alerts": {
@@ -68,7 +65,7 @@
     "paused": "Paused",
     "connecting": "Connecting to %{source}…",
     "retrying": "Can't reach %{source} · retrying in %{seconds}s",
-    "noCredentials": "%{source} credentials not set"
+    "noCredentials": "Connect %{source} in Settings"
   },
   "window": {
     "settings": "Candlewick Settings",
@@ -139,8 +136,9 @@
     "rateLimited": "%{source} is rate limiting · retry in %{seconds}s",
     "coingeckoKey": "CoinGecko doesn't recognize this API key",
     "coingeckoKeyMissing": "No CoinGecko API key is saved",
-    "thsKey": "Tonghuashun doesn't accept this API key",
-    "thsdkMissing": "Tonghuashun account support is missing from this copy of Candlewick",
+    "thsCli": "Could not start hithink-finance. Check the CLI and Node.js using the setup guide.",
+    "thsLogin": "Reconnect Tonghuashun in Market data settings.",
+    "thsDailyLimit": "Tonghuashun’s daily quota is exhausted. Quotes resume tomorrow.",
     "noQuote": "%{source} has no quote for this stock",
     "unknownSymbol": "%{source} doesn't list %{symbol}",
     "sourceBadData": "Unexpected data from %{source}",

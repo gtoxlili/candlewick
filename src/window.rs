@@ -11,7 +11,7 @@ use gpui_kit::{
 
 use crate::{
     app::App,
-    market::{ProviderId, ths},
+    market::ProviderId,
     model::Instrument,
     platform,
     ui::{
@@ -76,7 +76,6 @@ pub(crate) fn init(app: &App, cx: &mut gpui_kit::App) {
         let settings = windows.settings.is_some_and(|window| window.window_id() == id);
         if settings {
             windows.settings = None;
-            ths::cancel_sign_in();
         }
         if windows.search.is_some_and(|window| window.window_id() == id) {
             windows.search = None;
@@ -152,8 +151,8 @@ pub fn search(app: &App) -> io::Result<()> {
     })
 }
 
-/// The bar names instruments by id: those of the watchlist, the registered
-/// holdings and the synced Tonghuashun watchlist.
+/// The bar names instruments by id: those of the watchlist, registered
+/// holdings and alerts.
 pub fn show_instrument(app: &App, id: &str) -> io::Result<()> {
     match crate::api::known_instrument(app, id) {
         Some(instrument) => show(app, Route::Instrument(instrument)),

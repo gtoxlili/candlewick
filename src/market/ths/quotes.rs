@@ -1,196 +1,258 @@
-//! Menu bar quotes: the watched codes' snapshots every [`POLL`] while
-//! Shanghai trades, one request per kind (funds one apiece), and those of
-//! the user's Tonghuashun watchlist, which only its submenu shows, every
-//! [`SYNCED_POLL`] and as the dropdown opens. Out of hours one round settles
-//! the closing prices and nothing is asked again until the next session;
-//! nothing at all while nobody can see the bar.
+//! The bar, holdings, alerts, charts and one-shot API reads share one round
+//! of CLI snapshots. A chart can request a symbol outside the watchlist.
 
-use std::{collections::BTreeMap, time::Duration};
-
-use crate::app::App;
-use tokio::{
-    sync::watch,
-    time::{Instant, sleep},
+use std::{
+    collections::BTreeMap,
+    sync::LazyLock,
+    time::{Duration, Instant},
 };
 
-use super::{ID, Kind, POLL, api, session};
+use tokio::{
+    sync::{mpsc::UnboundedSender, oneshot, watch},
+    time::sleep,
+};
+
+use super::{
+    ID, POLL,
+    api::{self, Snapshot},
+    cli, session,
+};
 use crate::{
-    market::{self, Error},
+    app::App,
+    market::{self, Error, FeedState, LiveEvent},
     model::{FeedControl, Quote, Status},
 };
 
-const MAX_BACKOFF_SECS: u64 = 60;
-const SYNCED_POLL: Duration = Duration::from_secs(30);
-
-/// What this provider's part of the control is: its codes, whether the
-/// machine is being looked at, and the key.
-#[derive(Clone, PartialEq)]
-struct Wanted {
-    symbols: Vec<String>,
-    /// The user's Tonghuashun watchlist, less what `symbols` has.
-    synced: Vec<String>,
-    /// Goes up as the dropdown opens.
-    menu: u32,
-    paused: u8,
-    key: Option<String>,
+#[derive(Clone, Copy, PartialEq)]
+enum Update {
+    Connecting,
+    Offline,
+    Quote(Snapshot),
 }
 
-impl Wanted {
-    fn of(control: &FeedControl) -> Self {
-        let (symbols, paused) = market::wanted(control, ID);
-        let synced = control.ths_synced.iter().filter(|s| !symbols.contains(s)).cloned().collect();
-        Self {
-            symbols,
-            synced,
-            menu: control.menu_opened,
-            paused,
-            key: control.credentials.ths.as_ref().map(|k| k.key.clone()),
+struct Channel {
+    readers: usize,
+    updates: watch::Sender<Update>,
+}
+
+type Channels = BTreeMap<String, Channel>;
+static CHARTS: LazyLock<watch::Sender<Channels>> =
+    LazyLock::new(|| watch::Sender::new(BTreeMap::new()));
+
+/// Register synchronously so cancellation (including task abort) always
+/// releases exactly one subscription. Only the first and last wake the feed.
+struct Subscription(String);
+
+impl Subscription {
+    fn open(symbol: String) -> (Self, watch::Receiver<Update>) {
+        let mut receiver = None;
+        CHARTS.send_if_modified(|channels| {
+            let channel = channels.entry(symbol.clone()).or_insert_with(|| Channel {
+                readers: 0,
+                updates: watch::Sender::new(Update::Connecting),
+            });
+            channel.readers += 1;
+            receiver = Some(channel.updates.subscribe());
+            channel.readers == 1
+        });
+        (Self(symbol), receiver.expect("subscribed"))
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        CHARTS.send_if_modified(|channels| {
+            let Some(channel) = channels.get_mut(&self.0) else { return false };
+            channel.readers -= 1;
+            if channel.readers != 0 {
+                return false;
+            }
+            channels.remove(&self.0);
+            true
+        });
+    }
+}
+
+pub async fn stream(
+    symbol: String,
+    mut stop: oneshot::Receiver<()>,
+    events: UnboundedSender<LiveEvent>,
+) {
+    let (_subscription, mut updates) = Subscription::open(symbol);
+    let mut state = None;
+    loop {
+        let update = *updates.borrow_and_update();
+        let next = match update {
+            Update::Connecting => FeedState::Connecting,
+            Update::Offline => FeedState::Offline,
+            Update::Quote(_) => FeedState::Live,
+        };
+        if state != Some(next) {
+            if events.send(LiveEvent::State { state: next }).is_err() {
+                return;
+            }
+            state = Some(next);
+        }
+        if let Update::Quote(snapshot) = update {
+            if let Some(time) = snapshot.time {
+                let _ = events.send(LiveEvent::Tick { price: snapshot.last, time });
+            }
+            let _ = events.send(LiveEvent::Stats { stats: snapshot.stats() });
+        }
+        tokio::select! {
+            _ = &mut stop => return,
+            () = events.closed() => return,
+            result = updates.changed() => if result.is_err() { return; },
         }
     }
 }
 
-/// Waits until `wanted` changes and returns what it is now; fails once the
-/// app is shutting down.
-async fn changed(
-    control: &mut watch::Receiver<FeedControl>,
-    wanted: &Wanted,
-) -> Result<Wanted, watch::error::RecvError> {
-    loop {
-        control.changed().await?;
-        let now = Wanted::of(&control.borrow_and_update());
-        if &now != wanted {
-            return Ok(now);
-        }
+type Batch = BTreeMap<String, Snapshot>;
+
+fn publish(batch: &Batch) {
+    for (symbol, channel) in CHARTS.borrow().iter() {
+        let next = batch.get(symbol).copied().map_or(Update::Offline, Update::Quote);
+        channel.updates.send_if_modified(|old| {
+            if *old == next {
+                return false;
+            }
+            *old = next;
+            true
+        });
     }
 }
 
 pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
-    let mut failures: u32 = 0;
-    let mut live = false;
-    // The prices have been read since the market last closed.
-    let mut settled = false;
-    // When the synced watchlist was last read, and the dropdown opening it
-    // was read for.
-    let mut synced_at: Option<Instant> = None;
-    let mut synced_menu = 0;
+    let mut charts = CHARTS.subscribe();
+    let mut access = cli::ACCESS.subscribe();
     loop {
-        let wanted = Wanted::of(&control.borrow_and_update());
-        api::configure(wanted.key.clone());
-        let resting = if wanted.symbols.is_empty() && wanted.synced.is_empty() {
+        let wanted = market::wanted(&control.borrow_and_update(), ID);
+        let mut symbols = wanted.0.clone();
+        symbols.extend(charts.borrow_and_update().keys().cloned());
+        symbols.sort();
+        symbols.dedup();
+        let connected = *access.borrow_and_update() == cli::Access::Ready;
+        let resting = if symbols.is_empty() {
             Some(Status::Idle)
-        } else if wanted.key.is_none() {
+        } else if !connected {
             Some(Status::NoCredentials)
-        } else if wanted.paused != 0 {
+        } else if wanted.1 != 0 {
             Some(Status::Paused)
         } else {
             None
         };
         if let Some(status) = resting {
             market::set_status(&app, ID, status);
-            (failures, live, settled) = (0, false, false);
-            if changed(&mut control, &wanted).await.is_err() {
-                return;
-            }
-            continue;
+            publish(&Batch::new());
         }
-        let closed_for = session::until_open(session::now(), session::trading_today().await);
-        // The round that settles the close reads everything.
-        let synced_due = !wanted.synced.is_empty()
-            && (closed_for > 0
-                || synced_menu != wanted.menu
-                || synced_at.is_none_or(|at| at.elapsed() >= SYNCED_POLL));
-        let mut asked = wanted.symbols.clone();
-        if synced_due {
-            asked.extend(wanted.synced.iter().cloned());
-        }
-        let delay = if closed_for > 0 && settled {
-            session::rest(closed_for)
-        } else if asked.is_empty() {
-            POLL
-        } else {
-            if !live {
-                market::set_status(&app, ID, Status::Connecting);
-            }
-            let started = std::time::Instant::now();
-            let (found, failure) = refresh(&asked).await;
-            let delay = match failure {
-                None => {
-                    (live, failures, settled) = (true, 0, closed_for > 0);
-                    if synced_due {
-                        (synced_at, synced_menu) = (Some(Instant::now()), wanted.menu);
-                    }
-                    market::set_status(&app, ID, Status::Live);
-                    if settled { session::rest(closed_for) } else { POLL }
-                }
-                Some(e) => {
-                    log::warn!("tonghuashun quotes failed: {e}");
-                    live = false;
-                    failures += 1;
-                    let delay =
-                        Duration::from_secs((1u64 << (failures - 1).min(6)).min(MAX_BACKOFF_SECS));
-                    market::set_status(
-                        &app,
-                        ID,
-                        Status::Retrying { retry_in_secs: delay.as_secs() },
-                    );
-                    delay
-                }
-            };
-            apply(&app, started, &found);
-            delay
-        };
         tokio::select! {
-            () = sleep(delay) => {}
-            result = changed(&mut control, &wanted) => {
-                let Ok(now) = result else {
-                    return;
-                };
-                // Other codes or another key: read them right away. The
-                // dropdown opening only hurries the synced watchlist along,
-                // which nothing moves out of hours.
-                if (Wanted { menu: wanted.menu, ..now }) != wanted {
-                    failures = 0;
-                    settled = false;
-                }
-            }
+            result = market::changed(&mut control, ID, &wanted) => if result.is_err() { return; },
+            _ = charts.changed() => {},
+            _ = access.changed() => app.notify(crate::app::Topic::Settings),
+            () = poll(&app, &symbols), if resting.is_none() => unreachable!(),
         }
     }
 }
 
-/// One round over every watched code. Return the successful quotes even if a
-/// kind failed so they can still be displayed while the feed is stale.
-async fn refresh(symbols: &[String]) -> (Vec<(String, api::Snapshot)>, Option<Error>) {
-    let mut by_kind: BTreeMap<Kind, Vec<String>> = BTreeMap::new();
+async fn poll(app: &App, symbols: &[String]) {
+    let mut failures = 0u32;
+    let mut settled = false;
+    market::set_status(app, ID, Status::Connecting);
+    loop {
+        let closed_for = session::until_open(session::now(), session::trading_today().await);
+        if settled && closed_for > 0 {
+            sleep(session::rest(closed_for)).await;
+            continue;
+        }
+        let started = Instant::now();
+        let mut batch = Batch::new();
+        let result = refresh(symbols, &mut batch).await;
+        // A successful batch can omit individual symbols. Never present a
+        // previous price for an omitted code as a fresh, live valuation.
+        let mut removed = false;
+        if result.is_ok() && batch.len() < symbols.len() {
+            let mut model = app.shared().model();
+            for symbol in symbols.iter().filter(|s| !batch.contains_key(*s)) {
+                removed |= model.quotes.remove(&market::instrument_id(ID, symbol)).is_some();
+            }
+        }
+        let delay = match result {
+            Ok(()) => {
+                failures = 0;
+                settled = closed_for > 0;
+                market::set_status(app, ID, Status::Live);
+                if settled { session::rest(closed_for) } else { POLL }
+            }
+            Err(e) => {
+                log::warn!("Tonghuashun snapshots: {e}");
+                settled = false;
+                let seconds = if cli::limited() {
+                    86_400 - session::local(session::now()).1
+                } else {
+                    (3 << failures.min(5)).min(60)
+                } as u64;
+                failures += 1;
+                market::set_status(app, ID, Status::Retrying { retry_in_secs: seconds });
+                Duration::from_secs(seconds)
+            }
+        };
+        publish(&batch);
+        let quotes = batch.into_iter().map(|(symbol, snapshot)| {
+            let quote = Quote {
+                last: snapshot.last,
+                open: snapshot.prev_close.unwrap_or(0.0),
+                ..Default::default()
+            };
+            (market::instrument_id(ID, &symbol), quote, snapshot.time)
+        });
+        if market::record_live_quotes(app, ID, started, quotes) || removed {
+            market::quotes_changed(app);
+        }
+        sleep(delay).await;
+    }
+}
+
+/// Preserve successful batches even if another domain is unavailable.
+async fn refresh(symbols: &[String], batch: &mut Batch) -> Result<(), Error> {
+    let directory = api::directory().await?;
+    let mut groups = BTreeMap::<_, Vec<&str>>::new();
     for symbol in symbols {
-        match api::kind(symbol).await {
-            Ok(Some(kind)) => by_kind.entry(kind).or_default().push(symbol.clone()),
-            Ok(None) => {}
-            Err(error) => return (Vec::new(), Some(error)),
+        if let Some(kind) = directory.kind(symbol) {
+            groups.entry(kind.domain()).or_default().push(symbol);
         }
     }
     let mut failure = None;
-    let mut found = Vec::new();
-    for (kind, symbols) in &by_kind {
-        match api::snapshots(*kind, symbols).await {
-            Ok(snapshots) => found.extend(snapshots),
-            Err(e) => failure = Some(e),
+    for (domain, codes) in groups {
+        for group in codes.chunks(100) {
+            match api::snapshots(domain, group).await {
+                Ok(rows) => batch.extend(rows),
+                Err(e) => failure = Some(e),
+            }
         }
     }
-    (found, failure)
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if batch.is_empty() {
+        return Err(Error::Message(t!("error.noQuote", source = ID.name())));
+    }
+    Ok(())
 }
 
-fn apply(app: &App, started: std::time::Instant, found: &[(String, api::Snapshot)]) {
-    let quotes = found.iter().map(|(symbol, snapshot)| {
-        let id = market::instrument_id(ID, symbol);
-        let quote = Quote {
-            last: snapshot.last,
-            open: snapshot.prev_close,
-            session: None,
-            ..Default::default()
-        };
-        (id, quote, None)
-    });
-    if market::record_live_quotes(app, ID, started, quotes) {
-        market::quotes_changed(app);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readers_of_the_same_chart_share_a_snapshot_until_the_last_closes() {
+        let symbol = "000001.SH";
+        let (first, _) = Subscription::open(symbol.into());
+        let (second, updates) = Subscription::open(symbol.into());
+        assert_eq!(CHARTS.borrow()[symbol].readers, 2);
+        drop(first);
+        publish(&Batch::new());
+        assert!(matches!(*updates.borrow(), Update::Offline));
+        drop(second);
+        assert!(!CHARTS.borrow().contains_key(symbol));
     }
 }

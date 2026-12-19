@@ -1,9 +1,6 @@
 # Build output
 target
 
-# thsdk's runtime, fetched at build time
-thsdk
-
 # Local-only settings
 *.local
 

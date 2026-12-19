@@ -11,6 +11,7 @@ skill 只在接口能用时存在：打开开关或开着开关启动应用时�
 - 只监听 `127.0.0.1`，默认端口 52733，被占用时换一个空闲端口（skill 每次启动都会重写，地址跟着变）。
 - 行情、自动同步持仓、自选和搜索可读；`/v1/manual-holdings` 支持 GET / POST，`/v1/manual-holdings/{id}` 支持 GET / PUT / DELETE，用于维护本地登记持仓。写入只改变本地数量和成本，不下单、不划转。
 - 可以查任意交易对或股票，不限于自选：K 线、成交和实时流只用到来源和代码。
+- 搜索 `BTC/ETH` 时以搜索返回的 ID 为准。若只有反向挂牌，`binance:~BTC-ETH` 等反向报价可直接查询历史、盘口和成交。价格表示每个 BTC 对应的 ETH 数量，数量为 BTC。
 - `/v1/portfolio` 先刷新超过 15 秒的交易所持仓（最多等 10 秒），等待条件是每个账户要么数据够新，要么在请求之后完成过一次刷新（`portfolio::Account.checked`，成功失败都算），所以读取失败时不会白等到超时。
 - 持仓金额的单位在 `valuation.currency`，跟随设置里的 CNY / USD / JPY。`valuation` 同时给出汇率、日期和刷新错误；`currency` 为实际返回金额的单位，CNY / JPY 无可用汇率时返回 USD 金额，钱包和资产分布保留。仓位的原始价格、数量、`pnl` / `pnlAsset` 保留原单位，`exposure` 为美元口径，`pnlValue`、`exposureValue`、`change` 才使用显示货币。
 - `/v1/market` 借用行情图的实时流，拿到第一份统计和盘口就断开；没有盘口的数据源（链上池子和同花顺，`ChartSpec.book` 为 false）只等统计。

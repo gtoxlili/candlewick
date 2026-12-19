@@ -15,7 +15,7 @@
 
 <p align="center"><a href="README.md">English</a></p>
 
-加密货币用币安、Bybit 或 OKX 的公开行情，不需要账号；只在链上交易的代币来自 DEX Screener 和 GeckoTerminal，同样不需要账号；美股、港股和 A 股来自长桥，需要你自己的 OpenAPI 凭证；A 股、指数、板块和场内基金也可以来自同花顺，只需一个免费的 API Key。
+加密货币用币安、Bybit 或 OKX 的公开行情，不需要账号；只在链上交易的代币来自 DEX Screener 和 GeckoTerminal，同样不需要账号；美股、港股和 A 股来自长桥，需要你自己的 OpenAPI 凭证；A 股、指数、板块和场内基金也可以通过同花顺官方 CLI 获取。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/chart-dark.png">
@@ -27,7 +27,7 @@
 - 菜单栏或任务栏常驻一个标的或总资产，下拉菜单列出全部自选，最多 30 个
 - 工作区窗口：边栏里是持仓和带实时价格的自选，拖动排序、右键编辑，旁边是行情图或持仓；可以同时开多个窗口对照
 - 搜索（⌘K / Ctrl+K）同时查所有数据源，任何品种不加自选也能打开看完整行情图
-- 加密货币：币安、Bybit、OKX 任选一家，任意现货交易对
+- 加密货币：币安、Bybit、OKX 任选一家，支持现货币对和 BTC/ETH 等反向报价
 - 链上：DEX Screener 收录的任何池子，Solana、Ethereum、Base、BNB Chain 等都有，按美元计价；填上自己的 CoinGecko API Key，K 线就走你的额度，付费套餐刷新更快
 - 股票：美股（含盘前、盘后、夜盘）、港股、A 股来自长桥，按代码添加；A 股、指数、同花顺板块和场内基金来自同花顺，按代码或中文名添加
 - 行情图随每笔成交跳动，带盘口和最近成交；登记过成本的品种在图上标出持仓成本
@@ -44,15 +44,18 @@
 
 **Windows**：下载并运行 `Candlewick_<版本>_x64-setup.exe`，需要 Windows 10 或 11。SmartScreen 拦下时，点「更多信息」再点「仍要运行」。价格显示在任务栏时钟旁边。
 
+## 看币对
+
+搜索 `BTC` 或 `ETH` 查看所选交易所的现货币对。搜索 `BTC/ETH` 查看 1 BTC 能换多少 ETH。交易所只列出 ETH/BTC 时，搜索结果和图表标题会标明「ETH/BTC 的倒数」。交易所链接打开原始市场。
+
 ## 看股票
 
-1. 从任一数据源取得凭证，也可以两个都用：
-   - 长桥，美股、港股和 A 股：在 [open.longbridge.com](https://open.longbridge.com/) 的用户中心复制 App Key、App Secret 和 Access Token。
-   - 同花顺，A 股、指数、板块和场内基金，不需要证券账户：用同花顺账号登录 [fuyao.aicubes.cn](https://fuyao.aicubes.cn/admin)，创建一个 API Key。
-2. 粘贴到「设置 → 行情数据」里的长桥或同花顺。
-3. 在工作区的搜索里输入代码，比如 AAPL、700、600519；用同花顺还可以输入中文名，比如茅台。⌥↵ 加入自选，↵ 直接打开。
+在「设置 → 行情数据」中可以选择一家，也可以两家都用。
 
-同花顺的报价在交易时段每几秒刷新一次，行情图只有日线和周线。再在那里的同花顺一栏用同花顺 App 扫码登录，你在同花顺里的自选和分组也会出现在下拉菜单和工作区边栏里（只读）。
+- **长桥**提供美股、港股和 A 股。填入 [长桥 OpenAPI](https://open.longbridge.com/) 用户中心的 App Key、App Secret 和 Access Token。
+- **同花顺**提供 A 股、指数、板块和场内基金。仅使用这个数据源时需要另行安装[同花顺官方 CLI](https://fuyao.aicubes.cn/docs/developer-tools/cli/)。使用 Node.js 22.x（至少 22.13）或 24 及以上版本，执行 `npm install -g --ignore-scripts @hithink-tech/hithink-finance-cli`，然后点「连接」。已有登录会直接复用，否则按提示在浏览器中授权。「断开」只停用本应用的同花顺行情。自选由 Candlewick 本地管理。
+
+搜索 AAPL、700、600519 等代码，或输入同花顺当前的中文简称，例如「平安银行」。⌥↵ 加入自选，↵ 直接打开。同花顺报价在交易时段每几秒刷新，股票、指数和 ETF 可看日线和周线，场内 LOF 只有报价。
 
 ## 看持仓
 
@@ -80,7 +83,7 @@ cargo run              # 从源码运行
 cargo build --release  # 可执行文件在 target/release/
 ```
 
-第一次构建会按哈希校验，把同花顺账号登录用的 thsdk 运行组件下载到 `thsdk/`。从源码直接运行时，应用在 macOS 上从 `target/Frameworks/` 加载它，Windows 上从可执行文件旁边加载，所以把 `thsdk/hq.dylib` 拷到那里（Windows 上是把 `hq.dll` 放到可执行文件旁边）；打包后它在 `Contents/Frameworks` 里。把 `CANDLEWICK_CONFIG_DIR` 指向一个自己的目录，开发时的运行就不会碰你真正的设置和 Key。
+把 `CANDLEWICK_CONFIG_DIR` 指向一个自己的目录，开发时的运行就不会碰你真正的设置和 Key。同花顺授权由当前系统用户共享，独立于此目录。
 
 Windows 版见 [docs/windows.md](docs/windows.md)，发布流程见 [docs/release.md](docs/release.md)。
 
@@ -101,4 +104,4 @@ Windows 版见 [docs/windows.md](docs/windows.md)，发布流程见 [docs/releas
 
 ## 许可
 
-[GPL-3.0](LICENSE)。本项目与币安、Bybit、OKX、DEX Screener、CoinGecko、长桥、同花顺均无关联，价格仅供参考，不构成投资建议。同花顺账号登录使用 [thsdk](https://pypi.org/project/thsdk/)（MIT）的运行组件，应用附带它的许可证。
+[GPL-3.0](LICENSE)。本项目与币安、Bybit、OKX、DEX Screener、CoinGecko、长桥、同花顺均无关联，价格仅供参考，不构成投资建议。

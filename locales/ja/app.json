@@ -1,5 +1,6 @@
 {
   "common": {
+    "inversePair": "%{pair} の逆数",
     "provider": {
       "binance": "Binance",
       "bybit": "Bybit",
@@ -40,10 +41,6 @@
     "update": "%{version} にアップデートして再起動",
     "settings": "設定…",
     "quit": "Candlewick を終了",
-    "thsWatchlist": "同花順のウォッチリスト",
-    "thsSignedOut": "ログイン切れ · 設定で再ログイン",
-    "thsReadFailed": "読み込めませんでした：%{error}",
-    "thsSkipped": "ほか %{count} 件は相場なし",
     "search": "銘柄を検索…"
   },
   "alerts": {
@@ -68,7 +65,7 @@
     "paused": "一時停止中",
     "connecting": "%{source} に接続中…",
     "retrying": "%{source} に接続できません · %{seconds} 秒後に再試行",
-    "noCredentials": "%{source} の認証情報が未設定です"
+    "noCredentials": "設定で %{source} に接続してください"
   },
   "window": {
     "settings": "Candlewick 設定",
@@ -139,8 +136,9 @@
     "rateLimited": "%{source} のレート制限中 · %{seconds} 秒後に再試行",
     "coingeckoKey": "CoinGecko がこの API キーを認識しません",
     "coingeckoKeyMissing": "CoinGecko の API キーが保存されていません",
-    "thsKey": "同花順がこの API キーを受け付けません",
-    "thsdkMissing": "この Candlewick には同花順アカウントのコンポーネントがありません",
+    "thsCli": "hithink-finance を起動できません。導入ガイドで CLI と Node.js を確認してください。",
+    "thsLogin": "相場データの設定で同花順に再接続してください。",
+    "thsDailyLimit": "同花順の本日の上限に達しました。明日、自動的に再開します。",
     "noQuote": "%{source} にこの銘柄の気配がありません",
     "unknownSymbol": "%{source} に %{symbol} はありません",
     "sourceBadData": "%{source} から想定外のデータが返されました",

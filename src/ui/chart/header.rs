@@ -143,7 +143,7 @@ impl InstrumentName {
             return Self {
                 name: instrument.base.clone(),
                 detail: format!("/{}", instrument.quote),
-                venue: None,
+                venue: instrument.inverse_of().map(|pair| t!("common.inversePair", pair = pair)),
             };
         }
         // Stocks: US tickers read better than their names, other codes are

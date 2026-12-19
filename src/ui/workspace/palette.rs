@@ -92,7 +92,8 @@ impl SearchWindow {
                 KeyBinding::new("alt-enter", actions::AddToWatchlist, Some("SearchWindow")),
             ]);
         }
-        let observers = ui::setup(&app, window, cx);
+        let mut observers = ui::setup(&app, window, cx);
+        observers.push(ui::observe(&app, crate::app::Topic::Locale, cx, |this, _| this.regroup()));
         let state = cx.new(|cx| CommandState::new(window, cx));
         state.update(cx, |state, cx| state.focus(window, cx));
         let activation = cx.observe_window_activation(window, |_, window, _| {

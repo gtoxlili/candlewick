@@ -1,234 +1,126 @@
-//! Tonghuashun's financial data API (`fuyao.aicubes.cn`): REST, the user's
-//! key in an `X-api-key` header, and every answer in an envelope `{code,
-//! message, data}` whose `code` is 0 on success. Refusals come back as HTTP
-//! 200 with a code of their own; a throttled request may also be a 429.
+//! Typed hithink-finance data. The same code directory resolves saved
+//! instruments and serves interactive search without a command per keypress.
 
 use std::{
-    collections::HashMap,
-    sync::{LazyLock, Mutex, MutexGuard},
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
 };
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 
-use super::{ID, Kind, parse};
-use crate::{
-    http,
-    market::{Candle, Error},
-    net,
-};
+use super::{Kind, cli, parse, session};
+use crate::market::{Candle, Error, Stats};
 
-const HOST: &str = "https://fuyao.aicubes.cn";
-const HEADER: &str = "X-api-key";
-/// What a search looks among: the kinds the app can quote.
 const ASSET_TYPES: &str = "a-share,a-share-index,fund-etf,fund-lof";
-
-/// Result codes (`/docs/api-reference/overview`). A wrong or revoked key
-/// comes back as 2003, not the 2001 the docs give.
-const OK: i64 = 0;
-const NO_KEY: i64 = 2001;
-const REFUSED: i64 = 2003;
-const NOT_FOUND: i64 = 3001;
-const NO_DATA: i64 = 3002;
-const THROTTLED: i64 = 4001;
-
-static KEY: Mutex<Option<String>> = Mutex::new(None);
-/// What each code is, as searches found it: it decides the endpoints.
-/// `None` for a code a search for it didn't find, so it isn't asked again.
-static KINDS: LazyLock<Mutex<HashMap<String, Option<Kind>>>> = LazyLock::new(Mutex::default);
-
-/// The key to use from now on, as the settings keep it.
-pub fn configure(key: Option<String>) {
-    *KEY.lock().unwrap_or_else(|e| e.into_inner()) = key;
-}
-
-fn configured() -> Result<String, Error> {
-    let key = KEY.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    key.ok_or_else(|| Error::Message(t!("error.sourceNeedsCredentials", source = ID.name())))
-}
-
-fn kinds() -> MutexGuard<'static, HashMap<String, Option<Kind>>> {
-    KINDS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// What a search or an earlier lookup said `symbol` is, without asking.
-pub fn known_kind(symbol: &str) -> Option<Kind> {
-    kinds().get(symbol).copied().flatten()
-}
-
-#[derive(Deserialize)]
-struct Envelope<T> {
-    code: i64,
-    #[serde(default)]
-    message: String,
-    data: Option<T>,
-}
-
-/// The `data` of most endpoints: a list, `null` when empty.
-#[derive(Deserialize)]
-struct Items<T> {
-    item: Option<Vec<T>>,
-}
-
-impl<T> Items<T> {
-    fn list(self) -> Vec<T> {
-        self.item.unwrap_or_default()
-    }
-}
-
-/// What a request came back with.
-enum Answer<T> {
-    Data(T),
-    /// Refused, with the API's code and its words.
-    Refused(i64, String),
-}
-
-async fn get<T: DeserializeOwned>(key: &str, path: &str) -> Result<Answer<T>, Error> {
-    let url = format!("{HOST}{path}");
-    let envelope: Envelope<T> = http::get_json_with(&url, &[(HEADER, key)]).await?;
-    match envelope.code {
-        OK => envelope.data.map(Answer::Data).ok_or_else(bad_data),
-        THROTTLED => Err(http::Error::Throttled(None).into()),
-        code => Ok(Answer::Refused(code, envelope.message)),
-    }
-}
-
-/// [`get`] with the configured key, any refusal an error.
-async fn fetch<T: DeserializeOwned>(path: &str) -> Result<T, Error> {
-    match get(&configured()?, path).await? {
-        Answer::Data(data) => Ok(data),
-        Answer::Refused(code, message) => Err(refusal(code, message)),
-    }
-}
-
-fn refusal(code: i64, message: String) -> Error {
-    match code {
-        NO_KEY | REFUSED => Error::Message(t!("error.thsKey").to_owned()),
-        _ if message.is_empty() => {
-            Error::Message(t!("error.sourceCode", source = ID.name(), code = code))
-        }
-        _ => Error::Message(t!("error.sourceSays", source = ID.name(), message = message)),
-    }
-}
-
-fn bad_data() -> Error {
-    Error::Message(t!("error.sourceBadData", source = ID.name()))
-}
-
-/// Whether Tonghuashun takes `key`, asked with the smallest quote there is.
-pub async fn check(key: &str) -> Result<(), Error> {
-    let path = "/api/a-share-index/prices/snapshot?thscodes=000001.SH";
-    match get::<serde::de::IgnoredAny>(key, path).await? {
-        Answer::Data(_) => Ok(()),
-        Answer::Refused(code, message) => Err(refusal(code, message)),
-    }
-}
+const PAGE: usize = 10_000;
 
 #[derive(Deserialize)]
 struct Ticker {
     thscode: Option<String>,
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     asset_type: String,
 }
 
-/// A code a search found.
+#[derive(Clone)]
 pub struct Found {
     pub symbol: String,
     pub name: Option<String>,
     pub kind: Kind,
 }
 
-/// Codes whose code or name contains `query`, best first, among the kinds
-/// the app quotes; each one's kind is remembered.
-pub async fn search(query: &str, limit: usize) -> Result<Vec<Found>, Error> {
-    let path = format!(
-        "/api/meta/tickers/search?q={}&asset_type={ASSET_TYPES}&limit={limit}",
-        net::percent_encode(query)
-    );
-    let tickers: Items<Ticker> = fetch(&path).await?;
-    let found: Vec<Found> = tickers
-        .list()
-        .into_iter()
-        .filter_map(|ticker| {
-            Some(Found {
-                symbol: parse(ticker.thscode.as_deref()?)?,
-                kind: Kind::of(&ticker.asset_type)?,
-                name: ticker.name,
-            })
-        })
-        .collect();
-    let mut kinds = kinds();
-    for found in &found {
-        kinds.insert(found.symbol.clone(), Some(found.kind));
+#[derive(Default)]
+pub struct Directory {
+    entries: BTreeMap<String, Found>,
+}
+
+impl Directory {
+    fn add(&mut self, ticker: Ticker) {
+        let Some(symbol) = ticker.thscode.as_deref().and_then(parse) else { return };
+        let Some(kind) = Kind::of(&ticker.asset_type) else { return };
+        self.entries.insert(symbol.clone(), Found { symbol, name: ticker.name, kind });
     }
-    Ok(found)
-}
 
-/// Remembers what `symbol` is, as a listing said.
-pub fn remember(symbol: &str, kind: Kind) {
-    kinds().insert(symbol.to_owned(), Some(kind));
-}
-
-#[derive(Deserialize)]
-struct Listed {
-    thscode: Option<String>,
-    #[serde(default)]
-    ticker: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    asset_type: String,
-}
-
-/// A code the data API lists among the kinds the app quotes.
-pub struct Listing {
-    pub symbol: String,
-    /// Tonghuashun's own code for it, as its apps write it: the six digits,
-    /// or for some indexes a code of its own (`1A0001` for `000001.SH`).
-    pub ticker: String,
-    pub name: Option<String>,
-    pub kind: Kind,
-}
-
-/// Every code the app could quote, some 9,000 of them (2 MB): one request.
-pub async fn listings() -> Result<Vec<Listing>, Error> {
-    let path = format!("/api/meta/tickers/list?asset_type={ASSET_TYPES}&limit=10000");
-    let listed: Items<Listed> = fetch(&path).await?;
-    Ok(listed
-        .list()
-        .into_iter()
-        .filter_map(|listed| {
-            let symbol = parse(listed.thscode.as_deref()?)?;
-            Some(Listing {
-                ticker: listed.ticker.unwrap_or_else(|| super::code(&symbol).to_owned()),
-                kind: Kind::of(&listed.asset_type)?,
-                name: listed.name,
-                symbol,
-            })
-        })
-        .collect())
-}
-
-/// What `symbol` is, if a search has found it.
-pub fn known(symbol: &str) -> Option<Kind> {
-    kinds().get(symbol).copied().flatten()
-}
-
-/// What `symbol` is, searching for it the first time; `None` when
-/// Tonghuashun lists no such code among the kinds the app quotes (one
-/// delisted since it was added, say).
-pub async fn kind(symbol: &str) -> Result<Option<Kind>, Error> {
-    if let Some(kind) = kinds().get(symbol).copied() {
-        return Ok(kind);
+    pub fn kind(&self, symbol: &str) -> Option<Kind> {
+        self.entries.get(symbol).map(|ticker| ticker.kind)
     }
-    let found = search(symbol, 5).await?;
-    let kind = found.into_iter().find(|f| f.symbol == symbol).map(|f| f.kind);
-    if kind.is_none() {
-        log::warn!("tonghuashun lists no {symbol}");
-        kinds().insert(symbol.to_owned(), None);
+
+    pub fn search(&self, query: &str, limit: usize) -> Vec<Found> {
+        let query = query.to_uppercase();
+        let mut hits = Vec::new();
+        for ticker in self.entries.values() {
+            let name = ticker.name.as_deref().unwrap_or_default().to_uppercase();
+            let rank = if ticker.symbol == query
+                || super::code(&ticker.symbol) == query
+                || name == query
+            {
+                0
+            } else if ticker.symbol.starts_with(&query) || name.starts_with(&query) {
+                1
+            } else if name.contains(&query) || ticker.symbol.contains(&query) {
+                2
+            } else {
+                continue;
+            };
+            hits.push((rank, ticker));
+        }
+        hits.sort_by_key(|(rank, _)| *rank);
+        hits.into_iter().take(limit).map(|(_, entry)| entry.clone()).collect()
     }
-    Ok(kind)
+}
+
+static DIRECTORY: RwLock<Option<(i64, Arc<Directory>)>> = RwLock::new(None);
+static LOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub fn known_kind(symbol: &str) -> Option<Kind> {
+    DIRECTORY.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.1.kind(symbol)
+}
+
+/// One load per Shanghai date, including Beijing and Tonghuashun boards
+/// (the CLI otherwise defaults to Shanghai and Shenzhen).
+pub async fn directory() -> Result<Arc<Directory>, Error> {
+    let _loading = LOADING.lock().await;
+    let day = session::local(session::now()).0;
+    if let Some((date, directory)) = &*DIRECTORY.read().unwrap_or_else(|e| e.into_inner())
+        && *date == day
+    {
+        return Ok(directory.clone());
+    }
+    let mut directory = Directory::default();
+    let mut offset = 0;
+    loop {
+        let rows = cli::read::<Ticker>(&[
+            "symbol",
+            "list",
+            "--asset-type",
+            ASSET_TYPES,
+            "--exchange",
+            "SH,SZ,BJ,TI",
+            "--limit",
+            &PAGE.to_string(),
+            "--offset",
+            &offset.to_string(),
+        ])
+        .await?
+        .list();
+        let count = rows.len();
+        let before = directory.entries.len();
+        for ticker in rows {
+            directory.add(ticker);
+        }
+        if count < PAGE {
+            break;
+        }
+        if directory.entries.len() == before {
+            return Err(cli::invalid());
+        }
+        offset += count;
+    }
+    if directory.entries.is_empty() {
+        return Err(cli::invalid());
+    }
+    let directory = Arc::new(directory);
+    *DIRECTORY.write().unwrap_or_else(|e| e.into_inner()) = Some((day, directory.clone()));
+    Ok(directory)
 }
 
 #[derive(Deserialize)]
@@ -242,73 +134,67 @@ struct Row {
     turnover: Option<f64>,
 }
 
-/// A code's price and its day so far.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Snapshot {
     pub last: f64,
-    /// The previous close: what the day's change counts from.
-    pub prev_close: f64,
+    pub prev_close: Option<f64>,
     pub high: Option<f64>,
     pub low: Option<f64>,
-    /// Shares (fund units, for an index its members' shares) traded today.
-    pub volume: f64,
-    /// Yuan traded today.
-    pub turnover: f64,
+    pub volume: Option<f64>,
+    pub turnover: Option<f64>,
+    /// Latest upstream time for the batch, in epoch milliseconds.
+    pub time: Option<f64>,
+}
+
+impl Snapshot {
+    pub fn stats(self) -> Stats {
+        Stats {
+            last: self.last,
+            high: self.high,
+            low: self.low,
+            volume: self.volume,
+            turnover: self.turnover,
+            source_time: self.time,
+            change: self.prev_close.map(|prev| self.last - prev),
+            change_pct: self.prev_close.and_then(|prev| crate::portfolio::pct(self.last, prev)),
+            onchain: None,
+        }
+    }
 }
 
 impl Row {
-    fn snapshot(&self) -> Option<Snapshot> {
+    fn snapshot(self, time: Option<f64>) -> Option<Snapshot> {
         let positive = |value: Option<f64>| value.filter(|v| *v > 0.0);
         let prev_close = positive(self.prev_price);
-        // Before its first trade of the day a code has no price of its own.
-        let last = positive(self.last_price).or(prev_close)?;
         Some(Snapshot {
-            last,
-            prev_close: prev_close.unwrap_or(last),
+            last: positive(self.last_price).or(prev_close)?,
+            prev_close,
             high: positive(self.high_price),
             low: positive(self.low_price),
-            volume: self.volume.unwrap_or(0.0),
-            turnover: self.turnover.unwrap_or(0.0),
+            volume: self.volume.filter(|v| *v >= 0.0),
+            turnover: self.turnover.filter(|v| *v >= 0.0),
+            time,
         })
     }
 }
 
-/// Codes per quote request for shares and indexes.
-const BATCH: usize = 50;
-
-/// Snapshots of codes of one kind, by code: shares and indexes [`BATCH`] to
-/// a request, funds one apiece. Codes it doesn't know are left out.
-pub async fn snapshots(kind: Kind, symbols: &[String]) -> Result<Vec<(String, Snapshot)>, Error> {
-    let (path, batch) = match kind {
-        Kind::Stock => ("/api/a-share/prices/snapshot?thscodes=", BATCH),
-        Kind::Index => ("/api/a-share-index/prices/snapshot?thscodes=", BATCH),
-        Kind::Etf | Kind::Lof => ("/api/fund/market/snapshot?thscode=", 1),
-    };
-    let mut found = Vec::new();
-    for batch in symbols.chunks(batch) {
-        found.extend(rows(&format!("{path}{}", batch.join(","))).await?);
-    }
-    Ok(found
+/// One batch of one kind. Funds (ETF and LOF together) take the singular
+/// option even for a comma-separated list.
+pub async fn snapshots(domain: &str, symbols: &[&str]) -> Result<Vec<(String, Snapshot)>, Error> {
+    let option = if domain == "fund" { "--thscode" } else { "--thscodes" };
+    let rows = cli::read::<Row>(&[domain, "snapshot", option, &symbols.join(",")]).await?;
+    let timestamp = rows.timestamp.filter(|t| *t > 0).map(|t| t as f64);
+    Ok(rows
+        .list()
         .into_iter()
-        .filter_map(|row| Some((parse(row.thscode.as_deref()?)?, row.snapshot()?)))
+        .filter_map(|row| {
+            let symbol = parse(row.thscode.as_deref()?)?;
+            if !symbols.contains(&symbol.as_str()) {
+                return None;
+            }
+            Some((symbol, row.snapshot(timestamp)?))
+        })
         .collect())
-}
-
-/// One code's snapshot.
-pub async fn snapshot(symbol: &str) -> Result<Snapshot, Error> {
-    let kind = kind(symbol).await?.ok_or_else(|| super::unknown(symbol))?;
-    let found = snapshots(kind, &[symbol.to_owned()]).await?;
-    found.into_iter().next().map(|(_, snapshot)| snapshot).ok_or_else(|| super::unknown(symbol))
-}
-
-/// The rows a quote request found: none for codes the API doesn't know or
-/// has nothing on yet.
-async fn rows(path: &str) -> Result<Vec<Row>, Error> {
-    match get::<Items<Row>>(&configured()?, path).await? {
-        Answer::Data(items) => Ok(items.list()),
-        Answer::Refused(NOT_FOUND | NO_DATA, _) => Ok(Vec::new()),
-        Answer::Refused(code, message) => Err(refusal(code, message)),
-    }
 }
 
 #[derive(Deserialize)]
@@ -326,15 +212,16 @@ struct Bar {
 /// far enough back the prices turn negative, and those days are left out.
 /// Funds come forward-adjusted too, indexes as they are; LOFs have none.
 pub async fn daily(kind: Kind, symbol: &str, start: i64, end: i64) -> Result<Vec<Candle>, Error> {
-    let (path, adjust) = match kind {
-        Kind::Stock => ("/api/a-share/prices/historical", "&adjust=forward"),
-        Kind::Index => ("/api/a-share-index/prices/historical", ""),
-        Kind::Etf => ("/api/fund/market/historical", ""),
-        Kind::Lof => return Ok(Vec::new()),
-    };
-    let bars: Items<Bar> =
-        fetch(&format!("{path}?thscode={symbol}&interval=1d&start={start}&end={end}{adjust}"))
-            .await?;
+    if kind == Kind::Lof {
+        return Ok(Vec::new());
+    }
+    let (start, end) = (start.to_string(), end.to_string());
+    let mut args =
+        vec![kind.domain(), "history", "--thscode", symbol, "--start-ms", &start, "--end-ms", &end];
+    if kind == Kind::Stock {
+        args.extend(["--adjust", "forward"]);
+    }
+    let bars = cli::read::<Bar>(&args).await?;
     let mut candles: Vec<Candle> = bars
         .list()
         .into_iter()
@@ -364,7 +251,7 @@ struct TradingDay {
 /// The days Shanghai traded or trades on, from a year ago through today,
 /// as the epoch milliseconds of their midnight.
 pub async fn trading_days() -> Result<Vec<i64>, Error> {
-    let days: Items<TradingDay> = fetch("/api/a-share/calendar/trading-days").await?;
+    let days = cli::read::<TradingDay>(&["market", "calendar"]).await?;
     Ok(days.list().into_iter().map(|day| day.date_ms).collect())
 }
 
@@ -372,38 +259,40 @@ pub async fn trading_days() -> Result<Vec<i64>, Error> {
 mod tests {
     use super::*;
 
-    fn row(json: &str) -> Option<Snapshot> {
-        serde_json::from_str::<Row>(json).unwrap().snapshot()
+    #[test]
+    fn directory_separates_share_index_and_fund_and_skips_unquotable_markets() {
+        let mut directory = Directory::default();
+        for (code, name, kind) in [
+            ("000001.SZ", "平安银行", "a-share"),
+            ("000001.SH", "上证指数", "a-share-index"),
+            ("885525.TI", "板块", "a-share-index"),
+            ("510300.SH", "沪深300ETF", "fund-etf"),
+            ("000510.CSI", "中证A500", "a-share-index"),
+        ] {
+            directory.add(Ticker {
+                thscode: Some(code.into()),
+                name: Some(name.into()),
+                asset_type: kind.into(),
+            });
+        }
+        assert_eq!(directory.search("000001", 8).len(), 2);
+        assert_eq!(directory.search("平安", 8)[0].kind, Kind::Stock);
+        assert_eq!(directory.search("300etf", 8)[0].kind, Kind::Etf);
+        assert_eq!(directory.search("885525.ti", 8)[0].symbol, "885525.TI");
+        assert!(directory.search("中证A500", 8).is_empty());
     }
 
-    // upstream: /api/a-share/prices/snapshot, as answered on 2026-10-28.
     #[test]
-    fn a_code_without_a_trade_today_is_priced_at_its_last_close() {
-        let traded = row(
-            r#"{"thscode":"600519.SH","last_price":1331.45,"prev_price":1355.9,"high_price":1354.98,"low_price":1330.17,"volume":2201241,"turnover":2951089600}"#,
-        )
-        .unwrap();
-        assert_eq!((traded.last, traded.prev_close, traded.volume), (1331.45, 1355.9, 2_201_241.0));
-        let untraded =
-            row(r#"{"thscode":"600519.SH","last_price":0,"prev_price":1355.9,"high_price":0}"#)
-                .unwrap();
-        assert_eq!((untraded.last, untraded.high, untraded.volume), (1355.9, None, 0.0));
-        assert!(row(r#"{"thscode":"600519.SH","last_price":null,"prev_price":null}"#).is_none());
-    }
-
-    // upstream: a revoked key's answer, and a history range with no days in
-    // it, as answered on 2026-10-28.
-    #[test]
-    fn refusals_and_empty_lists_parse() {
-        let refused: Envelope<Items<Row>> = serde_json::from_str(
-            r#"{"code":2003,"message":"Invalid or revoked API key","data":null,"request_id":"x"}"#,
-        )
-        .unwrap();
-        assert_eq!((refused.code, refused.data.is_none()), (2003, true));
-        let empty: Envelope<Items<Bar>> = serde_json::from_str(
-            r#"{"code":0,"message":"success","data":{"timestamp":null,"item":[],"adjust":null}}"#,
-        )
-        .unwrap();
-        assert!(empty.data.unwrap().list().is_empty());
+    fn snapshot_distinguishes_missing_values_and_carries_upstream_time() {
+        let read =
+            |json| serde_json::from_str::<Row>(json).unwrap().snapshot(Some(1_797_665_808_000.));
+        let row = read(r#"{"last_price":1516.44,"prev_price":1486.4,"volume":3347004}"#).unwrap();
+        assert_eq!(row.stats().source_time, Some(1_797_665_808_000.));
+        assert_eq!(row.volume, Some(3_347_004.));
+        assert_eq!(row.turnover, None);
+        assert_eq!(read(r#"{"last_price":123}"#).unwrap().stats().change_pct, None);
+        let before_open = read(r#"{"last_price":0,"prev_price":1355.9,"high_price":0}"#).unwrap();
+        assert_eq!((before_open.last, before_open.high), (1355.9, None));
+        assert!(read(r#"{"last_price":null,"prev_price":null}"#).is_none());
     }
 }

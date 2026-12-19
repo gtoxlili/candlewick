@@ -5,6 +5,7 @@
 
 pub mod account;
 mod book;
+mod inverse;
 mod live;
 mod pairs;
 mod quotes;
@@ -74,6 +75,12 @@ pub trait Exchange: Send + Sync + 'static {
         instrument: &Instrument,
         limit: usize,
     ) -> impl Future<Output = Result<Vec<Trade>, Error>> + Send;
+
+    /// Fill gaps when a socket only sends changes, without waiting for the
+    /// next trade. Most exchanges already send a snapshot on subscribe.
+    fn initial_quotes(_symbols: &[&str]) -> impl Future<Output = Vec<Tick<'static>>> + Send {
+        std::future::ready(Vec::new())
+    }
 
     /// Where the menu bar's socket for `symbols` connects.
     fn quotes_path(symbols: &[String]) -> String;
@@ -150,10 +157,25 @@ impl<E: Exchange> Provider for E {
         if !valid_asset(&instrument.base) || !valid_asset(&instrument.quote) {
             return Err(t!("error.invalidPair", symbol = instrument.symbol));
         }
-        if instrument.symbol != E::symbol(&instrument.base, &instrument.quote) {
+        if let Some((base, quote)) = inverse::split(&instrument.symbol)
+            && (base, quote) == (instrument.base.as_str(), instrument.quote.as_str())
+        {
+            instrument.decimals = None;
+        } else if instrument.symbol != E::symbol(&instrument.base, &instrument.quote) {
             return Err(t!("error.pairMismatch", symbol = instrument.symbol));
         }
         Ok(())
+    }
+
+    fn bare(&self, symbol: &str) -> Option<Instrument> {
+        let symbol = symbol.trim().to_uppercase();
+        let mut instrument = Instrument::bare(E::ID, &symbol);
+        if symbol.starts_with('~') {
+            let (base, quote) = inverse::split(&symbol)?;
+            instrument.base = base.to_owned();
+            instrument.quote = quote.to_owned();
+        }
+        (!symbol.is_empty()).then_some(instrument)
     }
 
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Search> {
@@ -190,7 +212,7 @@ impl<E: Exchange> Provider for E {
             book_steps: book::steps(instrument.decimals).into_iter().map(book::price).collect(),
             book: true,
             onchain: false,
-            link: Some(E::link(instrument)),
+            link: Some(E::link(&inverse::native::<E>(instrument))),
         }
     }
 
@@ -205,7 +227,13 @@ impl<E: Exchange> Provider for E {
             let interval = E::INTERVALS.iter().find(|i| i.secs == interval).ok_or_else(|| {
                 Error::Message(t!("error.unsupportedInterval", seconds = interval))
             })?;
-            E::history(instrument, interval, end, limit).await
+            let native = inverse::native::<E>(instrument);
+            let bars = E::history(&native, interval, end, limit).await?;
+            Ok(if matches!(native, Cow::Owned(_)) {
+                bars.into_iter().filter_map(inverse::candle).collect()
+            } else {
+                bars
+            })
         })
     }
 
@@ -214,7 +242,15 @@ impl<E: Exchange> Provider for E {
         instrument: &'a Instrument,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<Trade>, Error>> {
-        Box::pin(E::recent_trades(instrument, limit))
+        Box::pin(async move {
+            let native = inverse::native::<E>(instrument);
+            let trades = E::recent_trades(&native, limit).await?;
+            Ok(if matches!(native, Cow::Owned(_)) {
+                trades.into_iter().filter_map(inverse::trade).collect()
+            } else {
+                trades
+            })
+        })
     }
 
     fn stream(

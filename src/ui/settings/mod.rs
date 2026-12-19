@@ -106,7 +106,7 @@ impl SettingsView {
             display: cx.new(|cx| DisplaySection::new(app.clone(), window, cx)),
             exchange: cx.new(|cx| ExchangeRow::new(app.clone(), window, cx)),
             longbridge: cx.new(|cx| LongbridgeSection::new(app.clone(), window, cx)),
-            ths: cx.new(|cx| ThsSection::new(app.clone(), window, cx)),
+            ths: cx.new(|cx| ThsSection::new(app.clone(), cx)),
             coingecko: cx.new(|cx| CoinGeckoSection::new(app.clone(), window, cx)),
             keys: cx.new(|cx| ApiKeysSection::new(app.clone(), window, cx)),
             app,

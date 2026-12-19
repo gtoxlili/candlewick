@@ -1,5 +1,5 @@
 //! Finding a pair: a ranked match over the exchange's list of pairs, loaded
-//! on first use and kept while the settings window is open.
+//! on first use and kept while the workspace is open.
 
 use std::{
     future::Future,
@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::Exchange;
+use super::{Exchange, inverse};
 use crate::{
     market::{Candidate, Error, ProviderId, Search},
     model::Instrument,
@@ -124,26 +124,62 @@ const QUOTE_RANK: [&str; 6] = ["USDT", "USDC", "FDUSD", "BTC", "ETH", "BNB"];
 pub async fn search<E: Exchange>(query: &str) -> Search {
     match Cache::of(E::ID).get(E::pairs).await {
         Ok(list) => Search {
-            candidates: rank(&list, &normalize(query))
+            candidates: instruments(&list, query, E::ID)
                 .into_iter()
-                .map(|pair| Candidate {
-                    instrument: pair.instrument(E::ID),
-                    manual: false,
-                    liquidity: None,
-                })
+                .map(|instrument| Candidate { instrument, manual: false, liquidity: None })
                 .collect(),
             notes: Vec::new(),
         },
         Err(e) => {
             log::warn!("cannot load {} pairs: {e}", E::ID.key());
             Search {
-                candidates: parse_pair::<E>(query)
+                candidates: fallback::<E>(query)
                     .map(|instrument| Candidate { instrument, manual: true, liquidity: None })
                     .into_iter()
                     .collect(),
                 notes: vec![t!("error.pairListFailed").to_owned()],
             }
         }
+    }
+}
+
+/// Offer a reciprocal only on a complete match and only if the exchange
+/// doesn't list the requested direction. A bare ticker keeps its usual ranking.
+fn instruments(list: &[Pair], query: &str, provider: ProviderId) -> Vec<Instrument> {
+    let key = normalize(query);
+    let ranked = rank(list, &key);
+    let reversed = if let Some((base, quote)) = query.split_once(['/', '-', '_']) {
+        let (base, quote) = (normalize(base), normalize(quote));
+        if let Some(direct) = list.iter().find(|p| p.base == base && p.quote == quote) {
+            return vec![direct.instrument(provider)];
+        }
+        list.iter().find(|p| p.base == quote && p.quote == base)
+    } else if ranked.iter().any(|p| p.base == key || p.key == key) {
+        None
+    } else {
+        list.iter().find(|p| key.strip_prefix(&p.quote) == Some(&p.base))
+    };
+    if let Some(pair) = reversed {
+        return vec![inverted(provider, &pair.quote, &pair.base)];
+    }
+    ranked.into_iter().map(|pair| pair.instrument(provider)).collect()
+}
+
+fn inverted(provider: ProviderId, base: &str, quote: &str) -> Instrument {
+    let mut view = Instrument::bare(provider, &inverse::symbol(base, quote));
+    view.base = base.to_owned();
+    view.quote = quote.to_owned();
+    view
+}
+
+/// These three liquid markets exist on all supported exchanges. Without
+/// listings, don't send a made-up BTCETH symbol to the socket.
+fn fallback<E: Exchange>(query: &str) -> Option<Instrument> {
+    match normalize(query).as_str() {
+        "BTC" => parse_pair::<E>("BTC/USDT"),
+        "ETH" => parse_pair::<E>("ETH/USDT"),
+        "BTCETH" => Some(inverted(E::ID, "BTC", "ETH")),
+        _ => parse_pair::<E>(query),
     }
 }
 
@@ -245,6 +281,28 @@ mod tests {
         assert_eq!(aeur.symbol, "SOL-AEUR");
         assert_eq!(parse_pair::<Okx>("sol-usdt").unwrap().symbol, "SOL-USDT");
         assert!(parse_pair::<Binance>("USDT").is_none());
+    }
+
+    #[test]
+    fn finds_a_listed_reverse_pair_but_prefers_a_direct_market() {
+        let pairs = [pair("ETH", "BTC"), pair("ETH", "USDT"), pair("BTC", "USDT")];
+        for query in ["btc/eth", "Btc-Eth", "btceth", " BTC _ ETH "] {
+            let hits = instruments(&pairs, query, ProviderId::Okx);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id(), "okx:~BTC-ETH");
+            assert_eq!(hits[0].pair_label(), "BTC/ETH");
+            assert_eq!(fallback::<Okx>(query).unwrap().id(), hits[0].id());
+        }
+        assert_eq!(instruments(&pairs, "btc", ProviderId::Okx)[0].symbol, "BTC-USDT");
+        assert_eq!(instruments(&pairs, "eth/btc", ProviderId::Okx)[0].symbol, "ETH-BTC");
+        assert!(instruments(&pairs, "btc/foobar", ProviderId::Okx).is_empty());
+        assert_eq!(
+            instruments(&[pair("ETH", "BTC"), pair("BTC", "ETH")], "btc/eth", ProviderId::Okx)[0]
+                .symbol,
+            "BTC-ETH"
+        );
+        assert_eq!(fallback::<Binance>("btc").unwrap().symbol, "BTCUSDT");
+        assert_eq!(fallback::<Okx>("ETH").unwrap().symbol, "ETH-USDT");
     }
 
     #[test]

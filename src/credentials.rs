@@ -1,9 +1,7 @@
 //! Account credentials, in `credentials.json` next to the settings, readable
-//! by the user only: Longbridge's and a Tonghuashun key for stock quotes,
+//! by the user only: Longbridge's keys for stock quotes,
 //! exchange API keys for holdings (the app only ever reads with these), and
-//! a CoinGecko key for pool candles and trades on the user's own quota. A
-//! Tonghuashun account's session is thsdk's own file beside them
-//! (`market::ths`); this only records that there is one.
+//! a CoinGecko key for pool candles and trades on the user's own quota.
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -23,30 +21,12 @@ use crate::market::ProviderId;
 pub struct Credentials {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub longbridge: Option<LongbridgeKeys>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ths: Option<ThsKey>,
-    /// Signed in to a Tonghuashun account: the user's watchlist there.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ths_signed_in: bool,
     /// By crypto exchange.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exchanges: BTreeMap<ProviderId, ApiKey>,
     /// Optional: pool data on the user's own CoinGecko quota.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coingecko: Option<CoinGeckoKey>,
-}
-
-/// A Tonghuashun financial data API key, from its key management page.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ThsKey {
-    pub key: String,
-}
-
-// Keeps the secret out of logs.
-impl fmt::Debug for ThsKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ThsKey { .. }")
-    }
 }
 
 /// A CoinGecko API key (Demo or paid), from its developer dashboard.
@@ -154,8 +134,6 @@ mod tests {
                 app_secret: "secret".into(),
                 access_token: "token".into(),
             }),
-            ths: Some(ThsKey { key: "ths-key".into() }),
-            ths_signed_in: true,
             exchanges: [(
                 ProviderId::Okx,
                 ApiKey { key: "key".into(), secret: "secret".into(), passphrase: Some("p".into()) },
@@ -174,16 +152,5 @@ mod tests {
         }
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(load(&path), Credentials::default());
-    }
-
-    // repro: 0.8.10 kept a Tonghuashun web login as `thsAccount: {cookies,
-    // user}`; a file with one must still load, exchange keys and all.
-    #[test]
-    fn an_earlier_tonghuashun_login_is_dropped_not_fatal() {
-        let file = r#"{"thsAccount":{"cookies":[["userid","1"]],"user":"u"},
-            "exchanges":{"okx":{"key":"k","secret":"s","passphrase":"p"}}}"#;
-        let credentials: Credentials = serde_json::from_str(file).unwrap();
-        assert!(!credentials.ths_signed_in);
-        assert_eq!(credentials.exchanges[&ProviderId::Okx].key, "k");
     }
 }
