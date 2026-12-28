@@ -178,7 +178,11 @@ impl Render for DisplaySection {
             let this = this.clone();
             parts::switch_row(
                 "display-show-symbol",
-                t!("settings.display.showSymbol"),
+                if self.source.read(cx).selected_value() == Some(&BarSource::Holdings) {
+                    t!("settings.display.showPortfolioIcon")
+                } else {
+                    t!("settings.display.showSymbol")
+                },
                 settings.show_symbol,
                 false,
                 move |on, _, cx| {
@@ -240,11 +244,15 @@ pub fn samples(
     use crate::i18n::Locale;
 
     let original = api::get_settings(app);
+    let exchange = crate::market::ProviderId::Binance;
+    let previous =
+        app.shared().model().accounts.insert(exchange, crate::portfolio::Account::new(exchange));
     let (window, view) = super::samples::open(cx, app, 680., 480.);
     super::samples::navigate(cx, window, &view, super::Page::MenuBar);
     let section = cx.update(|cx| view.read(cx).display.clone());
     {
         let mut model = app.shared().model();
+        model.settings.holdings_in_bar = true;
         model.settings.show_symbol = false;
         model.settings.show_change = true;
         model.settings.color_scheme = ColorScheme::RedUp;
@@ -265,7 +273,14 @@ pub fn samples(
             render,
         );
     }
-    app.shared().model().settings = original;
+    {
+        let mut model = app.shared().model();
+        model.settings = original;
+        model.accounts.remove(&exchange);
+        if let Some(account) = previous {
+            model.accounts.insert(exchange, account);
+        }
+    }
     app.notify(Topic::Settings);
     super::samples::locale(cx, app, Locale::En);
     cx.update_window(window, |_, window, _| window.remove_window()).unwrap();

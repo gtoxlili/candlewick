@@ -1,10 +1,9 @@
-//! Small pictures drawn pixel-exact at whatever size Windows asks for: the
-//! tray icon (the app icon's price line ending in its dot, in the taskbar's
-//! ink) and the trend marks beside dropdown rows. Shapes are signed distance
-//! fields sampled at pixel centers, which anti-aliases their edges over one
-//! pixel however small the size.
+//! Small pictures drawn at the notification area, menu and ticker's DPI.
+//! The status set uses the shared SVGs. The app logo and menu arrows use
+//! signed distance fields for a one-pixel edge ramp at any size.
 
 use super::color::Rgba;
+use crate::bar::Glyph;
 
 /// Premultiplied RGBA, rows top to bottom.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,6 +59,26 @@ impl Bitmap {
     fn alpha_at(&self, x: u32, y: u32) -> f32 {
         self.pixels[(y * self.size + x) as usize][3]
     }
+}
+
+/// Use the same paths as AppKit, rasterized for this monitor's DPI. Only
+/// coverage comes from the SVG. The system palette supplies the ink.
+pub fn indicator(size: u32, glyph: Glyph, ink: Rgba) -> Bitmap {
+    use resvg::{tiny_skia, usvg};
+
+    let svg = usvg::Tree::from_str(glyph.svg(), &usvg::Options::default()).expect("tray SVG");
+    let scale = size as f32 / svg.size().width();
+    let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("tray size");
+    resvg::render(&svg, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let pixels = pixmap
+        .pixels()
+        .iter()
+        .map(|pixel| {
+            let a = f32::from(pixel.alpha()) / 255.0 * ink.a;
+            [ink.r * a, ink.g * a, ink.b * a, a]
+        })
+        .collect();
+    Bitmap { size, pixels }
 }
 
 /// The price line of `icons/tray-template.svg`, in its 36-unit square.
@@ -168,6 +187,19 @@ mod tests {
 
     const INK: Rgba = Rgba::rgb(255, 255, 255);
     const GREEN: Rgba = Rgba::rgb(48, 209, 88);
+
+    #[test]
+    fn tray_states_are_distinct_at_taskbar_sizes() {
+        for size in [16, 18, 20, 24, 32] {
+            let mut masks = std::collections::HashSet::new();
+            for glyph in Glyph::ALL {
+                let image = indicator(size, glyph, INK);
+                assert!(image.pixels.iter().any(|p| p[3] > 0.9), "{glyph:?}");
+                assert_eq!(image.alpha_at(0, 0), 0.);
+                assert!(masks.insert(image.premultiplied_bgra()), "{glyph:?}");
+            }
+        }
+    }
 
     // The notification area asks for SM_CXSMICON at the taskbar's DPI: 16, 20,
     // 24 and 32 px at 100–200% scaling. Every size gets its own square bitmap.

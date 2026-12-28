@@ -11,7 +11,11 @@ publish = false
 [features]
 # What the native regression test needs: the headless renderer and the menu-bar
 # checks, compiled into the library only when asked for.
-test-support = ["gpui-kit/test-support"]
+test-support = [
+    "gpui-kit/test-support",
+    "objc2-app-kit/NSBitmapImageRep", "objc2-app-kit/NSGraphics",
+    "objc2-app-kit/NSGraphicsContext", "objc2-app-kit/NSImageRep",
+]
 
 [[test]]
 name = "macos_bar"
@@ -75,7 +79,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = [
     "NSObject", "NSOperation", "NSRange", "NSString", "NSURL", "NSUserDefaults",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "block2", "objc2-core-foundation", "NSAppearance", "NSApplication", "NSColorList", "NSAttributedString", "NSButton",
+    "std", "block2", "objc2-core-foundation", "NSAccessibilityProtocols", "NSAppearance", "NSApplication", "NSColorList", "NSAttributedString", "NSButton",
     "NSColor", "NSControl", "NSFont", "NSFontDescriptor", "NSImage", "NSMenu", "NSMenuItem",
     "NSParagraphStyle", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem",
     "NSStringDrawing", "NSText", "NSView", "NSWindow", "NSWorkspace",
@@ -91,6 +95,7 @@ objc2-system-configuration = { version = "0.3", default-features = false, featur
 ] }
 
 [target.'cfg(windows)'.dependencies]
+resvg = { version = "0.49", default-features = false }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite",
@@ -161,6 +166,7 @@ opt-level = 1
 debug = false
 
 [dev-dependencies]
+resvg = { version = "0.49", default-features = false }
 gpui-kit = { version = "1", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
 tempfile = "3"
 tower = { version = "0.5", default-features = false, features = ["util"] }

@@ -10,10 +10,10 @@ use std::{cell::RefCell, error::Error, io::Cursor, sync::Arc};
 
 use objc2::{AnyThread, MainThreadMarker, rc::Retained};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSAttributedStringNSStringDrawing, NSColor,
-    NSFont, NSFontAttributeName, NSFontWeightRegular, NSForegroundColorAttributeName, NSMenu,
-    NSMenuItem, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStatusItem,
-    NSTextAlignment, NSTextTab,
+    NSAccessibility, NSApplication, NSApplicationActivationPolicy,
+    NSAttributedStringNSStringDrawing, NSColor, NSFont, NSFontAttributeName, NSFontWeightRegular,
+    NSForegroundColorAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle,
+    NSParagraphStyleAttributeName, NSStatusItem, NSTextAlignment, NSTextTab,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSMutableAttributedString, NSRange, NSString};
 use tray_icon::{
@@ -301,6 +301,7 @@ impl Ui {
             && (restyle_all || total_changed)
             && let Some(item) = menu.itemAtIndex(0)
         {
+            item.setImage(holdings.total.glyph.map(ticker::template).as_deref());
             item.setAttributedTitle(Some(&styled_row(
                 &holdings.total,
                 &self.fonts.row,
@@ -314,6 +315,7 @@ impl Ui {
             }
             if let Some(item) = menu.itemAtIndex(layout.row(index)) {
                 log::trace!("row {index}: {row:?}");
+                item.setImage(row.glyph.map(ticker::template).as_deref());
                 item.setAttributedTitle(Some(&styled_row(
                     row,
                     &self.fonts.row,
@@ -384,32 +386,33 @@ impl Ui {
     }
 
     fn show(&self, ticker: Option<&Ticker>, mtm: MainThreadMarker) -> Result<()> {
+        let Some(button) = self.status_item.as_ref().and_then(|item| item.button(mtm)) else {
+            return Ok(());
+        };
+        log::trace!("ticker: {ticker:?}");
         match ticker {
             None => {
                 self.tray.set_title(Some(""));
                 self.tray.set_icon_templated(Some(self.icon.clone()))?;
             }
             Some(ticker) if ticker.two_rows => {
-                log::trace!("ticker: {ticker:?}");
-                if let Some(button) = self.status_item.as_ref().and_then(|item| item.button(mtm)) {
-                    button.setImage(Some(&ticker::image(ticker, self.scheme)));
-                }
-                // After the image: the title setter also fits the click target
-                // to the button, whose width the image just changed.
+                button.setImage(Some(&ticker::image(ticker, self.scheme)));
+                // After the image: the title setter fits the click target to
+                // the button, whose width the image just changed.
                 self.tray.set_title(Some(""));
             }
             Some(ticker) => {
-                log::trace!("ticker: {ticker:?}");
-                // Coming from the icon or the drawn block: clear the image
-                // (the icon setter clears whatever the button holds).
-                let was_text = matches!(&self.ticker, Some(Some(shown)) if !shown.two_rows);
-                if !was_text {
-                    self.tray.set_icon(None)?;
-                }
-                self.tray
-                    .set_attributed_title(Some(&attributed(&ticker.line(), &self.fonts.ticker)));
+                button.setImage(ticker.glyph().map(ticker::template).as_deref());
+                let line = match ticker.symbol() {
+                    Some(symbol) => format!("{symbol} {}", ticker.price),
+                    None => ticker.price.clone(),
+                };
+                self.tray.set_attributed_title(Some(&attributed(&line, &self.fonts.ticker)));
             }
         }
+        let label = NSString::from_str(&ticker.map_or_else(|| "Candlewick".into(), Ticker::spoken));
+        button.setAccessibilityLabel(Some(&label));
+        button.setToolTip(Some(&label));
         Ok(())
     }
 }

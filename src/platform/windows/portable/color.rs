@@ -61,8 +61,6 @@ pub const TREND_TINT: f32 = 0.45;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub text: Rgba,
-    /// The stale marker.
-    pub secondary: Rgba,
     /// Behind the ticker under the pointer, and while its dropdown is open.
     pub hover: Rgba,
     pub pressed: Rgba,
@@ -71,13 +69,12 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Windows 11's TextFillColorPrimary/Secondary and SubtleFillColor
+    /// Windows 11's TextFillColorPrimary and SubtleFillColor
     /// Secondary/Tertiary for the mode, with the app's green and red.
     pub const fn taskbar(tone: Tone) -> Self {
         match tone {
             Tone::Dark => Self {
                 text: Rgba::rgb(255, 255, 255),
-                secondary: Rgba::rgb(255, 255, 255).alpha(0.786),
                 hover: Rgba::rgb(255, 255, 255).alpha(0.0605),
                 pressed: Rgba::rgb(255, 255, 255).alpha(0.0419),
                 green: Rgba::rgb(GREEN.1.0, GREEN.1.1, GREEN.1.2),
@@ -85,7 +82,6 @@ impl Palette {
             },
             Tone::Light => Self {
                 text: Rgba::rgb(0, 0, 0).alpha(0.894),
-                secondary: Rgba::rgb(0, 0, 0).alpha(0.62),
                 hover: Rgba::rgb(0, 0, 0).alpha(0.0373),
                 pressed: Rgba::rgb(0, 0, 0).alpha(0.0241),
                 green: Rgba::rgb(GREEN.0.0, GREEN.0.1, GREEN.0.2),
@@ -99,7 +95,6 @@ impl Palette {
     pub fn high_contrast(text: Rgba, highlight: Rgba) -> Self {
         Self {
             text,
-            secondary: text,
             hover: highlight.alpha(0.35),
             pressed: highlight.alpha(0.5),
             green: text,

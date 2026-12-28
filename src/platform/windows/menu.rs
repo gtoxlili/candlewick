@@ -30,7 +30,7 @@ use super::{
     },
 };
 use crate::{
-    bar::{self, Action, Hue, Row, Shape, Slot, View},
+    bar::{self, Action, Glyph, Hue, Row, Shape, Slot, View},
     format::Direction,
     i18n::Locale,
 };
@@ -43,8 +43,9 @@ const CHECK_UPDATE: u32 = 5;
 /// The holdings row (whose submenu opens) and `View Holdings…` inside it.
 const HOLDINGS: u32 = 6;
 const OPEN_HOLDINGS: u32 = 7;
-/// Watchlist row n has this id plus n.
 const SEARCH: u32 = 8;
+const HOLDINGS_STATUS: u32 = 9;
+/// Watchlist row n has this id plus n.
 const FIRST_ROW: u32 = 100;
 /// Row n of the holdings submenu has this id plus n; every one opens the
 /// holdings window.
@@ -192,7 +193,14 @@ impl Open {
                         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &title)?;
                     }
                     Slot::Caption(text) => {
-                        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(escape(text)))?;
+                        let text = escape(text);
+                        AppendMenuW(
+                            menu,
+                            MF_STRING | MF_GRAYED,
+                            HOLDINGS_STATUS as usize,
+                            &HSTRING::from(&text),
+                        )?;
+                        self.shown.push((HOLDINGS_STATUS, text, None));
                     }
                     Slot::Row(_) => {
                         let line = rows.next().expect("a line per row slot");
@@ -226,21 +234,22 @@ impl Open {
         {
             return;
         }
-        let lines: Vec<Line> = priced(view).into_iter().chain(sub(view)).collect();
-        // Shown in the order the menus were built, submenus before their row.
-        if lines.len() != self.shown.len() {
-            return;
-        }
+        let rows = priced(view)
+            .into_iter()
+            .chain(sub(view))
+            .map(|line| (line.id, line.text, marks.for_row(line.row, view)));
+        // The note must change alongside the portfolio icon even when the
+        // subtotal happens to keep the same value.
+        let status = view.holdings.iter().map(|h| (HOLDINGS_STATUS, escape(&h.caption), None));
         let mut changed = false;
-        for line in lines {
-            let Some(index) = self.shown.iter().position(|(id, ..)| *id == line.id) else {
+        for (id, text, mark) in rows.chain(status) {
+            let Some(shown) = self.shown.iter_mut().find(|(key, ..)| *key == id) else {
                 continue;
             };
-            let mark = marks.for_row(line.row, view);
-            if self.shown[index] == (line.id, line.text.clone(), mark) {
+            if shown.1 == text && shown.2 == mark {
                 continue;
             }
-            let mut wide = wide(&line.text);
+            let mut wide = wide(&text);
             let item = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as u32,
                 fMask: MIIM_STRING | MIIM_BITMAP,
@@ -250,8 +259,8 @@ impl Open {
             };
             // SAFETY: an item of our open menu (or its submenu, which a
             // lookup by id reaches); the string outlives the call.
-            if unsafe { SetMenuItemInfoW(self.menu, line.id, false, &item) }.is_ok() {
-                self.shown[index] = (line.id, line.text, mark);
+            if unsafe { SetMenuItemInfoW(self.menu, id, false, &item) }.is_ok() {
+                *shown = (id, text, mark);
                 changed = true;
             }
         }
@@ -320,11 +329,17 @@ fn menu_windows() -> Vec<HWND> {
     found
 }
 
-/// The direction marks, drawn once per size and mode and shared by rows.
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    Status(Glyph),
+    Trend(bool, Hue),
+}
+
+/// The menu marks, drawn once per size and mode and shared by rows.
 #[derive(Default)]
 pub struct Marks {
     key: Option<(u32, Tone, Palette)>,
-    bitmaps: Vec<((bool, Hue), HBITMAP)>,
+    bitmaps: Vec<(Mark, HBITMAP)>,
 }
 
 impl Marks {
@@ -337,21 +352,26 @@ impl Marks {
         }
     }
 
-    /// The mark for a row's move: its change, or else its signed value.
+    /// A status takes the place of the trend mark. The signed change
+    /// remains visible in the price column.
     fn for_row(&mut self, row: &Row, view: &View) -> Option<HBITMAP> {
-        let direction = match &row.change {
-            Some((_, direction)) => *direction,
-            None => row.value.1,
+        let mark = if let Some(glyph) = row.glyph {
+            Mark::Status(glyph)
+        } else {
+            let direction = row.change.as_ref().map_or(row.value.1, |(_, d)| *d);
+            Mark::Trend(direction == Direction::Up, bar::hue(direction, view.scheme)?)
         };
-        let hue = bar::hue(direction, view.scheme)?;
-        let up = direction == Direction::Up;
-        if let Some((_, bitmap)) = self.bitmaps.iter().find(|(key, _)| *key == (up, hue)) {
+        if let Some((_, bitmap)) = self.bitmaps.iter().find(|(key, _)| *key == mark) {
             return Some(*bitmap);
         }
         let (size, _, palette) = self.key?;
-        match draw::menu_bitmap(&glyph::trend_mark(size, up, palette.hue(hue))) {
+        let image = match mark {
+            Mark::Status(glyph) => glyph::indicator(size, glyph, palette.text),
+            Mark::Trend(up, hue) => glyph::trend_mark(size, up, palette.hue(hue)),
+        };
+        match draw::menu_bitmap(&image) {
             Ok(bitmap) => {
-                self.bitmaps.push(((up, hue), bitmap));
+                self.bitmaps.push((mark, bitmap));
                 Some(bitmap)
             }
             Err(e) => {

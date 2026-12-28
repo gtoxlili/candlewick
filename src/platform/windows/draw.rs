@@ -12,13 +12,15 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+                    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                    D2D1_PIXEL_FORMAT,
                 },
+                D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_BITMAP_PROPERTIES,
                 D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
                 D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
                 D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget,
-                ID2D1Factory,
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Bitmap,
+                ID2D1DCRenderTarget, ID2D1Factory,
             },
             DirectWrite::{
                 DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
@@ -44,10 +46,10 @@ use windows_numerics::Vector2;
 
 use super::portable::{
     color::{Palette, Rgba},
-    glyph::Bitmap,
+    glyph::{self, Bitmap},
 };
 use crate::{
-    bar::{self, Ticker},
+    bar::{self, Glyph, Ticker},
     i18n::{self, Locale},
     model::ColorScheme,
 };
@@ -63,7 +65,8 @@ const ROW_SIZE: f32 = 12.0;
 const ROW_PITCH: f32 = 16.0;
 const LINE_SIZE: f32 = 14.0;
 const SYMBOL_GAP: f32 = 6.0;
-const MARKER_GAP: f32 = 4.0;
+const ICON_SIZE: f32 = 18.0;
+const ICON_GAP: f32 = 4.0;
 const WORD_GAP: f32 = 5.0;
 /// The hover plate, as Windows 11 draws it behind taskbar buttons.
 const PLATE_INSET: f32 = 4.0;
@@ -100,7 +103,13 @@ struct Text {
     baseline: f32,
 }
 
+struct CachedIcon {
+    key: (Glyph, u32, Rgba),
+    bitmap: ID2D1Bitmap,
+}
+
 pub struct Painter {
+    icon: RefCell<Option<CachedIcon>>,
     dwrite: IDWriteFactory,
     target: ID2D1DCRenderTarget,
     typography: IDWriteTypography,
@@ -143,6 +152,7 @@ impl Painter {
             })?;
             let (family, cap) = font(&dwrite)?;
             Ok(Self {
+                icon: RefCell::default(),
                 dwrite,
                 target,
                 typography,
@@ -166,13 +176,8 @@ impl Painter {
             .map(|(_, direction)| palette.trend_text(bar::hue(*direction, frame.scheme)));
         let stacked = ticker.two_rows && height / scale >= MIN_TWO_ROW_HEIGHT;
         let head_size = LINE_SIZE * scale;
-        let marker = ticker
-            .stale
-            .then(|| self.text("\u{26A0}\u{FE0E}", head_size, DWRITE_FONT_WEIGHT_REGULAR))
-            .transpose()?;
         let symbol = ticker
-            .symbol
-            .as_deref()
+            .symbol()
             .map(|symbol| self.text(symbol, head_size, DWRITE_FONT_WEIGHT_SEMI_BOLD))
             .transpose()?;
         let head_baseline = ((height + self.cap * head_size) / 2.0).round();
@@ -180,11 +185,13 @@ impl Painter {
         // What goes where: (text, x, baseline, color).
         let mut runs: Vec<(Text, f32, f32, Rgba)> = Vec::new();
         let mut x = PADDING * scale;
-        if let Some(marker) = marker {
-            let width = marker.width;
-            runs.push((marker, x, head_baseline, palette.secondary));
-            x += width + MARKER_GAP * scale;
-        }
+        let icon_size = (ICON_SIZE * scale).round();
+        let icon_rect = ticker.glyph().map(|glyph| {
+            let top = ((height - icon_size) / 2.).round();
+            let left = x.round();
+            x += icon_size + ICON_GAP * scale;
+            (glyph, D2D_RECT_F { left, top, right: left + icon_size, bottom: top + icon_size })
+        });
         if let Some(symbol) = symbol {
             let width = symbol.width;
             runs.push((symbol, x, head_baseline, palette.text));
@@ -260,6 +267,9 @@ impl Painter {
                 .iter()
                 .map(|(_, _, _, fill)| self.target.CreateSolidColorBrush(&color(*fill), None))
                 .collect::<Result<Vec<_>>>()?;
+            let icon = icon_rect
+                .map(|(glyph, _)| self.icon(glyph, icon_size as u32, palette.text))
+                .transpose()?;
             self.target.BeginDraw();
             // Nearly transparent, not transparent: a layered window takes
             // clicks only where its alpha isn't zero.
@@ -280,6 +290,15 @@ impl Painter {
                 };
                 self.target.FillRoundedRectangle(&rounded, brush);
             }
+            if let (Some(icon), Some((_, rect))) = (icon, icon_rect) {
+                self.target.DrawBitmap(
+                    &icon,
+                    Some(&raw const rect),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                );
+            }
             for ((text, x, baseline, _), brush) in runs.iter().zip(&brushes) {
                 let origin = Vector2::new(x.round(), baseline - text.baseline);
                 self.target.DrawTextLayout(
@@ -292,6 +311,32 @@ impl Painter {
             self.target.EndDraw(None, None)?;
         }
         Ok(())
+    }
+
+    /// A quote tick changes the text much more often than the icon.
+    fn icon(&self, glyph: Glyph, size: u32, ink: Rgba) -> Result<ID2D1Bitmap> {
+        let key = (glyph, size, ink);
+        if let Some(icon) = &*self.icon.borrow()
+            && icon.key == key
+        {
+            return Ok(icon.bitmap.clone());
+        }
+        let pixels = glyph::indicator(size, glyph, ink).premultiplied_bgra();
+        // SAFETY: CreateBitmap copies all size × size premultiplied BGRA pixels.
+        let bitmap = unsafe {
+            self.target.CreateBitmap(
+                D2D_SIZE_U { width: size, height: size },
+                Some(pixels.as_ptr().cast()),
+                size * 4,
+                &D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: self.target.GetPixelFormat(),
+                    dpiX: 96.,
+                    dpiY: 96.,
+                },
+            )?
+        };
+        self.icon.replace(Some(CachedIcon { key, bitmap: bitmap.clone() }));
+        Ok(bitmap)
     }
 
     fn text(&self, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<Text> {

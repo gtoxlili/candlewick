@@ -53,6 +53,8 @@ pub(crate) fn verify_closed_menu_refresh(app: &App) {
     shared.model().settings.show_symbol = false;
     bar::request_render(app);
     assert_eq!(button.title().to_string(), "84,002");
+    assert!(button.image().is_none());
+    assert_eq!(button.toolTip().unwrap().to_string(), "BTC 84,002");
 
     shared.model().settings.show_change = true;
     bar::request_render(app);
@@ -76,7 +78,7 @@ pub(crate) fn verify_closed_menu_refresh(app: &App) {
     }
     bar::request_render(app);
     assert_eq!(button.title().to_string(), "ETH 3,001");
-    assert!(button.image().is_none());
+    assert!(button.image().unwrap().isTemplate());
 
     shared.model().settings.watchlist.clear();
     bar::request_render(app);
@@ -182,11 +184,62 @@ fn verify_holdings_menu(app: &App) {
         model.settings.show_change = false;
     }
     bar::request_render(app);
-    assert_eq!(button.title().to_string(), format!("{} $85,500", t!("tray.totalShort")));
+    assert_eq!(button.title().to_string(), "$85,500");
+    assert!(button.image().unwrap().isTemplate());
+    assert_eq!(button.toolTip().unwrap().to_string(), "Total $85,500");
+    shared.model().settings.show_symbol = false;
+    bar::request_render(app);
+    assert_eq!(button.title().to_string(), "$85,500");
+    assert!(button.image().is_none());
+    shared.model().settings.show_symbol = true;
     shared.model().settings.show_change = true;
     bar::request_render(app);
     assert!(button.title().is_empty());
-    assert!(button.image().is_some(), "two-row total");
+    let total = button.image().expect("two-row total");
+    assert_eq!(total.accessibilityDescription().unwrap().to_string(), "Total $85,500 +6.21%");
+    let width = total.size().width;
+    shared.model().accounts.get_mut(&ProviderId::Binance).unwrap().error = Some("timeout".into());
+    bar::request_render(app);
+    assert_eq!(button.image().unwrap().size().width, width, "an error replaces the icon");
+    assert!(button.toolTip().unwrap().to_string().contains("timeout"));
+    shared.model().accounts.get_mut(&ProviderId::Binance).unwrap().error = None;
+    bar::request_render(app);
+    assert_eq!(button.image().unwrap().size().width, width);
+
+    verify_indicator_images(app);
+
+    // The same subtotal is still readable in compact mode. Its status stays
+    // in the menu and in the button's accessible label.
+    i18n::set(Locale::ZhCn);
+    shared.model().manual.entries.push(crate::manual::Holding {
+        id: "etf".into(),
+        updated: 1.,
+        input: crate::manual::Input {
+            platform: "Broker".into(),
+            instrument: ProviderId::Ths.provider().bare("510300.SH").unwrap(),
+            amount: 100.,
+            cost: None,
+        },
+    });
+    bar::request_render(app);
+    let label = "总资产 $85,500 +6.21% · 同花顺未连接 · 部分持仓未计入";
+    assert_eq!(button.toolTip().unwrap().to_string(), label);
+    assert_eq!(button.image().unwrap().size().width, width);
+    shared.model().settings.show_symbol = false;
+    bar::request_render(app);
+    assert!(button.image().unwrap().size().width < width);
+    assert_eq!(button.accessibilityLabel().unwrap().to_string(), label);
+    UI.with_borrow(|ui| {
+        let ui = ui.as_ref().unwrap();
+        let total = ui.menu.as_ref().unwrap().itemAtIndex(0).unwrap();
+        assert!(total.image().unwrap().isTemplate());
+        assert_eq!(
+            titles(ui.submenu.as_ref().unwrap()).last().unwrap(),
+            "同花顺未连接 · 部分持仓未计入"
+        );
+    });
+    shared.model().manual.entries.clear();
+    shared.model().settings.show_symbol = true;
 
     // Another language rebuilds the menu in it, submenu headers included.
     i18n::set(Locale::Ja);
@@ -194,6 +247,7 @@ fn verify_holdings_menu(app: &App) {
     UI.with_borrow(|ui| {
         let ui = ui.as_ref().unwrap();
         let menu = ui.menu.as_ref().unwrap();
+        assert!(button.toolTip().unwrap().to_string().starts_with("総資産 "));
         assert!(titles(menu)[0].starts_with("総資産 USD\t"), "{:?}", titles(menu));
         assert_eq!(titles(menu).last().unwrap(), "Candlewick を終了");
         let rows = titles(ui.submenu.as_ref().unwrap());
@@ -202,4 +256,59 @@ fn verify_holdings_menu(app: &App) {
     });
     i18n::set(Locale::En);
     bar::request_render(app);
+}
+
+/// Exercise the actual drawing handler. Merely inspecting the status button's
+/// image doesn't run it, and wouldn't catch a missing dark-mode glyph.
+fn verify_indicator_images(app: &App) {
+    use crate::bar::Glyph;
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageFileType,
+        NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext,
+    };
+    use objc2_foundation::{NSPoint, NSRect};
+
+    let dir = std::env::var_os("CANDLEWICK_RENDER_DIR").map(std::path::PathBuf::from);
+    let mut sample = bar::view(app).ticker.unwrap();
+    sample.price = "¥128,640".into();
+    sample.change = Some(("−1.83%".into(), crate::format::Direction::Down));
+    // SAFETY: immutable system appearance names.
+    let themes = unsafe { [("light", NSAppearanceNameAqua), ("dark", NSAppearanceNameDarkAqua)] };
+    for (theme, name) in themes {
+        let appearance = NSAppearance::appearanceNamed(name).unwrap();
+        let mut images = std::collections::HashSet::new();
+        for glyph in Glyph::ALL {
+            sample.indicator.glyph = glyph;
+            let image = ticker::image(&sample, ColorScheme::GreenUp);
+            let size = image.size();
+            // SAFETY: null planes ask AppKit to allocate a 2x RGBA bitmap.
+            let rep = unsafe {
+                NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                    NSBitmapImageRep::alloc(), std::ptr::null_mut(), (2. * size.width) as isize,
+                    (2. * size.height) as isize, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
+                ).unwrap()
+            };
+            rep.setSize(size);
+            let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep).unwrap();
+            NSGraphicsContext::saveGraphicsState_class();
+            NSGraphicsContext::setCurrentContext(Some(&context));
+            appearance.performAsCurrentDrawingAppearance(&block2::StackBlock::new(|| {
+                image.drawInRect(NSRect::new(NSPoint::new(0., 0.), size));
+            }));
+            NSGraphicsContext::restoreGraphicsState_class();
+            // SAFETY: the properties dictionary is empty.
+            let png = unsafe {
+                rep.representationUsingType_properties(
+                    NSBitmapImageFileType::PNG,
+                    &NSDictionary::new(),
+                )
+                .unwrap()
+            }
+            .to_vec();
+            if let Some(dir) = &dir {
+                std::fs::write(dir.join(format!("tray-{glyph:?}-{theme}.png")), &png).unwrap();
+            }
+            assert!(images.insert(png), "{theme}: {glyph:?} should have its own silhouette");
+        }
+    }
 }

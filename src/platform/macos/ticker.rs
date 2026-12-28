@@ -3,7 +3,7 @@
 //! width. A status item title is a single line, so that layout is drawn into
 //! an image.
 
-use std::ptr::NonNull;
+use std::{cell::RefCell, collections::HashMap, ptr::NonNull};
 
 use block2::RcBlock;
 use objc2::{AnyThread, rc::Retained, runtime::Bool};
@@ -13,13 +13,14 @@ use objc2_app_kit::{
     NSForegroundColorAttributeName, NSImage, NSImageCacheMode, NSStatusBar,
 };
 use objc2_foundation::{
-    NSArray, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSArray, NSData, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use crate::{
-    bar::{self, Hue, Ticker},
+    bar::{self, Glyph, Hue, Ticker},
     format::Direction,
     model::ColorScheme,
+    ui::theme::{GREEN, RED},
 };
 
 /// The symbol is set like other menu bar text. The rows are sized against
@@ -28,15 +29,55 @@ use crate::{
 const ROW_SIZE: f64 = 9.0;
 const ROW_GAP: f64 = 3.0;
 const SYMBOL_GAP: f64 = 5.0;
-const MARKER_GAP: f64 = 3.0;
+const ICON_SIZE: f64 = 18.0;
+const ICON_GAP: f64 = 4.0;
 /// How much trend color goes into the change. Full red and green glare among
 /// the monochrome menu bar items; a tint of the text color still reads as up
 /// or down at a glance.
 const TREND_TINT: f64 = 0.45;
 
-/// The app's trend colors (`ui::theme`), as sRGB bytes for the light and the
-/// dark appearance.
-use crate::ui::theme::{GREEN, RED};
+fn is_dark(appearance: &NSAppearance) -> bool {
+    // SAFETY: reading immutable AppKit constants.
+    let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    appearance
+        .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark_aqua]))
+        .is_some_and(|best| &*best == dark_aqua)
+}
+
+// AppKit tints a button or menu item's template itself. Inside a two-row
+// image we draw the ink for the *current* appearance, which can change
+// without a price tick. Decode the SVG only once per variant.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Ink {
+    Template,
+    Black,
+    White,
+}
+
+fn icon(glyph: Glyph, ink: Ink) -> Retained<NSImage> {
+    thread_local! {
+        static IMAGES: RefCell<HashMap<(Glyph, Ink), Retained<NSImage>>> = RefCell::default();
+    }
+    IMAGES.with_borrow_mut(|images| {
+        images
+            .entry((glyph, ink))
+            .or_insert_with(|| {
+                let svg = glyph
+                    .svg()
+                    .replace("currentColor", if ink == Ink::White { "white" } else { "black" });
+                let data = NSData::with_bytes(svg.as_bytes());
+                let image =
+                    NSImage::initWithData(NSImage::alloc(), &data).expect("embedded tray SVG");
+                image.setTemplate(ink == Ink::Template);
+                image
+            })
+            .clone()
+    })
+}
+
+pub fn template(glyph: Glyph) -> Retained<NSImage> {
+    icon(glyph, Ink::Template)
+}
 
 /// A color that resolves to its light or dark value for whatever appearance
 /// it is drawn in, as the system's own semantic colors do.
@@ -52,13 +93,9 @@ fn dynamic(name: &str, (light, dark): ((u8, u8, u8), (u8, u8, u8))) -> Retained<
     let provider = RcBlock::new(move |appearance: NonNull<NSAppearance>| -> NonNull<NSColor> {
         // SAFETY: AppKit hands a live appearance to the provider.
         let appearance = unsafe { appearance.as_ref() };
-        // SAFETY: reading immutable AppKit constants.
-        let (aqua, dark_aqua) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
-        let is_dark = appearance
-            .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark_aqua]))
-            .is_some_and(|best| &*best == dark_aqua);
         // The provider returns an autoreleased object, as a method would.
-        let color = Retained::autorelease_return(srgb(if is_dark { dark } else { light }));
+        let color =
+            Retained::autorelease_return(srgb(if is_dark(appearance) { dark } else { light }));
         NonNull::new(color).expect("a color")
     });
     // SAFETY: the block takes and returns the documented types.
@@ -83,8 +120,8 @@ pub fn image(ticker: &Ticker, scheme: ColorScheme) -> Retained<NSImage> {
         NSFont::systemFontOfSize_weight(NSFont::menuBarFontOfSize(0.0).pointSize(), medium);
     let row_font = NSFont::monospacedDigitSystemFontOfSize_weight(ROW_SIZE, medium);
 
-    let marker = ticker.stale.then(|| styled("⚠︎", &symbol_font, &NSColor::secondaryLabelColor()));
-    let symbol = ticker.symbol.as_ref().map(|s| styled(s, &symbol_font, &NSColor::labelColor()));
+    let glyph = ticker.glyph();
+    let symbol = ticker.symbol().map(|s| styled(s, &symbol_font, &NSColor::labelColor()));
     let price = styled(&ticker.price, &row_font, &NSColor::labelColor());
     // Styled at draw time: the tint mixes into the text color of whichever
     // appearance the menu bar is drawing in.
@@ -102,23 +139,26 @@ pub fn image(ticker: &Ticker, scheme: ColorScheme) -> Retained<NSImage> {
     });
 
     let height = NSStatusBar::systemStatusBar().thickness();
-    let marker_width = marker.as_ref().map_or(0.0, |m| (m.size().width + MARKER_GAP).ceil());
+    let icon_width = if glyph.is_some() { ICON_SIZE + ICON_GAP } else { 0.0 };
     let symbol_width = symbol.as_ref().map_or(0.0, |s| (s.size().width + SYMBOL_GAP).ceil());
     let price_width = price.size().width;
     let change_width = change.as_ref().map_or(0.0, |c| c().size().width);
     let column = price_width.max(change_width).ceil();
-    let right = marker_width + symbol_width + column;
+    let right = icon_width + symbol_width + column;
 
     // `drawAtPoint` puts the line's bottom (baseline plus descender) at y.
     let (symbol_cap, symbol_descender) = (symbol_font.capHeight(), symbol_font.descender());
     let (row_cap, row_descender) = (row_font.capHeight(), row_font.descender());
     let draw = RcBlock::new(move |_: NSRect| -> Bool {
         let symbol_y = ((height - symbol_cap) / 2.0).round() + symbol_descender;
-        if let Some(marker) = &marker {
-            marker.drawAtPoint(NSPoint::new(0.0, symbol_y));
+        if let Some(glyph) = glyph {
+            let dark = is_dark(&NSAppearance::currentDrawingAppearance());
+            let origin = NSPoint::new(0.0, ((height - ICON_SIZE) / 2.0).floor());
+            let rect = NSRect::new(origin, NSSize::new(ICON_SIZE, ICON_SIZE));
+            icon(glyph, if dark { Ink::White } else { Ink::Black }).drawInRect(rect);
         }
         if let Some(symbol) = &symbol {
-            symbol.drawAtPoint(NSPoint::new(marker_width, symbol_y));
+            symbol.drawAtPoint(NSPoint::new(icon_width, symbol_y));
         }
         match &change {
             Some(change) => {

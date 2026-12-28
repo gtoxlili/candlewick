@@ -1,6 +1,6 @@
-//! The tray icon: the app's price-line glyph drawn at the exact size the
-//! notification area asks for, in the taskbar's ink, its dot taking the
-//! pinned entry's trend color. Registered with version 4 of the protocol, so
+//! The tray icon follows the ticker, including when the taskbar cannot
+//! host it. Live quotes use the app's price line with a trend-colored dot.
+//! Registered with version 4 of the protocol, so
 //! keyboard users (Win+B, arrows, Enter) can open the dropdown too.
 
 use windows::Win32::{
@@ -20,6 +20,7 @@ use super::{
     portable::{color::Rgba, glyph},
     shell,
 };
+use crate::bar::Glyph;
 
 const ID: u32 = 1;
 
@@ -29,6 +30,7 @@ pub struct Look {
     pub size: u32,
     pub ink: Rgba,
     pub dot: Rgba,
+    pub glyph: Glyph,
 }
 
 pub struct NotifyIcon {
@@ -66,7 +68,11 @@ impl NotifyIcon {
     pub fn update(&mut self, look: Look, tip: &str) {
         let mut flags = NOTIFY_ICON_DATA_FLAGS(0);
         if self.look != Some(look) {
-            match draw::icon(&glyph::tray(look.size, look.ink, look.dot)) {
+            let image = match look.glyph {
+                Glyph::Quote => glyph::tray(look.size, look.ink, look.dot),
+                other => glyph::indicator(look.size, other, look.ink),
+            };
+            match draw::icon(&image) {
                 Ok(icon) => {
                     if let Some(old) = self.icon.replace(icon) {
                         // SAFETY: an icon we created; the shell copied it.

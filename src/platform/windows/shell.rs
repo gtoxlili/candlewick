@@ -72,7 +72,7 @@ use super::{
     ticker::{self, TaskbarTicker},
 };
 use crate::{
-    bar::{self, Action, Ticker, View},
+    bar::{self, Action, Glyph, View},
     platform::Pause,
 };
 
@@ -521,14 +521,15 @@ impl Shell {
         }
         let palette = self.look.taskbar_palette();
         if let Some(view) = &self.view {
-            let dot = match &view.ticker {
-                Some(ticker) if ticker.stale => palette.secondary,
-                Some(Ticker { change: Some((_, direction)), .. }) => {
-                    bar::hue(*direction, view.scheme).map_or(palette.text, |hue| palette.hue(hue))
-                }
-                _ => palette.text,
-            };
-            let look = notify::Look { size: self.icon_size(), ink: palette.text, dot };
+            let glyph = view.ticker.as_ref().map_or(Glyph::Quote, |t| t.indicator.glyph);
+            let dot = view
+                .ticker
+                .as_ref()
+                .filter(|_| glyph == Glyph::Quote)
+                .and_then(|t| t.change.as_ref())
+                .and_then(|(_, direction)| bar::hue(*direction, view.scheme))
+                .map_or(palette.text, |hue| palette.hue(hue));
+            let look = notify::Look { size: self.icon_size(), ink: palette.text, dot, glyph };
             self.notify.update(look, &tooltip(view));
         }
         self.refresh_ticker();
@@ -658,7 +659,9 @@ fn tooltip(view: &View) -> String {
     if let Some(ticker) = &view.ticker {
         lines.push(ticker.spoken());
     }
-    if !view.caption.is_empty() {
+    if !view.caption.is_empty()
+        && !view.ticker.as_ref().is_some_and(|t| t.indicator.note.as_ref() == Some(&view.caption))
+    {
         lines.push(view.caption.clone());
     }
     lines.join("\n")

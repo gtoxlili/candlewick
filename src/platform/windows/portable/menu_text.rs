@@ -48,6 +48,7 @@ mod tests {
 
     fn row(name: &str, price: &str, change: Option<&str>) -> Row {
         Row {
+            glyph: None,
             name: name.to_owned(),
             detail: String::new(),
             value: (price.to_owned(), Direction::Flat),

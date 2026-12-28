@@ -32,7 +32,10 @@
     }
   },
   "tray": {
-    "totalShort": "総資産",
+    "disconnected": "%{source} に未接続",
+    "excluded": "%{source} に未接続 · 一部の保有資産を除外",
+    "partial": "評価できる保有資産のみを集計",
+    "lastPrice": "%{source} の前回の価格を使用中",
     "viewHoldings": "保有資産を表示…",
     "otherAssets": "その他 %{count} 件",
     "readFailedBecause": "%{exchange} を読み込めません：%{error}",

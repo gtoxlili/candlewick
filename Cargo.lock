@@ -1005,6 +1005,7 @@ dependencies = [
  "prost",
  "raw-window-handle",
  "reqwest 0.13.5",
+ "resvg",
  "rustls",
  "rustls-platform-verifier",
  "semver",

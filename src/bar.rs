@@ -5,16 +5,20 @@
 //! Other threads call [`request_render`], which collapses any burst of updates
 //! into one pass on the thread that owns the bar.
 
-use std::{collections::HashMap, sync::atomic::Ordering};
+mod indicator;
+
+pub use indicator::{Glyph, Indicator};
+
+use std::sync::atomic::Ordering;
 
 use crate::app::App;
 
 use crate::{
     format::{self, Direction},
     i18n::{self, Locale},
-    model::{ColorScheme, Instrument, Model, Quote, Session},
+    model::{ColorScheme, Instrument, Model, Session},
     platform,
-    portfolio::Totals,
+    portfolio::{Portfolio, Totals},
     update, window,
 };
 
@@ -22,8 +26,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct View {
     pub watchlist: Vec<Instrument>,
-    /// The total holdings and what they are made of, above the watchlist;
-    /// none without an API key.
+    /// The combined portfolio above the watchlist, if there are holdings.
     pub holdings: Option<Holdings>,
     pub rows: Vec<Row>,
     pub ticker: Option<Ticker>,
@@ -39,6 +42,8 @@ pub struct View {
 /// A dropdown row: `BTC` `/USDT` `84,002.01` `−0.24%`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
+    /// The portfolio, a pinned quote, or an instrument needing attention.
+    pub glyph: Option<Glyph>,
     pub name: String,
     /// Shown dimmed after the name, e.g. `/USDT`.
     pub detail: String,
@@ -53,6 +58,7 @@ pub struct Row {
 impl Row {
     fn new(name: impl Into<String>, detail: impl Into<String>, value: String) -> Self {
         Self {
+            glyph: None,
             name: name.into(),
             detail: detail.into(),
             value: (value, Direction::Flat),
@@ -162,44 +168,41 @@ impl Holdings {
     }
 }
 
-/// What the bar's text shows: plain text on one line, or, with the change
-/// shown, the symbol beside a two-row block (price over change).
+/// One leading icon, a name for a pinned instrument, and one or two rows of figures.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ticker {
-    /// `BTC`, or `ETH/BTC` for a non-USD quote, or `Total`; `None` when
-    /// symbols are hidden.
-    pub symbol: Option<String>,
+    /// Keep the full label even in numbers-only mode, for VoiceOver and hover.
+    name: String,
+    pub indicator: Indicator,
+    show_symbol: bool,
+    portfolio: bool,
     /// `—` until the first quote arrives.
     pub price: String,
     /// The change; set once there is a quote, if the change is shown.
     pub change: Option<(String, Direction)>,
     pub two_rows: bool,
-    /// Prices may be old: the feed is reconnecting, or an account could
-    /// not be read.
-    pub stale: bool,
 }
 
 impl Ticker {
-    /// The one-line title, e.g. `BTC 84,050`.
-    pub fn line(&self) -> String {
-        let mut line = String::new();
-        if self.stale {
-            line.push_str("⚠︎ ");
-        }
-        if let Some(symbol) = &self.symbol {
-            line.push_str(symbol);
-            line.push(' ');
-        }
-        line.push_str(&self.price);
-        line
+    pub fn glyph(&self) -> Option<Glyph> {
+        self.show_symbol.then_some(self.indicator.glyph)
     }
 
-    /// The whole ticker in words, for screen readers and tooltips.
+    pub fn symbol(&self) -> Option<&str> {
+        (self.show_symbol && !self.portfolio).then_some(&self.name)
+    }
+
     pub fn spoken(&self) -> String {
-        match &self.change {
-            Some((change, _)) => format!("{} {change}", self.line()),
-            None => self.line(),
+        let mut text = format!("{} {}", self.name, self.price);
+        if let Some((change, _)) = &self.change {
+            text.push(' ');
+            text.push_str(change);
         }
+        if let Some(note) = &self.indicator.note {
+            text.push_str(" · ");
+            text.push_str(note);
+        }
+        text
     }
 }
 
@@ -291,29 +294,36 @@ pub fn view(app: &App) -> View {
     shared.render_pending.store(false, Ordering::Release);
     let update = update::ready(app);
     let model = shared.model();
-    let portfolio = model.has_holdings().then(|| model.portfolio());
+    let portfolio = model.has_holdings().then(|| {
+        let portfolio = model.portfolio();
+        let indicator = Indicator::portfolio(&model, &portfolio);
+        (portfolio, indicator)
+    });
+    let (rows, caption) = rows(&model);
     View {
         watchlist: model.settings.watchlist.clone(),
-        holdings: portfolio.as_ref().map(holdings),
-        rows: rows(&model.settings.watchlist, &model.quotes),
+        holdings: portfolio.as_ref().map(|(p, indicator)| holdings(p, indicator)),
+        rows,
         ticker: ticker(&model, portfolio.as_ref()),
-        caption: caption(&model),
+        caption,
         scheme: model.settings.color_scheme,
         update,
         locale: i18n::current(),
     }
 }
 
-/// What the bar's text shows: the total holdings when the settings ask for
-/// them and an account exists, else the pinned entry; `None` for neither.
-fn ticker(model: &Model, portfolio: Option<&crate::portfolio::Portfolio>) -> Option<Ticker> {
+/// Show the portfolio when selected and available, else the pinned entry.
+fn ticker(model: &Model, portfolio: Option<&(Portfolio, Indicator)>) -> Option<Ticker> {
     let settings = &model.settings;
-    if let Some(portfolio) = portfolio.filter(|_| settings.holdings_in_bar) {
+    if let Some((portfolio, indicator)) = portfolio.filter(|_| settings.holdings_in_bar) {
         let valuation = &portfolio.valuation;
         let totals =
             portfolio.total.zip(portfolio.change).map(|(total, change)| Totals { total, change });
         return Some(Ticker {
-            symbol: settings.show_symbol.then(|| t!("tray.totalShort").to_owned()),
+            name: t!("common.holdings.total").into(),
+            portfolio: true,
+            indicator: indicator.clone(),
+            show_symbol: settings.show_symbol,
             price: portfolio.total.map_or_else(
                 || "—".to_owned(),
                 |total| {
@@ -335,15 +345,15 @@ fn ticker(model: &Model, portfolio: Option<&crate::portfolio::Portfolio>) -> Opt
                 .and_then(Totals::change_pct)
                 .map(|pct| (format::change_signed(pct), format::direction(pct))),
             two_rows: settings.show_change,
-            stale: portfolio.partial
-                || portfolio.manual_holdings.iter().any(|holding| holding.stale)
-                || model.accounts.values().any(|account| account.error.is_some()),
         });
     }
     let pinned = settings.pinned()?;
     let quote = model.quotes.get(&pinned.id());
     Some(Ticker {
-        symbol: settings.show_symbol.then(|| pinned.short_label()),
+        name: pinned.short_label(),
+        portfolio: false,
+        indicator: Indicator::quote(model, pinned.provider, quote.is_some()),
+        show_symbol: settings.show_symbol,
         price: quote.map_or_else(
             || "—".to_owned(),
             |q| format::price(q.last, format::compact_decimals(q.last, pinned.decimals)),
@@ -353,7 +363,6 @@ fn ticker(model: &Model, portfolio: Option<&crate::portfolio::Portfolio>) -> Opt
             .and_then(|q| format::change_pct(q.last, q.open))
             .map(|pct| (format::change_signed(pct), format::direction(pct))),
         two_rows: settings.show_change,
-        stale: model.stale(pinned.provider),
     })
 }
 
@@ -370,16 +379,17 @@ fn signed(amount: f64, decimals: usize) -> (String, Direction) {
     (text, direction)
 }
 
-fn holdings(portfolio: &crate::portfolio::Portfolio) -> Holdings {
+fn holdings(portfolio: &Portfolio, indicator: &Indicator) -> Holdings {
     let decimals = portfolio.valuation.currency.decimals();
     let totals =
         portfolio.total.zip(portfolio.change).map(|(total, change)| Totals { total, change });
-    let total = Row::new(
+    let mut total = Row::new(
         t!("common.holdings.total"),
         format!(" {}", portfolio.valuation.currency.code()),
         portfolio.total.map_or_else(|| "—".to_owned(), |total| format::price(total, decimals)),
     )
     .with_change(totals.and_then(Totals::change_pct));
+    total.glyph = Some(indicator.glyph);
     let day = portfolio.change.map(|change| Row {
         value: signed(change, decimals),
         ..Row::new(t!("common.holdings.dayPnl"), "", String::new())
@@ -444,14 +454,9 @@ fn holdings(portfolio: &crate::portfolio::Portfolio) -> Holdings {
             }
         })
         .collect();
-    let caption = portfolio
-        .accounts
-        .iter()
-        .find_map(|account| {
-            account.error.as_ref().map(|error| {
-                t!("tray.readFailedBecause", exchange = account.exchange.name(), error = error)
-            })
-        })
+    let caption = indicator
+        .note
+        .clone()
         .or_else(|| {
             let latest = portfolio
                 .accounts
@@ -480,13 +485,26 @@ pub(crate) fn caption(model: &Model) -> String {
         .unwrap_or_default()
 }
 
-fn rows(watchlist: &[Instrument], quotes: &HashMap<String, Quote>) -> Vec<Row> {
-    watchlist
+// The main menu explains the watchlist. A feed used only for holdings
+// already has its own explanation in the holdings submenu.
+fn rows(model: &Model) -> (Vec<Row>, String) {
+    let mut caption = None;
+    let rows = model
+        .settings
+        .watchlist
         .iter()
         .map(|instrument| {
-            let quote = quotes.get(&instrument.id());
+            let quote = model.quotes.get(&instrument.id());
+            let indicator = Indicator::quote(model, instrument.provider, quote.is_some());
+            let glyph = (instrument.pinned || indicator.note.is_some()).then_some(indicator.glyph);
+            if let Some(note) = indicator.note
+                && (instrument.pinned || caption.is_none())
+            {
+                caption = Some(note);
+            }
             let (name, detail) = instrument.row_label();
             Row {
+                glyph,
                 session: quote.and_then(|q| q.session).map(Session::label),
                 ..Row::new(
                     name,
@@ -499,12 +517,126 @@ fn rows(watchlist: &[Instrument], quotes: &HashMap<String, Quote>) -> Vec<Row> {
             }
             .with_change(quote.and_then(|q| format::change_pct(q.last, q.open)))
         })
-        .collect()
+        .collect();
+    (rows, caption.unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::{
+        currency::{Rates, Snapshot},
+        manual,
+        market::{Feed, ProviderId},
+        model::{Quote, Settings, Shared, Status},
+        portfolio::{self, Account, Balance, Wallet},
+    };
+
+    fn total(model: &Model) -> Ticker {
+        let portfolio = model.portfolio();
+        let indicator = Indicator::portfolio(model, &portfolio);
+        let menu = holdings(&portfolio, &indicator);
+        let ticker = ticker(model, Some(&(portfolio, indicator))).unwrap();
+        assert_eq!(menu.total.glyph, ticker.glyph());
+        assert!(ticker.symbol().is_none());
+        if let Some(note) = &ticker.indicator.note {
+            assert_eq!(menu.caption, *note);
+            assert!(ticker.spoken().contains(note));
+        }
+        ticker
+    }
+
+    #[test]
+    fn a_disconnected_source_only_affects_the_prices_that_depend_on_it() {
+        let settings = Settings { holdings_in_bar: true, ..Settings::default() };
+        let (shared, _) =
+            Shared::new(settings, Default::default(), Default::default(), Default::default());
+        let mut model = shared.model();
+        let exchange = ProviderId::Binance;
+        let ths = ProviderId::Ths;
+        model
+            .feeds
+            .insert(ths, Feed { status: Status::NoCredentials, stale: true, ..Default::default() });
+        model.accounts.insert(exchange, Account::new(exchange));
+        assert_eq!(total(&model).glyph(), Some(Glyph::Loading));
+        model.accounts.get_mut(&exchange).unwrap().holdings = Some(portfolio::value(
+            exchange,
+            &[Balance::new(Wallet::Spot, "USDT", 2000.)],
+            &[],
+            &Default::default(),
+        ));
+        assert_eq!(total(&model).glyph(), Some(Glyph::Portfolio));
+
+        let instrument = ths.provider().bare("510300.SH").unwrap();
+        let id = instrument.id();
+        model.manual.entries.push(manual::Holding {
+            id: "etf".into(),
+            updated: 1.,
+            input: manual::Input {
+                platform: "Broker".into(),
+                instrument,
+                amount: 100.,
+                cost: None,
+            },
+        });
+        let subtotal = total(&model);
+        assert_eq!(subtotal.glyph(), Some(Glyph::Partial));
+        assert!(subtotal.spoken().contains(&t!("tray.excluded", source = ths.name())));
+        assert_eq!(subtotal.price, "$2,000");
+        assert!(model.portfolio().partial);
+        model.accounts.get_mut(&exchange).unwrap().error = Some("timeout".into());
+        assert_eq!(total(&model).glyph(), Some(Glyph::Failed));
+        model.accounts.clear();
+        let offline = total(&model);
+        assert_eq!(offline.glyph(), Some(Glyph::Offline));
+        assert_eq!(offline.price, "—");
+
+        model.exchange_rates.snapshot = Some(Snapshot {
+            date: "2026-12-28".into(),
+            usd: Rates { cny: 7., jpy: 150., hkd: 7.8 },
+        });
+        model.quotes.insert(id, Quote { last: 7., open: 6., ..Default::default() });
+        let cached = total(&model);
+        assert_eq!(cached.glyph(), Some(Glyph::Delayed));
+        assert_eq!(cached.price, "$100.00");
+        model.settings.ths_enabled = true;
+        model.feeds.insert(ths, Feed { status: Status::Live, ..Default::default() });
+        assert_eq!(total(&model).glyph(), Some(Glyph::Portfolio));
+        assert!(!model.portfolio().partial);
+    }
+
+    #[test]
+    fn a_pinned_quote_and_its_row_share_one_state() {
+        let (shared, _) = Shared::new(
+            Settings::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let mut model = shared.model();
+        let provider = ProviderId::Binance;
+        let check = |model: &Model, glyph| {
+            let ticker = ticker(model, None).unwrap();
+            assert_eq!(ticker.glyph(), Some(glyph));
+            let (rows, _) = rows(model);
+            assert_eq!(rows[0].glyph, ticker.glyph());
+            assert_eq!(ticker.symbol(), Some("BTC"));
+        };
+        check(&model, Glyph::Loading);
+        let retry = Status::Retrying { retry_in_secs: 3 };
+        model.feeds.insert(provider, Feed { status: retry, stale: true, ..Default::default() });
+        check(&model, Glyph::Offline);
+        model.quotes.insert(
+            "binance:BTCUSDT".into(),
+            Quote { last: 1234., open: 1250., ..Default::default() },
+        );
+        check(&model, Glyph::Delayed);
+        model.feeds.get_mut(&provider).unwrap().status = Status::Paused;
+        check(&model, Glyph::Paused);
+        model.feeds.insert(provider, Feed { status: Status::Live, ..Default::default() });
+        check(&model, Glyph::Quote);
+    }
 
     // A PnL reads with its sign and takes its direction's color; what rounds
     // to zero is flat and unsigned.

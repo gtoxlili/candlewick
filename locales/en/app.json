@@ -32,7 +32,10 @@
     }
   },
   "tray": {
-    "totalShort": "Tot.",
+    "disconnected": "%{source} is disconnected",
+    "excluded": "%{source} is disconnected · Unpriced holdings excluded",
+    "partial": "Only priced holdings are included",
+    "lastPrice": "Using the last price from %{source}",
     "viewHoldings": "View Holdings…",
     "otherAssets": "Others (%{count})",
     "readFailedBecause": "Couldn't read %{exchange}: %{error}",
