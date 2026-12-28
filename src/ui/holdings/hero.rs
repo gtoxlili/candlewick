@@ -8,12 +8,9 @@ use crate::ui::{theme::Palette, widgets};
 
 /// The day's change in percent of what the holdings were worth a day ago.
 pub(super) fn day_pct(total: Option<f64>, change: Option<f64>) -> Option<f64> {
-    match (total, change) {
-        (Some(total), Some(change)) => {
-            (total - change > 0.).then(|| change / (total - change) * 100.)
-        }
-        _ => None,
-    }
+    let change = change?;
+    let previous = total? - change;
+    if previous > 0. { Some(change / previous * 100.) } else { None }
 }
 
 /// The one big number and what the day did to it.

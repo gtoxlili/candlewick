@@ -513,7 +513,7 @@ fn group_thousands(text: &str, from: usize) -> String {
 
 /// 24h change in percent, or `None` when the open price is unusable.
 pub fn change_pct(last: f64, open: f64) -> Option<f64> {
-    (open > 0.0 && last.is_finite()).then(|| (last - open) / open * 100.0)
+    if open > 0.0 && last.is_finite() { Some((last - open) / open * 100.0) } else { None }
 }
 
 /// Direction of a change after rounding to the two decimals we display, so a

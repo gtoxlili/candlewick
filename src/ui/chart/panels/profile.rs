@@ -191,7 +191,7 @@ impl Render for ProfilePanel {
                 let amplitude = stats.and_then(|s| {
                     let (high, low) = (s.high?, s.low?);
                     let close = s.last - s.change?;
-                    (close > 0.).then(|| (high - low) / close * 100.)
+                    if close > 0. { Some((high - low) / close * 100.) } else { None }
                 });
                 facts = facts
                     .child(row(

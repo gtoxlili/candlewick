@@ -51,7 +51,8 @@ pub fn bid_share(book: &Book) -> Option<f64> {
     }
     let bids: f64 = book.bids.iter().map(|level| level.qty).sum();
     let asks: f64 = book.asks.iter().map(|level| level.qty).sum();
-    (bids + asks > 0.0).then(|| bids / (bids + asks) * 100.0)
+    let total = bids + asks;
+    if total > 0.0 { Some(bids / total * 100.0) } else { None }
 }
 
 /// Whether this instrument counts book and trade sizes in whole shares.

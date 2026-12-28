@@ -333,7 +333,7 @@ pub fn cost_basis(app: &App, instrument: &Instrument) -> Option<f64> {
         amount += record.input.amount;
         paid += record.input.amount * cost;
     }
-    (amount > 0.).then(|| paid / amount)
+    if amount > 0. { Some(paid / amount) } else { None }
 }
 
 pub fn get_manual_holdings(app: &App) -> Result<Vec<crate::manual::Holding>, crate::manual::Error> {

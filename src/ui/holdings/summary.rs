@@ -265,7 +265,7 @@ pub fn return_on_margin(position: &PositionValue) -> Option<f64> {
         return None;
     }
     let margin = position.exposure_value.abs() / leverage;
-    (margin > 0.0).then(|| pnl / margin * 100.0)
+    if margin > 0.0 { Some(pnl / margin * 100.0) } else { None }
 }
 
 #[cfg(test)]

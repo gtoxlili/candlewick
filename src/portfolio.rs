@@ -324,7 +324,7 @@ pub fn now_ms() -> f64 {
 
 /// `(last − open) / open` in percent, when there is an `open`.
 pub fn pct(last: f64, open: f64) -> Option<f64> {
-    (open > 0.0).then(|| (last - open) / open * 100.0)
+    if open > 0.0 { Some((last - open) / open * 100.0) } else { None }
 }
 
 /// One exchange's account, as the app keeps it.
@@ -491,8 +491,11 @@ fn merge<'a>(assets: impl Iterator<Item = &'a Asset>) -> Vec<Asset> {
             Some(merged) => {
                 let amount = merged.amount + asset.amount;
                 merged.cost = merged.cost.zip(asset.cost).and_then(|(a, b)| {
-                    (amount != 0.)
-                        .then(|| a * (merged.amount / amount) + b * (asset.amount / amount))
+                    if amount != 0. {
+                        Some(a * (merged.amount / amount) + b * (asset.amount / amount))
+                    } else {
+                        None
+                    }
                 });
                 merged.amount += asset.amount;
                 merged.value = add(merged.value, asset.value);
