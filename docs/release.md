@@ -4,7 +4,7 @@
 
 ## 什么算应用本身
 
-`src`、`Cargo.toml`、`Cargo.lock`、`build.rs`、`Info.plist`、`icons`、`locales` 和 `assets`。`docs/` 或 README 的修改不触发构建。单改工作流、`tests/` 或 `rustfmt.toml` 可以触发 Windows 检查和构建。是否进入发布分支取决于当前版本的标签及其后累计的应用改动。
+`src`、`Cargo.toml`、`Cargo.lock`、`build.rs`、`Info.plist`、`icons`、`locales` 和 `assets`。只改 `docs/`、`showcase/` 或 README 不触发构建。单改工作流、`tests/` 或 `rustfmt.toml` 可以触发 Windows 检查和构建。是否进入发布分支取决于当前版本的标签及其后累计的应用改动。
 
 ## 版本号
 
@@ -16,7 +16,7 @@
 
 提交信息仍使用 Conventional Commits，方便阅读发布说明，但提交类型不再触发次版本号或主版本号递增。
 
-机器人把新版本写进 `Cargo.toml` 和 `Cargo.lock`，提交 `chore: release vX.Y.Z` 并推到 main，安装包从这个提交构建。所以本地推送前先 `git pull --rebase`。
+机器人把新版本写进 `Cargo.toml` 和 `Cargo.lock`，提交 `chore: release vX.Y.Z` 并推到 main，安装包从这个提交构建。若工作流复用未打标签的版本，则从本次触发的提交构建。下次提交前先同步远端 main。
 
 要跳到指定版本（比如 1.0.0），手动把这两个文件改成那个版本再推送。文件里的版本还没有对应的 tag，工作流就原样发布它，不再加一。
 
@@ -32,7 +32,7 @@
 
 两个平台都在 GitHub 托管的机器上构建。构建前对整个工作区运行 `cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace`，包含独立的绘制 crate。macOS 还检查 `cargo fmt --all --check`、离屏视图和 AppKit 状态项。
 
-本地体验使用 `cargo run --release --locked --features preview`，详见 [README](../README.zh-CN.md)。该构建使用单独的身份和配置，不参与自动更新、登录启动、账户与本机助手接入。发布包使用默认特性，不带 `preview` 或 `test-support`。
+本地体验使用 `cargo run --release --locked --features preview`，详见 [使用指南](guide.zh-CN.md#从源码运行)。该构建使用单独的身份和配置，不参与自动更新、登录启动、账户与本机助手接入。发布包使用默认特性，不带 `preview` 或 `test-support`。
 
 全部成功后才创建 Release 和 tag。Release 说明里依次是这次的提交、安装方法和两个安装包的 SHA-256。中途失败不会打 tag，下一次推送会原样重发这个版本，版本号不会跳。
 

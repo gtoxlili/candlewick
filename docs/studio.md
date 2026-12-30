@@ -168,9 +168,9 @@ CANDLEWICK_RENDER_DIR="$out" CANDLEWICK_STUDIO=settlement \
 cargo test --locked --lib public_market_protocols -- --ignored --nocapture
 ```
 
-## 复现 README 画面
+## 复现使用指南插图
 
-三种语言的说明使用同一批离线数据。默认样本时钟在上海时间 2026 年 11 月 6 日下午，基金净值取前一交易日。使用同一平台、字体、时区和缩放比较渲染结果。跨平台时核对布局与刻度，各自的字体栅格化会有差别。
+[使用指南](guide.zh-CN.md)的中、英、日文版共用同一批离线数据。默认样本时钟在上海时间 2026 年 11 月 6 日下午，基金净值取前一交易日。使用同一平台、字体、时区和缩放比较渲染结果。跨平台时核对布局与刻度，各自的字体栅格化会有差别。
 
 ```sh
 out=$(mktemp -d)
@@ -181,6 +181,14 @@ CANDLEWICK_RENDER_DIR="$out" CANDLEWICK_STUDIO=holdings,volume,glance,dial,bread
 ```
 
 `docs/images` 中的 quick、dial、holdings、market、chart 分别对应以上五个前缀。取带语言和外观后缀的 PNG，使用 `cwebp -z 8 -exact input.png -o output.webp` 无损编码。
+
+## README 的桌面演示
+
+[展示素材](../showcase/)使用另一组模拟行情与持仓。三种语言各有一张桌面全景、一段循环演示、速览与时盘两张近景和一张浅色品种图。两部无声短片使用中文界面，分别展示菜单栏和工作区。
+
+应用窗口取自 macOS 版 GPUI 离屏渲染，行情状态项由应用的 AppKit 绘制路径输出。鼠标按下、移动和松开送入测试窗口，再逐帧读回。桌面壁纸、系统菜单栏环境、窗口边缘与指针在画面合成时添加。上述测试命令只输出组件画面。
+
+核对不同镜头时，BTC/USDT 在 14:21:30 为 84,036.27，在 14:30:20 为 83,118.00，到 14:44:10 回到 84,049.95。菜单栏价格旁的百分比按滚动 24 小时计算，速览的「上次看后」从 14:21:30 起算。时盘定格后，系统栏仍在接收新的模拟报价。
 
 ## 添加自己的观察点
 
