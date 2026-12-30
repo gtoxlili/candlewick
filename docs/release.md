@@ -48,9 +48,9 @@
 
 ## 官网与下载
 
-[candlewick.gtio.work](https://candlewick.gtio.work/) 的静态资源与应用分开发版。Cloudflare 直接提供构建后的页面和图片。两部 MP4 经过 [Worker](../site/edge/downloads.mjs) 以支持[字节范围请求](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/#range-requests)，浏览器可跳到任意章节。下载路由为 `/download/macos` 和 `/download/windows` 解析 GitHub 最新正式版的版本号，跳转到对应的 DMG 或 Windows 安装包。版本查询超时或标签不符合约定时，访客会进入 Releases 下载页。日常发布应用无需重新部署官网。若改动 tag 或安装包命名，请同步修改下载路由及测试。
+[candlewick.gtio.work](https://candlewick.gtio.work/) 与应用分开发版。Cloudflare 提供页面和图片。[Worker](../site/edge/downloads.mjs) 将 `/download/macos` 和 `/download/windows` 重定向到 GitHub 最新正式版的对应安装包。查询超时或标签不符合约定时，访客会进入 Releases 下载页。日常发布应用无需重新部署官网。若改动标签或安装包命名，请同步修改下载路由及测试。
 
-用 Node.js 22.19 或更新版本从仓库根目录生成 `site/dist/` 并打包。只有最后一条命令会发布。使用已授权的 Cloudflare CLI 会话，或在运行命令时注入账户 ID 和有部署权限的 API 令牌。
+用 Node.js 22.19 或更新版本从仓库根目录生成 `site/dist/`。这里包含可独立预览的完整站点。[打包脚本](../site/edge/build.mjs) 将页面、图片、响应头、影片索引和路由模块输出到 `site/edge/.cloudflare/output/v1/`。
 
 ```sh
 node site/build.mjs
@@ -58,10 +58,19 @@ cd site/edge
 node --test downloads.test.mjs
 node build.mjs
 npx --yes cf@1.4.0 deploy --prebuilt --dry-run
-npx --yes cf@1.4.0 deploy --prebuilt
 ```
 
-[打包脚本](../site/edge/build.mjs)将页面、静态资源、响应头、影片字节数和路由模块打包在同一版本，输出到本目录的 `.cloudflare/output/v1/`。上线后检查两个下载入口的跳转，核对目标文件与本次 Release。影片应返回 `video/mp4`，字节范围请求应得到 `206`。
+两部 MP4 存在私有 R2 桶 `candlewick-site-films`。Worker 根据索引把固定网址映射到影片的 SHA-256 文件名，跳章时只[读取所需的字节范围](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/#ranged-reads)。只有首次部署或更换影片时才需要从 `site/edge/` 上传影片。保留旧版本引用的对象，方便回滚。上传和部署都使用已授权的 Cloudflare CLI 会话，或在运行时注入账户 ID 与具有相应权限的 API 令牌。
+
+```sh
+for film in ../../showcase/*.mp4; do
+  digest=$(shasum -a 256 "$film" | cut -d ' ' -f 1)
+  npx --yes cf@1.4.0 r2 objects put "$digest.mp4" --bucket-name candlewick-site-films \
+    --file "$film" --content-type video/mp4
+done
+```
+
+确认影片就绪后，在 `site/edge/` 运行 `npx --yes cf@1.4.0 deploy --prebuilt` 发布。上线后检查两个下载入口的跳转，核对目标文件与本次 Release。影片应返回 `video/mp4`，字节范围请求应得到 `206`。
 
 ## Pull request
 

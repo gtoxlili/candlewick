@@ -28,77 +28,55 @@ async function installer(suffix) {
   return latest;
 }
 
-// Workers Static Assets serves whole files. Safari probes a few bytes before
-// it starts a film, then seeks with single byte ranges. Keep only one chunk
-// in flight and stop reading as soon as the requested interval ends.
-async function writeRange(source, destination, skip, remaining) {
-  const writer = destination.getWriter();
-  try {
-    for await (const chunk of source) {
-      if (chunk.byteLength <= skip) {
-        skip -= chunk.byteLength;
-        continue;
-      }
-      const part = chunk.subarray(skip, skip + remaining);
-      await writer.write(part);
-      skip = 0;
-      remaining -= part.byteLength;
-      if (!remaining) break;
-    }
-    await writer.close();
-  } catch (error) {
-    await writer.abort(error).catch(() => {});
+// Ask R2 for just the requested interval. Passing its stream straight through
+// keeps the cost of a seek independent of the distance into the film.
+async function movie(request, bucket, { size, sha256 }) {
+  const etag = '"' + sha256 + '"';
+  const headers = new Headers({
+    "Accept-Ranges": "bytes",
+    "Content-Type": "video/mp4",
+    "Cache-Control": "public, no-transform, max-age=0, must-revalidate",
+    "X-Content-Type-Options": "nosniff",
+    ETag: etag,
+  });
+  if (request.headers.get("If-None-Match") === etag) {
+    return new Response(null, { status: 304, headers });
   }
-}
-
-async function movie(request, assets, size) {
-  const original = new Request(request);
-  original.headers.delete("Range");
-  original.headers.delete("If-Range");
-  const file = await assets.fetch(original);
-  if (file.status !== 200) return file;
-
-  const headers = new Headers(file.headers);
-  headers.set("Accept-Ranges", "bytes");
 
   const range = /^bytes=(\d*)-(\d*)$/i.exec(request.headers.get("Range") ?? "");
   const expected = request.headers.get("If-Range");
-  if (request.method !== "GET" || !range || !(range[1] || range[2]) ||
-      (expected && expected !== headers.get("ETag"))) {
-    return new Response(file.body, { headers });
+  let interval;
+  if (request.method === "GET" && range && (range[1] || range[2]) &&
+      (!expected || expected === etag)) {
+    const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+    const end = range[1] && range[2] ? Math.min(size - 1, Number(range[2])) : size - 1;
+    if (start > end) {
+      headers.set("Content-Range", "bytes */" + size);
+      return new Response(null, { status: 416, headers });
+    }
+    interval = { offset: start, length: end - start + 1 };
+    headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
   }
 
-  const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
-  const end = range[1] && range[2] ? Math.min(size - 1, Number(range[2])) : size - 1;
-  if (start > end) {
-    await file.body.cancel();
-    return new Response(null, {
-      status: 416,
-      headers: { "Content-Range": "bytes */" + size, "Accept-Ranges": "bytes" },
-    });
-  }
-
-  const length = end - start + 1;
-  headers.set("Content-Range", `bytes ${start}-${end}/${size}`);
-  headers.set("Content-Length", String(length));
-  if (length === size) return new Response(file.body, { status: 206, headers });
-  const stream = new FixedLengthStream(length);
-  void writeRange(file.body, stream.writable, start, length);
-  return new Response(stream.readable, { status: 206, headers });
+  const key = sha256 + ".mp4";
+  const file = request.method === "HEAD"
+    ? await bucket.head(key)
+    : await bucket.get(key, interval ? { range: interval } : undefined);
+  if (!file || file.size !== size) return new Response("Film unavailable", { status: 503 });
+  headers.set("Content-Length", String(interval?.length ?? size));
+  return new Response(file.body ?? null, { status: interval ? 206 : 200, headers });
 }
 
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
-    const size = env?.MOVIE_BYTES?.[path];
-    if (size) {
-      return movie(request, env.ASSETS, size);
-    }
+    const film = env?.MOVIES?.[path];
     const suffix = installers.get(path);
-    if (!suffix) return new Response("Not found", { status: 404 });
+    if (!film && !suffix) return new Response("Not found", { status: 404 });
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response(null, { status: 405, headers: { Allow: "GET, HEAD" } });
     }
+    if (film) return movie(request, env.FILMS, film);
     return new Response(null, {
       status: 302,
       headers: {
