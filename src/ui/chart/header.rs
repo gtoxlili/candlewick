@@ -648,7 +648,7 @@ pub(super) fn holding_button(
     model: &Entity<ChartModel>,
     cx: &gpui_kit::App,
 ) -> Option<Button> {
-    model.read(cx).instrument().filter(|i| crate::ui::holdings::registration::eligible(i))?;
+    model.read(cx).instrument().filter(|i| crate::manual::eligible(i))?;
     let app = app.clone();
     let chart = model.clone();
     let title = t!("holdings.manual.here");

@@ -471,8 +471,8 @@ async fn market_now(
     Ok(Json(json!({ "metadata": metadata, "chart": chart, "stats": stats, "book": book })))
 }
 
-/// The instrument an id names: the watchlist's entry when it is one, else
-/// just the source and symbol, which is all reading data takes.
+/// Prefer the same metadata the UI uses for watchlist entries, registered
+/// holdings and alerts. Other symbols can still be read directly.
 fn resolve(app: &App, id: &str) -> Result<Instrument, Failure> {
     let invalid = || {
         failure(
@@ -483,11 +483,7 @@ fn resolve(app: &App, id: &str) -> Result<Instrument, Failure> {
     let (source, symbol) = id.split_once(':').ok_or_else(invalid)?;
     let provider = ProviderId::ALL.into_iter().find(|p| p.key() == source).ok_or_else(invalid)?;
     let bare = provider.provider().bare(symbol).ok_or_else(invalid)?;
-    let shared = app.shared();
-    let model = shared.model();
-    let known =
-        model.settings.watchlist.iter().find(|i| i.provider == provider && i.symbol == bare.symbol);
-    Ok(known.cloned().unwrap_or(bare))
+    Ok(crate::api::known_instrument(app, &bare.id()).unwrap_or(bare))
 }
 
 fn bad_query(rejection: QueryRejection) -> Failure {
@@ -669,7 +665,8 @@ mod tests {
         );
         let app = cx.update(|cx| App::new(cx, runtime.handle().clone(), shared));
         let router = router(app.clone(), 52733, "test-token");
-        let input = json!({"platform":"Broker", "instrument":{"provider":"ths", "symbol":"510300.SH", "base":"510300", "quote":"CNY"}, "amount":100, "cost":3.5});
+        let input = json!({"platform":"Broker", "instrument":{"provider":"ths", "symbol":"510300.SH",
+            "base":"510300", "quote":"CNY", "name":"沪深300ETF", "decimals":3}, "amount":100, "cost":3.5});
         let call = |method: &str, uri: &str, body: Value, authorized: bool, origin: bool| {
             let mut request = axum::http::Request::builder()
                 .method(method)
@@ -704,8 +701,18 @@ mod tests {
         assert!(!dir.path().join("manual-holdings.json").exists());
         let (status, created) = call("POST", "/v1/manual-holdings", input.clone(), true, false);
         assert_eq!(status, StatusCode::CREATED, "{created}");
+        let item = resolve(&app, "ths:510300.sh").ok().unwrap();
+        assert_eq!(item.name.as_deref(), Some("沪深300ETF"));
+        assert_eq!(item.decimals, Some(3));
         let id = created["id"].as_str().unwrap();
         let uri = format!("/v1/manual-holdings/{id}");
+        let index = json!({"platform":"Broker","instrument":{"provider":"ths",
+            "symbol":"000001.SH","base":"000001","quote":"CNY"},"amount":100});
+        assert_eq!(
+            call("POST", "/v1/manual-holdings", index.clone(), true, false).0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(call("PUT", &uri, index, true, false).0, StatusCode::BAD_REQUEST);
         assert_eq!(call("GET", &uri, Value::Null, true, false).1, created);
         assert_eq!(
             call("GET", "/v1/manual-holdings", Value::Null, true, false)

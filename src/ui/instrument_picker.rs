@@ -211,7 +211,7 @@ impl InstrumentPicker {
 
     fn filter(&mut self, items: &mut Vec<crate::market::Candidate>) {
         let original = items.len();
-        items.retain(|c| ui::holdings::registration::eligible(&c.instrument));
+        items.retain(|c| crate::manual::eligible(&c.instrument));
         self.excludes_index |= original != items.len();
     }
 

@@ -118,6 +118,17 @@ pub fn drop_cache(provider: ProviderId) {
     Cache::of(provider).drop_list();
 }
 
+/// An exact listing retains its units and tick size when /market follows
+/// /search. A cold lookup must not substitute a different market or spelling.
+pub(super) fn from_symbol<E: Exchange>(symbol: &str) -> Option<Instrument> {
+    if let Some(list) = Cache::of(E::ID).cached()
+        && let Some(pair) = list.iter().find(|p| p.symbol == symbol)
+    {
+        return Some(pair.instrument(E::ID));
+    }
+    parse_pair::<E>(symbol).filter(|item| item.symbol == symbol)
+}
+
 const LIMIT: usize = 8;
 const QUOTE_RANK: [&str; 6] = ["USDT", "USDC", "FDUSD", "BTC", "ETH", "BNB"];
 
@@ -267,6 +278,27 @@ mod tests {
         // Typed as one word or with a separator, the pair itself comes first.
         assert_eq!(ranked("solbtc")[0], "SOL-BTC");
         assert_eq!(ranked("SOL/BTC")[0], "SOL-BTC");
+    }
+
+    #[test]
+    fn market_lookup_keeps_units_without_a_watchlist() {
+        use crate::market::Provider as _;
+        for (provider, symbol) in [
+            (ProviderId::Binance, "AVAXUSDT"),
+            (ProviderId::Bybit, "AVAXUSDT"),
+            (ProviderId::Okx, "AVAX-USDT"),
+        ] {
+            let item = provider.provider().bare(symbol).unwrap();
+            assert_eq!(item.symbol, symbol);
+            assert_eq!(item.metadata().asset_id, "crypto:AVAX");
+            let chart = provider.provider().chart_spec(&item);
+            assert_eq!(chart.volume_unit.as_deref(), Some("AVAX"));
+            assert_eq!(chart.turnover_unit, "USDT");
+        }
+        let opaque = Binance.bare("UNKNOWNPAIR").unwrap();
+        assert_eq!(opaque.metadata().asset_id, "binance:UNKNOWNPAIR");
+        assert_eq!(Binance.chart_spec(&opaque).volume_unit, None);
+        assert_eq!(Binance.chart_spec(&opaque).link, None);
     }
 
     #[test]

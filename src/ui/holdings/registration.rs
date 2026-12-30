@@ -8,7 +8,7 @@ mod receipt;
 use crate::{
     api,
     app::{App, Topic},
-    manual::{Holding, Input},
+    manual::{Holding, Input, eligible},
     model::{Instrument, Quote},
     ui::{
         self,
@@ -65,12 +65,6 @@ pub struct RegistrationForm {
     problem: Option<SharedString>,
     confirming_removal: bool,
     _subscriptions: Vec<Subscription>,
-}
-
-/// An index is quoted in points. Existing user records still round-trip
-/// through Edit and the by-id API, but new registrations need actual units.
-pub(in crate::ui) fn eligible(item: &Instrument) -> bool {
-    item.metadata().asset_class != crate::market::AssetClass::Index
 }
 
 /// A chart may have a live price even before an instrument is subscribed

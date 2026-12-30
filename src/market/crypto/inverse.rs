@@ -135,9 +135,9 @@ mod tests {
             assert_eq!(spec.volume_unit.as_deref(), Some("BTC"));
             assert_eq!(spec.turnover_unit, "ETH");
             assert!(spec.book_steps.is_empty());
-            let mut listed = provider.bare(native_symbol).unwrap();
-            listed.base = "ETH".into();
-            listed.quote = "BTC".into();
+            let listed = provider.bare(native_symbol).unwrap();
+            assert_eq!(listed.metadata().asset_id, "crypto:ETH");
+            assert_eq!(listed.quote, "BTC");
             assert_eq!(spec.link, provider.chart_spec(&listed).link);
             std::mem::swap(&mut view.base, &mut view.quote);
             assert!(provider.validate(&mut view).is_err());

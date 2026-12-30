@@ -15,6 +15,11 @@ use crate::{
 
 const MAX_HOLDINGS: usize = 500;
 
+/// Index levels and sector points are observations, not units a platform can hold.
+pub(crate) fn eligible(instrument: &Instrument) -> bool {
+    instrument.metadata().asset_class != crate::market::AssetClass::Index
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Input {
@@ -26,6 +31,19 @@ pub struct Input {
 }
 
 impl Input {
+    /// Saved records still load and round-trip. Check eligibility only when a
+    /// write introduces a new instrument, including a replacement via HTTP.
+    fn for_write(self, previous: Option<&Instrument>) -> Result<Self, Error> {
+        let input = self.validated()?;
+        let item = &input.instrument;
+        let unchanged =
+            previous.is_some_and(|old| old.provider == item.provider && old.symbol == item.symbol);
+        if !unchanged && !eligible(item) {
+            return Err(Error::Invalid(t!("capital.indexHint").to_owned()));
+        }
+        Ok(input)
+    }
+
     fn validated(mut self) -> Result<Self, Error> {
         self.platform = self.platform.trim().to_owned();
         if self.platform.is_empty()
@@ -271,7 +289,7 @@ impl Store {
         if self.entries.len() >= MAX_HOLDINGS {
             return Err(Error::Invalid(t!("holdings.manual.limit", max = MAX_HOLDINGS)));
         }
-        let input = input.validated()?;
+        let input = input.for_write(None)?;
         let mut bytes = [0u8; 16];
         SystemRandom::new()
             .fill(&mut bytes)
@@ -296,10 +314,9 @@ impl Store {
     }
 
     pub fn replace(&mut self, path: &Path, id: &str, input: Input) -> Result<Holding, Error> {
-        let input = input.validated()?;
         let mut next = self.entries.clone();
         let entry = next.iter_mut().find(|entry| entry.id == id).ok_or(Error::NotFound)?;
-        entry.input = input;
+        entry.input = input.for_write(Some(&entry.input.instrument))?;
         entry.updated = now_ms();
         let entry = entry.clone();
         self.commit(path, next)?;
@@ -360,6 +377,27 @@ mod tests {
 
     fn directory() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn an_existing_index_record_can_round_trip_without_opening_new_registrations() {
+        let dir = directory();
+        let path = dir.path().join("manual-holdings.json");
+        let index = input(ProviderId::Ths, "000001.SH", "000001", "CNY", 3.);
+        let board = input(ProviderId::Ths, "885525.TI", "885525", "CNY", 4.);
+        let old = Holding { id: "saved".into(), input: index.clone(), updated: 1. };
+        fs::write(&path, serde_json::to_vec(&[old]).unwrap()).unwrap();
+        let mut store = Store::load(&path);
+        assert!(store.error.is_none());
+        for item in [index.clone(), board.clone()] {
+            assert!(matches!(store.create(&path, item), Err(Error::Invalid(_))));
+        }
+        let edited = Input { amount: 5., ..index };
+        store.replace(&path, "saved", edited.clone()).unwrap();
+        assert!(matches!(store.replace(&path, "saved", board), Err(Error::Invalid(_))));
+        assert_eq!(Store::load(&path).entries[0].input, edited);
+        store.remove(&path, "saved").unwrap();
+        assert!(Store::load(&path).entries.is_empty());
     }
 
     // contract: a registered quantity follows its instrument's live price,

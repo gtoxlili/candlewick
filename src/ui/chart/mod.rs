@@ -200,7 +200,7 @@ impl ChartView {
         let mut d = Deck::new(t!("map.price"));
         let model = self.model.read(cx);
         let mode = model.presentation();
-        if model.instrument().is_some_and(crate::ui::holdings::registration::eligible) {
+        if model.instrument().is_some_and(crate::manual::eligible) {
             d.add(Tap("p"), t!("holdings.manual.here"));
         }
         if self.can_link_bookmark(cx) {

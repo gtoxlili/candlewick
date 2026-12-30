@@ -176,7 +176,11 @@ impl<E: Exchange> Provider for E {
             };
         super::InstrumentMeta {
             asset_class: super::AssetClass::Crypto,
-            asset_id: format!("crypto:{}", instrument.base),
+            asset_id: if instrument.base.is_empty() {
+                instrument.id()
+            } else {
+                format!("crypto:{}", instrument.base)
+            },
             quantity_unit: super::QuantityUnit::Tokens,
             price_kind: super::PriceKind::Market,
             usd_conversion,
@@ -207,6 +211,8 @@ impl<E: Exchange> Provider for E {
             let (base, quote) = inverse::split(&symbol)?;
             instrument.base = base.to_owned();
             instrument.quote = quote.to_owned();
+        } else if let Some(pair) = pairs::from_symbol::<E>(&symbol) {
+            return Some(pair);
         }
         (!symbol.is_empty()).then_some(instrument)
     }
@@ -239,13 +245,13 @@ impl<E: Exchange> Provider for E {
                 })
                 .collect(),
             stats_span: StatsSpan::Rolling24h,
-            volume_unit: Some(instrument.base.clone()),
+            volume_unit: (!instrument.base.is_empty()).then(|| instrument.base.clone()),
             turnover_unit: instrument.quote.clone(),
             day_offset: 0,
             book_steps: book::steps(instrument.decimals).into_iter().map(book::price).collect(),
             book: true,
             onchain: false,
-            link: Some(E::link(&inverse::native::<E>(instrument))),
+            link: (!instrument.base.is_empty()).then(|| E::link(&inverse::native::<E>(instrument))),
         }
     }
 
