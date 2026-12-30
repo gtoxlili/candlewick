@@ -48,7 +48,7 @@
 
 ## 官网与下载
 
-[candlewick.gtio.work](https://candlewick.gtio.work/) 的静态资源与应用分开发版。Cloudflare Workers 直接提供构建后的页面、图片和视频。[下载路由](../site/edge/downloads.mjs)只为 `/download/macos` 和 `/download/windows` 解析 GitHub 最新正式版的版本号，跳转到对应的 DMG 或 Windows 安装包。版本查询超时或标签不符合约定时，访客会进入 Releases 下载页。日常发布应用无需重新部署官网。若改动 tag 或安装包命名，请同步修改下载路由及测试。
+[candlewick.gtio.work](https://candlewick.gtio.work/) 的静态资源与应用分开发版。Cloudflare 直接提供构建后的页面和图片。两部 MP4 经过 [Worker](../site/edge/downloads.mjs) 以支持[字节范围请求](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/#range-requests)，浏览器可跳到任意章节。下载路由为 `/download/macos` 和 `/download/windows` 解析 GitHub 最新正式版的版本号，跳转到对应的 DMG 或 Windows 安装包。版本查询超时或标签不符合约定时，访客会进入 Releases 下载页。日常发布应用无需重新部署官网。若改动 tag 或安装包命名，请同步修改下载路由及测试。
 
 用 Node.js 22.19 或更新版本从仓库根目录生成 `site/dist/` 并打包。只有最后一条命令会发布。使用已授权的 Cloudflare CLI 会话，或在运行命令时注入账户 ID 和有部署权限的 API 令牌。
 
@@ -61,7 +61,7 @@ npx --yes cf@1.4.0 deploy --prebuilt --dry-run
 npx --yes cf@1.4.0 deploy --prebuilt
 ```
 
-[打包脚本](../site/edge/build.mjs)只复制前端构建目录和单个下载模块，输出到本目录的 `.cloudflare/output/v1/`。上线后检查两个下载入口的跳转，核对目标文件与本次 Release。影片应返回 `video/mp4`，字节范围请求应得到 `206`。
+[打包脚本](../site/edge/build.mjs)将页面、静态资源、响应头、影片字节数和路由模块打包在同一版本，输出到本目录的 `.cloudflare/output/v1/`。上线后检查两个下载入口的跳转，核对目标文件与本次 Release。影片应返回 `video/mp4`，字节范围请求应得到 `206`。
 
 ## Pull request
 

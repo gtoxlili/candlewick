@@ -1,0 +1,9 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+/
+  Cache-Control: public, no-transform, max-age=0, must-revalidate
+
+/:language/
+  Cache-Control: public, no-transform, max-age=0, must-revalidate
