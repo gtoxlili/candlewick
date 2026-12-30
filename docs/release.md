@@ -4,7 +4,7 @@
 
 ## 什么算应用本身
 
-`src`、`Cargo.toml`、`Cargo.lock`、`build.rs`、`Info.plist`、`icons`、`locales` 和 `assets`。只改 `docs/`、`showcase/` 或 README 不触发构建。单改工作流、`tests/` 或 `rustfmt.toml` 可以触发 Windows 检查和构建。是否进入发布分支取决于当前版本的标签及其后累计的应用改动。
+`src`、`Cargo.toml`、`Cargo.lock`、`build.rs`、`Info.plist`、`icons`、`locales` 和 `assets`。只改 `docs/`、`showcase/`、`site/` 或 README 不触发构建。单改工作流、`tests/` 或 `rustfmt.toml` 可以触发 Windows 检查和构建。是否进入发布分支取决于当前版本的标签及其后累计的应用改动。
 
 ## 版本号
 
@@ -45,6 +45,23 @@
 验签公钥是 `src/update/mod.rs` 里的 `PUBLIC_KEY`，私钥和它的密码是 `release` 环境里的 `CARGO_PACKAGER_SIGN_PRIVATE_KEY` 与 `CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD`，打包工具按这两个名字读取。换掉这对密钥，已经安装的版本就再也收不到更新，所以私钥和密码要另外妥善备份。
 
 应用这边的逻辑在 `src/update/`：启动一分半后检查一次，之后每六小时一次；新版本下载并验证后，等到锁屏或显示器关闭、并且没有打开的窗口时才重新启动。macOS 上先解包到应用旁边的暂存目录，核对应用标识和版本，再换掉旧的 `.app`；换失败会还原旧应用。不想等的话，下拉菜单和设置页里都能立即重启。设置里关掉「自动更新」后，只在手动点「检查更新」时才会检查。
+
+## 官网与下载
+
+[candlewick.gtio.work](https://candlewick.gtio.work/) 的静态资源与应用分开发版。Cloudflare Workers 直接提供构建后的页面、图片和视频。[下载路由](../site/edge/downloads.mjs)只为 `/download/macos` 和 `/download/windows` 解析 GitHub 最新正式版的版本号，跳转到对应的 DMG 或 Windows 安装包。版本查询超时或标签不符合约定时，访客会进入 Releases 下载页。日常发布应用无需重新部署官网。若改动 tag 或安装包命名，请同步修改下载路由及测试。
+
+用 Node.js 22.19 或更新版本从仓库根目录生成 `site/dist/` 并打包。只有最后一条命令会发布。使用已授权的 Cloudflare CLI 会话，或在运行命令时注入账户 ID 和有部署权限的 API 令牌。
+
+```sh
+node site/build.mjs
+cd site/edge
+node --test downloads.test.mjs
+node build.mjs
+npx --yes cf@1.4.0 deploy --prebuilt --dry-run
+npx --yes cf@1.4.0 deploy --prebuilt
+```
+
+[打包脚本](../site/edge/build.mjs)只复制前端构建目录和单个下载模块，输出到本目录的 `.cloudflare/output/v1/`。上线后检查两个下载入口的跳转，核对目标文件与本次 Release。影片应返回 `video/mp4`，字节范围请求应得到 `206`。
 
 ## Pull request
 
