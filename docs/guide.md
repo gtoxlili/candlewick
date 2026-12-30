@@ -64,9 +64,11 @@ Hold ⌘ / Ctrl and click another watchlist entry for a separate workspace. You 
 
 ## Data and accounts
 
+Search `BTC/USDT` to watch or compare the same pair on all three exchanges. Try `bybit:BTC` for one venue or `dex:SOL` for on-chain pools. Check the venue on the highlighted result before pressing Enter.
+
 | Coverage | Connection |
 |---|---|
-| Spot, order book and trades | Public Binance, Bybit or OKX feeds. Search `BTC/ETH` to see a reciprocal quote when only the reverse market is listed |
+| Spot, order book and trades | Watch public Binance, Bybit and OKX quotes side by side. Search `BTC/ETH` to see a reciprocal quote when only the reverse market is listed |
 | US, Hong Kong and mainland Chinese equities | Connect [Longbridge OpenAPI](https://open.longbridge.com/) under Market data. Depth and sessions depend on entitlements |
 | A-shares, indexes, sectors and listed funds | Install the [official Tonghuashun CLI](https://fuyao.aicubes.cn/docs/developer-tools/cli/) separately and connect it in Settings |
 | CNY fund NAVs and Shanghai Au99.99 | Public Eastmoney data. Gold is priced in CNY per gram, with historical reports from the Shanghai Gold Exchange |

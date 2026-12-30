@@ -202,7 +202,7 @@ impl Monitor {
             t!("monitor.nearest")
         };
         let color = current.ink(p);
-        let title = current.alert.instrument.pair_label();
+        let title = current.alert.instrument.quote_label();
         let gap = current.gap().map(editor::gap).unwrap_or_else(|| "—".into());
         let h = f32::from(w.viewport_size().height);
         let compact = h < 678.;
@@ -454,7 +454,7 @@ impl Monitor {
                             .text_size(px(20.))
                             .font_weight(FontWeight::MEDIUM)
                             .truncate()
-                            .child(row.alert.instrument.pair_label()),
+                            .child(row.alert.instrument.quote_label()),
                     ),
             )
             .child(

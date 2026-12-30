@@ -582,7 +582,6 @@ mod tests {
                 .update(cx, |_, window, cx| {
                     window.render_frame(cx);
                     assert!(window.try_find("source-details").is_some());
-                    assert!(window.try_find("exchange-select").is_some());
                     assert_eq!(window.try_find("ths-connect").is_some(), !crate::app::PREVIEW);
                 })
                 .unwrap();

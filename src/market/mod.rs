@@ -18,6 +18,8 @@ pub(crate) use eastmoney::{archive, gold};
 pub(crate) mod hours;
 pub mod longbridge;
 mod okx;
+mod search;
+pub(crate) use search::{Lookup, search};
 #[cfg(test)]
 mod public;
 pub mod ths;
@@ -66,8 +68,7 @@ impl ProviderId {
         Self::Eastmoney,
     ];
 
-    /// The crypto exchanges, one of which the settings pick for every pair
-    /// (`Settings::exchange`).
+    /// Spot venues with independent public feeds and optional accounts.
     pub const EXCHANGES: [Self; 3] = [Self::Binance, Self::Bybit, Self::Okx];
 
     pub fn is_exchange(self) -> bool {
@@ -111,24 +112,6 @@ impl ProviderId {
             Self::Eastmoney => &eastmoney::Eastmoney,
         }
     }
-}
-
-pub(crate) fn search_sources(exchange: ProviderId) -> impl Iterator<Item = ProviderId> {
-    ProviderId::ALL
-        .into_iter()
-        .filter(move |provider| !provider.is_exchange() || *provider == exchange)
-}
-
-/// Every registered source participates in the shared search. Crypto pairs
-/// come from the selected exchange; the other sources are independent of it.
-pub async fn search(exchange: ProviderId, query: &str) -> Search {
-    let searches = search_sources(exchange).map(|provider| provider.provider().search(query));
-    let mut all = Search::default();
-    for found in futures_util::future::join_all(searches).await {
-        all.candidates.extend(found.candidates);
-        all.notes.extend(found.notes);
-    }
-    all
 }
 
 /// Keeps the holdings of each exchange with an API key current, for as

@@ -134,6 +134,66 @@ impl Instrument {
         }
     }
 
+    /// The venue next to a pair. A DEX can have several pools on one
+    /// chain, even with the same token symbols.
+    pub fn source_label(&self) -> String {
+        if self.provider == ProviderId::DexScreener
+            && let Some((_, address)) = self.symbol.split_once('/')
+        {
+            let dex = self.venue.as_ref().and_then(|v| v.dex.as_deref()).unwrap_or("DEX");
+            let tail =
+                address.chars().skip(address.chars().count().saturating_sub(6)).collect::<String>();
+            return format!("{dex} · …{tail}");
+        }
+        self.provider.name().to_owned()
+    }
+
+    pub fn quote_label(&self) -> String {
+        format!("{} · {}", self.pair_label(), self.source_label())
+    }
+
+    /// Name a quote in a compact set (ticker, comparison or legend).
+    /// Add only the fields needed to tell the selected markets apart.
+    pub fn compact_label<'a>(&self, items: impl IntoIterator<Item = &'a Instrument>) -> String {
+        let (name, venue) = self.compact_parts(items);
+        if let Some(source) = venue { format!("{name} · {source}") } else { name }
+    }
+
+    pub fn compact_parts<'a>(
+        &self,
+        items: impl IntoIterator<Item = &'a Instrument>,
+    ) -> (String, Option<String>) {
+        let mut venue = false;
+        let mut quote = false;
+        let mut same_chain = false;
+        for other in items {
+            if self.base != other.base
+                || (self.provider == other.provider && self.symbol == other.symbol)
+            {
+                continue;
+            }
+            venue |= self.provider != other.provider || self.provider == ProviderId::DexScreener;
+            quote |= self.provider.is_exchange()
+                && other.provider.is_exchange()
+                && self.quote != other.quote;
+            same_chain |= self.provider == ProviderId::DexScreener
+                && self.provider == other.provider
+                && self.symbol.split_once('/').map(|p| p.0)
+                    == other.symbol.split_once('/').map(|p| p.0);
+        }
+        let name = if quote { self.pair_label() } else { self.short_label() };
+        let source = venue.then(|| {
+            if self.provider == ProviderId::DexScreener
+                && !same_chain
+                && let Some(v) = &self.venue
+            {
+                return v.chain.clone();
+            }
+            self.source_label()
+        });
+        (name, source)
+    }
+
     /// The dropdown row's name and the dimmed part after it: `BTC` `/USDT`,
     /// `$WIF` ` Solana`, `AAPL` ` 苹果`, `腾讯控股` ` 700`.
     pub fn row_label(&self) -> (String, String) {
@@ -222,16 +282,9 @@ impl Appearance {
 pub struct Settings {
     /// Display unit for portfolio values, independent of market quote units.
     pub currency: crate::currency::Currency,
-    /// The crypto exchange every pair comes from (one of
-    /// [`ProviderId::EXCHANGES`]); the watchlist holds no other's.
-    pub exchange: ProviderId,
     /// Use the official CLI’s current Tonghuashun session.
     pub ths_enabled: bool,
     pub watchlist: Vec<Instrument>,
-    /// Inactive pairs and their previous positions in the shared list.
-    /// Never part of subscriptions, the agent's watchlist or the ticker.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) saved_pairs: BTreeMap<ProviderId, Vec<(usize, Instrument)>>,
     pub show_symbol: bool,
     pub show_change: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,9 +308,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             currency: crate::currency::Currency::default(),
-            exchange: ProviderId::Binance,
             ths_enabled: false,
-            saved_pairs: BTreeMap::new(),
             watchlist: vec![
                 Instrument::preset("BTC", true),
                 Instrument::preset("ETH", false),
@@ -293,57 +344,7 @@ impl Settings {
         settings
     }
 
-    /// Stage a change in the preferences copy. The validated save is atomic,
-    /// including the capacity check after shared symbols have been added.
-    pub fn switch_exchange(&mut self, next: ProviderId) {
-        if self.exchange == next {
-            return;
-        }
-        let previous = self.exchange;
-        let mut retained = Vec::new();
-        let mut shared = Vec::new();
-        for (index, item) in self.watchlist.drain(..).enumerate() {
-            if item.provider == previous {
-                retained.push((index, item));
-            } else {
-                shared.push(item);
-            }
-        }
-        if retained.is_empty() {
-            self.saved_pairs.remove(&previous);
-        } else {
-            self.saved_pairs.insert(previous, retained);
-        }
-        let has_pin = self.holdings_in_bar || shared.iter().any(|item| item.pinned);
-        for (index, mut pair) in self.saved_pairs.remove(&next).unwrap_or_default() {
-            if pair.provider != next {
-                continue;
-            }
-            pair.pinned &= !has_pin;
-            shared.insert(index.min(shared.len()), pair);
-        }
-        self.watchlist = shared;
-        self.exchange = next;
-    }
-
-    pub fn pair_count(&self, exchange: ProviderId) -> usize {
-        if self.exchange == exchange {
-            self.watchlist.iter().filter(|item| item.provider == exchange).count()
-        } else {
-            self.saved_pairs.get(&exchange).map_or(0, Vec::len)
-        }
-    }
-
-    /// The active watchlist contains only one exchange's pairs. The
-    /// settings view parks the others via switch_exchange before saving.
     pub fn validated(mut self) -> Result<Self, String> {
-        if !self.exchange.is_exchange() {
-            return Err(t!("error.unsupportedExchange", name = self.exchange.name()));
-        }
-        let exchange = self.exchange;
-        self.watchlist.retain(|instrument| {
-            !instrument.provider.is_exchange() || instrument.provider == exchange
-        });
         if self.watchlist.len() > MAX_INSTRUMENTS {
             return Err(t!("error.watchlistFull", max = MAX_INSTRUMENTS));
         }
@@ -366,6 +367,21 @@ impl Settings {
             }
         }
         Ok(self)
+    }
+
+    /// Avoid repeating the same venue down a single-source list.
+    pub(crate) fn show_source(&self, item: &Instrument) -> bool {
+        self.watchlist.iter().any(|other| {
+            if item.provider == ProviderId::DexScreener {
+                item.provider == other.provider
+                    && item.base == other.base
+                    && item.symbol != other.symbol
+            } else {
+                item.provider != other.provider
+                    && ((item.provider.is_exchange() && other.provider.is_exchange())
+                        || item.symbol == other.symbol)
+            }
+        })
     }
 
     /// The entry shown in the bar, if any.
@@ -1023,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn another_exchange_takes_the_pairs_off_the_watchlist() {
+    fn one_watchlist_keeps_spot_stocks_and_pools() {
         let mut settings = Settings::default();
         settings.watchlist.push(Instrument {
             provider: ProviderId::Longbridge,
@@ -1045,43 +1061,36 @@ mod tests {
             pinned: false,
             venue: Some(Venue { chain: "Solana".into(), dex: Some("Raydium".into()) }),
         });
-        settings.exchange = ProviderId::Okx;
+        for venue in [ProviderId::Bybit, ProviderId::Okx] {
+            settings.watchlist.push(venue.provider().usdt_pair("BTC").unwrap());
+        }
+        let ids: Vec<_> = settings.watchlist.iter().map(Instrument::id).collect();
         let settings = settings.validated().unwrap();
-        let symbols: Vec<&str> = settings.watchlist.iter().map(|i| i.symbol.as_str()).collect();
-        assert_eq!(symbols, ["AAPL.US", "solana/EP2ib6dYdEeqD8MfE2ezHCxX3kP3K2eLKkirfPm5eyMx"]);
-        assert!(settings.pinned().is_none());
-        let pool = &settings.watchlist[1];
+        assert_eq!(settings.watchlist.iter().map(Instrument::id).collect::<Vec<_>>(), ids);
+        assert_eq!(settings.pinned().unwrap().id(), "binance:BTCUSDT");
+        assert_eq!(settings.symbols()[&ProviderId::Binance], ["BTCUSDT", "ETHUSDT", "SOLUSDT"]);
+        assert_eq!(settings.symbols()[&ProviderId::Okx], ["BTC-USDT"]);
+        assert_eq!(settings.symbols()[&ProviderId::Bybit], ["BTCUSDT"]);
+        let pool = &settings.watchlist[4];
         assert_eq!(pool.short_label(), "$WIF");
         assert_eq!(pool.pair_label(), "$WIF · Solana");
         assert_eq!(pool.row_label(), ("$WIF".to_owned(), " Solana".to_owned()));
 
-        let mut stocks = settings.clone();
-        stocks.exchange = ProviderId::Longbridge;
-        assert!(stocks.validated().is_err());
+        let stored = serde_json::to_vec(&settings).unwrap();
+        let round_trip: Settings = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(round_trip.validated().unwrap(), settings);
     }
 
     #[test]
-    fn inactive_pairs_round_trip_in_place_without_subscribing_or_stealing_a_pin() {
-        let mut settings: Settings = serde_json::from_str("{}").unwrap();
-        let mut gold = ProviderId::Eastmoney.provider().bare("118.AU9999").unwrap();
-        gold.name = Some("黄金".into());
-        settings.watchlist.insert(1, gold.clone());
-        let original = settings.clone().validated().unwrap();
-        settings.switch_exchange(ProviderId::Okx);
-        let mut next = settings.validated().unwrap();
-        assert_eq!(next.pair_count(ProviderId::Binance), 3);
-        assert!(!next.symbols().contains_key(&ProviderId::Binance));
-        assert_eq!(next.watchlist.len(), 1);
-        let bytes = serde_json::to_vec(&next).unwrap();
-        next = serde_json::from_slice(&bytes).unwrap();
-        next.switch_exchange(ProviderId::Binance);
-        assert_eq!(next.clone().validated().unwrap(), original);
-        next.switch_exchange(ProviderId::Bybit);
-        next.watchlist[0].pinned = true;
-        next.switch_exchange(ProviderId::Binance);
-        let next = next.validated().unwrap();
-        assert_eq!(next.pinned().unwrap().id(), gold.id());
-        assert_eq!(next.watchlist.len(), original.watchlist.len());
+    fn spot_venues_share_one_watchlist_limit() {
+        let mut settings = Settings::default();
+        for n in settings.watchlist.len()..MAX_INSTRUMENTS {
+            let venue = ProviderId::EXCHANGES[n % ProviderId::EXCHANGES.len()];
+            settings.watchlist.push(venue.provider().usdt_pair(&format!("COIN{n}")).unwrap());
+        }
+        let mut full = settings.validated().unwrap();
+        full.watchlist.push(ProviderId::Okx.provider().usdt_pair("BTC").unwrap());
+        assert!(full.validated().is_err());
     }
 
     // The bar shows one thing: the total holdings take the pinned entry's place.

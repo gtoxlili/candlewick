@@ -7,7 +7,7 @@
     "watchlistEmpty": "Search for a pair, stock, fund or gold and add it here.",
     "addInstrument": "Add to watchlist",
     "search": "Search",
-    "searchPlaceholder": "Pairs, stocks, funds, gold, on-chain tokens",
+    "searchPlaceholder": "Symbol, name or source, e.g. okx:BTC",
     "searchHint": "Type a code or a name",
     "noResults": "Nothing found",
     "yours": "Yours",
@@ -148,6 +148,7 @@
     "fixed": "Reference %{price}"
   },
   "finder": {
+    "markets": "Market results",
     "stage": "Compare",
     "unstage": "Remove",
     "launch": "Compare %{n}",

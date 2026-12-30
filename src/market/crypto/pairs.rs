@@ -132,7 +132,16 @@ pub(super) fn from_symbol<E: Exchange>(symbol: &str) -> Option<Instrument> {
 const LIMIT: usize = 8;
 const QUOTE_RANK: [&str; 6] = ["USDT", "USDC", "FDUSD", "BTC", "ETH", "BNB"];
 
+pub(crate) fn quote_rank(quote: &str) -> usize {
+    QUOTE_RANK.iter().position(|q| *q == quote).unwrap_or(QUOTE_RANK.len())
+}
+
 pub async fn search<E: Exchange>(query: &str) -> Search {
+    // Never load three directories for an address or a qualified stock code.
+    let key = normalize(query.trim_start_matches('~'));
+    if key.chars().count() > 32 || !key.chars().all(char::is_alphanumeric) {
+        return Search::default();
+    }
     match Cache::of(E::ID).get(E::pairs).await {
         Ok(list) => Search {
             candidates: instruments(&list, query, E::ID)
@@ -148,15 +157,23 @@ pub async fn search<E: Exchange>(query: &str) -> Search {
                     .map(|instrument| Candidate { instrument, manual: true, liquidity: None })
                     .into_iter()
                     .collect(),
-                notes: vec![t!("error.pairListFailed").to_owned()],
+                notes: vec![t!("error.pairListFailed", source = E::ID.name())],
             }
         }
     }
 }
 
-/// Offer a reciprocal only on a complete match and only if the exchange
-/// doesn't list the requested direction. A bare ticker keeps its usual ranking.
+/// An explicit reciprocal ID always keeps its direction. For typed pairs
+/// prefer the direct listing. A bare ticker keeps its usual ranking.
 fn instruments(list: &[Pair], query: &str, provider: ProviderId) -> Vec<Instrument> {
+    if let Some((base, quote)) = inverse::split(&query.to_uppercase()) {
+        return list
+            .iter()
+            .find(|p| p.quote == base && p.base == quote)
+            .map(|_| inverted(provider, base, quote))
+            .into_iter()
+            .collect();
+    }
     let key = normalize(query);
     let ranked = rank(list, &key);
     let reversed = if let Some((base, quote)) = query.split_once(['/', '-', '_']) {
@@ -186,6 +203,9 @@ fn inverted(provider: ProviderId, base: &str, quote: &str) -> Instrument {
 /// These three liquid markets exist on all supported exchanges. Without
 /// listings, don't send a made-up BTCETH symbol to the socket.
 fn fallback<E: Exchange>(query: &str) -> Option<Instrument> {
+    if let Some((base, quote)) = inverse::split(&query.to_uppercase()) {
+        return Some(inverted(E::ID, base, quote));
+    }
     match normalize(query).as_str() {
         "BTC" => parse_pair::<E>("BTC/USDT"),
         "ETH" => parse_pair::<E>("ETH/USDT"),
@@ -211,8 +231,7 @@ fn rank<'a>(pairs: &'a [Pair], query: &str) -> Vec<&'a Pair> {
             } else {
                 return None;
             };
-            let quote =
-                QUOTE_RANK.iter().position(|q| *q == pair.quote).unwrap_or(QUOTE_RANK.len());
+            let quote = quote_rank(&pair.quote);
             Some((matched * 100 + quote, pair))
         })
         .collect();
@@ -250,7 +269,7 @@ fn parse_pair<E: Exchange>(input: &str) -> Option<Instrument> {
 }
 
 /// Upper case without spaces or the separators people type in pair names.
-fn normalize(s: &str) -> String {
+pub(crate) fn normalize(s: &str) -> String {
     s.trim()
         .to_uppercase()
         .chars()
@@ -318,7 +337,7 @@ mod tests {
     #[test]
     fn finds_a_listed_reverse_pair_but_prefers_a_direct_market() {
         let pairs = [pair("ETH", "BTC"), pair("ETH", "USDT"), pair("BTC", "USDT")];
-        for query in ["btc/eth", "Btc-Eth", "btceth", " BTC _ ETH "] {
+        for query in ["btc/eth", "Btc-Eth", "btceth", " BTC _ ETH ", "~BTC-ETH"] {
             let hits = instruments(&pairs, query, ProviderId::Okx);
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].id(), "okx:~BTC-ETH");

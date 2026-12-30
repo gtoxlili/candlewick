@@ -240,10 +240,15 @@ impl Recap {
             let x = stats.map(scale);
             let tone = stats.map_or(p.faint, |n| p.measured(n));
             let color = if active { p.glow } else { p.muted };
-            let id = if line.item.provider.is_exchange() {
+            let id = if line.item.provider.is_exchange()
+                && !self
+                    .lines
+                    .iter()
+                    .any(|l| l.item.base == line.item.base && l.item.provider != line.item.provider)
+            {
                 line.item.pair_label()
             } else {
-                line.item.short_label()
+                line.item.compact_label(self.lines.iter().map(|l| &l.item))
             };
             let exact = pointer.index.map_or_else(
                 || t!("watch.noSample").to_owned(),

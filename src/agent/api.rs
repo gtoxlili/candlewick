@@ -128,8 +128,8 @@ type Answer<T> = Result<Json<T>, Failure>;
 struct Index {
     app: &'static str,
     version: String,
-    /// The crypto exchange the watchlist's pairs and searches come from.
-    exchange: ProviderId,
+    /// Public spot markets can be used together without an account.
+    exchanges: &'static [ProviderId],
     /// Exchanges whose holdings `/v1/portfolio` reads.
     holdings: Vec<ProviderId>,
     manual_holdings: bool,
@@ -141,10 +141,7 @@ struct Index {
 
 async fn index(State(api): State<Api>) -> Json<Index> {
     let shared = api.app.shared();
-    let (exchange, ths_enabled) = {
-        let model = shared.model();
-        (model.settings.exchange, model.settings.ths_enabled)
-    };
+    let ths_enabled = shared.model().settings.ths_enabled;
     let (holdings, stocks) = {
         let credentials = shared.credentials();
         let stocks = [
@@ -164,7 +161,7 @@ async fn index(State(api): State<Api>) -> Json<Index> {
     Json(Index {
         app: "Candlewick",
         version: env!("CARGO_PKG_VERSION").to_owned(),
-        exchange,
+        exchanges: &ProviderId::EXCHANGES,
         holdings,
         manual_holdings: true,
         stocks,
@@ -250,6 +247,7 @@ async fn remove_manual_holding(
 #[serde(rename_all = "camelCase")]
 struct WatchlistEntry {
     id: String,
+    provider: ProviderId,
     metadata: market::InstrumentMeta,
     symbol: String,
     base: String,
@@ -278,6 +276,7 @@ async fn watchlist(State(api): State<Api>) -> Json<Vec<WatchlistEntry>> {
             let id = instrument.id();
             let quote = model.quotes.get(&id);
             WatchlistEntry {
+                provider: instrument.provider,
                 metadata: instrument.metadata(),
                 symbol: instrument.symbol.clone(),
                 base: instrument.base.clone(),
@@ -306,6 +305,8 @@ struct SearchQuery {
 #[derive(Serialize)]
 struct Found {
     id: String,
+    /// The directory was unavailable and the symbol is unverified.
+    manual: bool,
     metadata: market::InstrumentMeta,
     instrument: Instrument,
     /// A pool's liquidity in USD.
@@ -319,17 +320,14 @@ struct Searched {
     notes: Vec<String>,
 }
 
-async fn search(
-    State(api): State<Api>,
-    query: Result<Query<SearchQuery>, QueryRejection>,
-) -> Answer<Searched> {
+async fn search(query: Result<Query<SearchQuery>, QueryRejection>) -> Answer<Searched> {
     let Query(SearchQuery { q }) = query.map_err(bad_query)?;
-    let exchange = api.app.shared().model().settings.exchange;
-    let searched = market::search(exchange, &q).await;
+    let searched = market::search(&q).await;
     let found = searched
         .candidates
         .into_iter()
         .map(|c| Found {
+            manual: c.manual,
             id: c.instrument.id(),
             metadata: c.instrument.metadata(),
             instrument: c.instrument,
@@ -632,7 +630,10 @@ mod tests {
                 serde_json::from_slice::<Value>(&bytes).unwrap()
             })
         };
-        assert_eq!(get("/v1")["intervals"]["eastmoney"], json!([86400]));
+        let index = get("/v1");
+        assert!(index.get("exchange").is_none());
+        assert_eq!(index["exchanges"], json!(["binance", "bybit", "okx"]));
+        assert_eq!(index["intervals"]["eastmoney"], json!([86400]));
         let watchlist = get("/v1/watchlist");
         assert_eq!(watchlist[0]["id"], "eastmoney:150.000216");
         assert_eq!(watchlist[0]["quote"], "CNY");
@@ -641,6 +642,17 @@ mod tests {
         assert_eq!(watchlist[1]["metadata"]["quantityUnit"], "grams");
         assert_eq!(watchlist[0]["last"], 3.0022);
         assert_eq!(watchlist[1]["last"], 874.);
+        for venue in ProviderId::EXCHANGES {
+            let btc = venue.provider().usdt_pair("BTC").unwrap();
+            crate::api::add_to_watchlist(&app, btc).unwrap();
+        }
+        let list = get("/v1/watchlist");
+        for (i, id) in ["binance:BTCUSDT", "bybit:BTCUSDT", "okx:BTC-USDT"].iter().enumerate() {
+            let row = &list[i + 2];
+            assert_eq!(row["id"], *id);
+            assert_eq!(row["provider"], index["exchanges"][i]);
+            assert_eq!(row["metadata"]["assetId"], "crypto:BTC");
+        }
         // Routes resolve the source even for a symbol outside the watchlist.
         assert_eq!(get("/v1/trades?id=eastmoney:150.002611"), json!([]));
         assert!(app.shared().model().manual.entries.is_empty());

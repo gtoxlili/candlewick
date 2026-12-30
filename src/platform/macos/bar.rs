@@ -668,7 +668,7 @@ fn build_menu(layout: &Layout, holdings: Option<&Holdings>) -> Result<Menu> {
     } else {
         for instrument in watchlist {
             let id = format!("{INSTRUMENT_PREFIX}{}", instrument.id());
-            menu.append(&MenuItem::with_id(id, instrument.pair_label(), true, None))?;
+            menu.append(&MenuItem::with_id(id, instrument.quote_label(), true, None))?;
         }
         // Status caption, styled and shown/hidden natively by `set_caption`.
         menu.append(&MenuItem::with_id("status", "", false, None))?;

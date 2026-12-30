@@ -7,7 +7,7 @@
     "watchlistEmpty": "搜索币对、股票、基金或黄金，加入这里。",
     "addInstrument": "加入自选",
     "search": "搜索",
-    "searchPlaceholder": "币对、股票、基金、黄金、链上代币",
+    "searchPlaceholder": "代码、名称或指定来源，如 okx:BTC",
     "searchHint": "输入代码或名称",
     "noResults": "没有找到",
     "yours": "我的",
@@ -148,6 +148,7 @@
     "fixed": "基准 %{price}"
   },
   "finder": {
+    "markets": "行情结果",
     "stage": "加入对照",
     "unstage": "移出对照",
     "launch": "对照 %{n} 项",

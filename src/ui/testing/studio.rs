@@ -45,6 +45,7 @@ mod stream;
 mod study;
 mod sweep;
 mod trial;
+mod venues;
 mod voice;
 mod volume;
 
@@ -258,6 +259,7 @@ const SCENES: &[Scene] = &[
     ("exposure", Studio::exposure),
     ("access", Studio::access),
     ("finder", Studio::finder),
+    ("venues", Studio::venues),
     ("texture", Studio::texture_burst),
     ("gold", Studio::gold),
     ("faults", Studio::faults),
@@ -311,13 +313,13 @@ pub fn run() {
     let names = std::env::var("CANDLEWICK_STUDIO").unwrap_or_default();
     if names == "list" {
         println!("Offline scenes  {}", SCENES.iter().map(|s| s.0).collect::<Vec<_>>().join(","));
-        println!("Network only    public, settlement");
+        println!("Network only    public, public-venues, settlement");
         println!("Local script    play");
         return;
     }
     // A mistyped scene must never look like a successful visual check.
     let requested: Vec<_> = names.split(',').map(str::trim).collect();
-    if !matches!(names.as_str(), "" | "public" | "settlement" | "play") {
+    if !matches!(names.as_str(), "" | "public" | "public-venues" | "settlement" | "play") {
         for name in &requested {
             assert!(
                 SCENES.iter().any(|s| s.0 == *name),
@@ -353,8 +355,12 @@ pub fn run() {
         studio.capture.finish();
         return;
     }
-    if names == "public" {
-        studio.public_markets();
+    if matches!(names.as_str(), "public" | "public-venues") {
+        if names == "public-venues" {
+            studio.public_venues();
+        } else {
+            studio.public_markets();
+        }
         studio.capture.finish();
         println!("studio: public feeds passed");
         return;

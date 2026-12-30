@@ -112,7 +112,6 @@
   },
   "error": {
     "saveFailed": "无法保存设置：%{error}",
-    "unsupportedExchange": "不支持的交易所：%{name}",
     "watchlistFull": "最多添加 %{max} 个",
     "duplicate": "重复添加：%{symbol}",
     "onePinned": "菜单栏只能显示一个",
@@ -138,7 +137,7 @@
     "invalidPair": "无效的交易对：%{symbol}",
     "pairMismatch": "交易对与币种不匹配：%{symbol}",
     "unsupportedInterval": "不支持的周期：%{seconds} 秒",
-    "pairListFailed": "交易对列表加载失败，请输入完整交易对，如 SOL/USDT",
+    "pairListFailed": "%{source} 币对列表加载失败，可输入完整币对，如 SOL/USDT",
     "exchangeReply": "%{message}（%{code}）",
     "clockSkew": "系统时间不准，请校准后重试",
     "keyNotFound": "API Key 不存在",
@@ -175,7 +174,6 @@
     "noConfigDir": "找不到配置目录",
     "agentServer": "无法启动本机接口：%{error}",
     "agentSkill": "无法写入 skill：%{error}",
-    "otherExchange": "自选只放%{exchange}的币对；要加入这一个，请在「设置 → 行情数据」里换成它的交易所。",
     "originalProtected": "原文件无法读取，已保留原件，未写入更改。"
   }
 }

@@ -47,7 +47,7 @@ impl MarketView {
             let id = row.id.clone();
             let ink = color(i, p);
             let instrument = row.instrument.clone();
-            let title = t!("study.view", name = row.instrument.pair_label());
+            let title = t!("study.view", name = row.instrument.quote_label());
             let price = |time: Option<i64>| time.and_then(|at| layer.series.at(at));
             let number = |v: f64| format::quote(v, row.instrument.decimals);
             let bookmark = start
@@ -70,13 +70,13 @@ impl MarketView {
                 .items_center()
                 .gap(px(7.))
                 .child(div().size(px(8.)).rounded_full().bg(ink))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(row.instrument.pair_label()),
-                )
+                .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(
+                    if compact {
+                        row.instrument.quote_label()
+                    } else {
+                        row.instrument.pair_label()
+                    },
+                ))
                 .child(Icon::new(IconName::ArrowUpRight).size(px(12.)).text_color(p.faint));
             let provider = if layer
                 .series

@@ -48,6 +48,7 @@ impl Preview {
         let phase = if self.shutter.is_none() { self.reveal.phase(370., w, cx) } else { 1. };
         let short = w.viewport_size().height < px(452.);
         let docked = compact(w);
+        let showing_quote = self.selected.is_some();
         let dock = |image: AnyElement, title: String, value: String, detail: String| {
             div()
                 .flex()
@@ -75,7 +76,12 @@ impl Preview {
                                 .text_color(p.foreground)
                                 .child(value),
                         )
-                        .child(div().truncate().child(detail)),
+                        .child(
+                            div()
+                                .truncate()
+                                .when(showing_quote, |d| d.text_color(p.glow))
+                                .child(detail),
+                        ),
                 ))
         };
         let body = div()
@@ -130,11 +136,11 @@ impl Preview {
                         item.symbol.clone()
                     };
                     let detail = if row.stale {
-                        t!("watch.old").into()
+                        format!("{} · {}", item.source_label(), t!("watch.old"))
                     } else if row.quote.is_some() {
-                        row.stamp()
+                        format!("{} · {}", item.source_label(), row.stamp())
                     } else {
-                        item.provider.name().into()
+                        item.source_label()
                     };
                     let width = f32::from(w.viewport_size().width);
                     let trail = if width >= 530. && row.has_trail() {
@@ -173,12 +179,37 @@ impl Preview {
                     .into_any_element();
                 }
                 let scale = gauge.extent.map(|n| format!("±{}%", format::amount(n)));
-                let mut header = vec![class_name(row.class), item.provider.name()];
+                let mut header = vec![class_name(row.class)];
                 header.extend(row.session);
                 let name = InstrumentName::of(item);
                 let quote = item.quote.clone();
                 let mut view = body
-                    .child(line().child(header.join("  ·  ")))
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("finder-source")
+                                    .test_support()
+                                    .aria_label(item.provider.name())
+                                    .flex_shrink_0()
+                                    .text_color(p.glow)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(item.provider.name()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("·  {}", header.join("  ·  "))),
+                            ),
+                    )
                     .child(title().child(format!("{}{}", name.name, name.detail)))
                     .child(
                         art()

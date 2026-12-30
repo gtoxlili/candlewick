@@ -2,9 +2,8 @@
 //! Owns debouncing, cancellation, stale-result rejection and keyboard selection.
 
 use crate::{
-    api,
     app::{App, Topic},
-    market::Search,
+    market::{Lookup, Search},
     model::Instrument,
     ui::{self, theme::Palette},
 };
@@ -55,7 +54,6 @@ pub struct InstrumentPicker {
     scroll: ScrollHandle,
     generation: SearchGeneration,
     search_task: Option<Task<()>>,
-    shown_exchange: crate::market::ProviderId,
     _subscriptions: Vec<Subscription>,
     _observers: Vec<Task<()>>,
 }
@@ -79,7 +77,7 @@ impl InstrumentPicker {
         let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
-                if this.selected.as_ref().is_some_and(|item| item.pair_label() == query) {
+                if this.selected.as_ref().is_some_and(|item| item.quote_label() == query) {
                     return;
                 }
                 if this.selected.take().is_some() {
@@ -89,22 +87,11 @@ impl InstrumentPicker {
                 this.search(Duration::from_millis(200), cx);
             }
         });
-        let observers = vec![
-            ui::observe_in(&app, Topic::Locale, window, cx, move |this: &mut Self, w, cx| {
+        let observers =
+            vec![ui::observe_in(&app, Topic::Locale, window, cx, move |this: &mut Self, w, cx| {
                 this.input.update(cx, |input, cx| input.set_placeholder(placeholder(), w, cx));
-            }),
-            ui::observe(&app, Topic::Settings, cx, |this, cx| {
-                let exchange = api::get_settings(&this.app).exchange;
-                if exchange != this.shown_exchange {
-                    this.shown_exchange = exchange;
-                    if this.selected.is_none() {
-                        this.search(Duration::ZERO, cx);
-                    }
-                }
-            }),
-        ];
+            })];
         Self {
-            shown_exchange: api::get_settings(&app).exchange,
             app,
             prefix,
             input,
@@ -138,7 +125,7 @@ impl InstrumentPicker {
         self.results = None;
         self.loading = false;
         self.active = None;
-        self.query = selected.as_ref().map(Instrument::pair_label).unwrap_or_default();
+        self.query = selected.as_ref().map(Instrument::quote_label).unwrap_or_default();
         let lost = self.selected.is_some() && selected.is_none();
         self.selected = selected;
         if lost {
@@ -154,22 +141,26 @@ impl InstrumentPicker {
         self.search_task = None;
         self.results = None;
         self.active = None;
-        self.loading = !self.query.trim().is_empty();
-        if !self.loading {
+        self.loading = !Lookup::parse(&self.query).term.is_empty();
+        if self.query.trim().is_empty() {
             cx.notify();
             return;
         }
         let app = self.app.clone();
-        let exchange = self.shown_exchange;
         let query = self.query.trim().to_owned();
         self.scroll.set_offset(Default::default());
         let mut candidates = ui::discovery::local(&app.shared().model(), &query, true);
         self.filter(&mut candidates);
+        let local_count = candidates.len();
         self.results = Some(Search { candidates, ..Default::default() });
+        if !self.loading {
+            cx.notify();
+            return;
+        }
         let timer = cx.background_executor().timer(delay);
         self.search_task = Some(cx.spawn(async move |view, cx| {
             timer.await;
-            let mut sources = ui::discovery::Sources::query(&app, exchange, query);
+            let mut sources = ui::discovery::Sources::query(&app, &query);
             while let Some((mut result, done)) = sources.next().await {
                 if view
                     .update(cx, |this, cx| {
@@ -190,6 +181,11 @@ impl InstrumentPicker {
                                 .into_iter()
                                 .filter(|c| seen.insert(c.instrument.id())),
                         );
+                        // Once the user navigates, late results append without
+                        // moving the highlighted quote to a different row.
+                        if this.active.is_none() {
+                            Lookup::parse(&query).rank(&mut results.candidates[local_count..]);
+                        }
                         results.notes.append(&mut result.notes);
                         cx.notify();
                         true
@@ -293,11 +289,11 @@ impl InstrumentPicker {
                 } else if let Some(usd) = candidate.liquidity {
                     format!(
                         "{}  ·  {}",
-                        item.provider.name(),
+                        item.source_label(),
                         t!("settings.watchlist.liquidity", value = crate::format::compact(usd))
                     )
                 } else {
-                    item.provider.name().to_owned()
+                    item.source_label()
                 };
                 list =
                     list.child(
@@ -357,6 +353,8 @@ impl InstrumentPicker {
                                                 .text_size(px(11.))
                                                 .text_color(if candidate.manual {
                                                     p.amber
+                                                } else if self.active() == Some(index) {
+                                                    p.glow
                                                 } else {
                                                     p.muted
                                                 })
@@ -407,10 +405,7 @@ fn candidate_labels(item: &Instrument) -> (String, String) {
             parts.push(name.clone());
         }
         if let Some(venue) = &item.venue {
-            match &venue.dex {
-                Some(dex) => parts.push(format!("{} · {dex}", venue.chain)),
-                None => parts.push(venue.chain.clone()),
-            }
+            parts.push(venue.chain.clone());
         }
         return (item.base.clone(), parts.join(" · "));
     }

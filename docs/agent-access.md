@@ -10,10 +10,10 @@
 
 | 端点 | 口径 |
 |---|---|
-| `GET /v1` | 版本、已连接来源与可查周期 |
+| `GET /v1` | `exchanges` 给出全部现货交易所。`holdings` 列出配置了账户的交易所。另有版本、证券来源与各来源可查周期 |
 | `GET /v1/portfolio` | 默认显示单位跟随设置。检查 `valuation.currency`、`partial`、各账户 `updated` 与 `error`。窗口内临时切换不影响此处 |
 | `/v1/manual-holdings` | 集合可 GET、POST，单项可 GET、PUT、DELETE。与界面共用登记、持久化和订阅逻辑。行情从标的读取 |
-| `GET /v1/search` 和 `GET /v1/watchlist` | 搜索的 `instrument` 可以用于登记。自选保留上次收到的价格，读取时留意来源和收到时间 |
+| `GET /v1/search` 和 `GET /v1/watchlist` | `q=BTC` 跨来源查找，`q=okx%3ABTC` 限定 OKX。`manual: true` 表示代码未经目录核实。登记使用选定结果的 `instrument`。自选按 `id` 区分同名报价，读取时留意 `provider` 与收到时间 |
 | `GET /v1/history` 和 `GET /v1/candles` | 前者区分净值与 OHLC，后者拒绝净值。行情来源连接故障时可返回上金所的 Au99.99 档案日线。此时响应头有 `X-Candlewick-History-Source: sge` |
 | `GET /v1/trades` | v1 的 `sell` 是布尔值。长桥的下行映射为 true，上行和中性均映射为 false。不能由此还原股票主动买卖量 |
 | `GET /v1/market` | 获得第一份统计和盘口后即结束，最多等待 8 秒。没有盘口能力时只等统计。长桥普通时段的高低和成交统计可与延长时段的最新价并列 |

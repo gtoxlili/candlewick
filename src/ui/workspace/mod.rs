@@ -77,7 +77,7 @@ pub fn title(route: &Route) -> String {
         Route::Comparison => format!("{} · {}", crate::app::NAME, t!("study.title")),
         Route::Holding(_) => format!("{} · {}", crate::app::NAME, t!("capital.details")),
         Route::Portfolio => t!("window.holdings").to_owned(),
-        Route::Instrument(instrument, _) => t!("window.chart", pair = instrument.pair_label()),
+        Route::Instrument(instrument, _) => t!("window.chart", pair = instrument.quote_label()),
     }
 }
 

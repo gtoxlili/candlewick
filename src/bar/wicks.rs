@@ -125,7 +125,7 @@ impl Wicks {
             text.push_str(" · ");
             text.push_str(&t!(
                 "tray.wickPeak",
-                name = list[i].short_label(),
+                name = list[i].compact_label(list),
                 pct = format::measured_pct(pct)
             ));
         }

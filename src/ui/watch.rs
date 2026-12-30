@@ -17,6 +17,7 @@ pub struct Row {
     pub id: String,
     pub name: String,
     pub detail: String,
+    pub show_source: bool,
     pub price: String,
     pub session: Option<&'static str>,
     pub stale: bool,
@@ -46,6 +47,7 @@ impl Row {
         };
         Self {
             name,
+            show_source: model.settings.show_source(item),
             detail: detail.trim().trim_start_matches('/').to_owned(),
             price: quote.map_or_else(|| "—".to_owned(), |q| format::quote(q.last, item.decimals)),
             session: quote.and_then(|q| q.session).map(Session::label),

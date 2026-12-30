@@ -157,16 +157,18 @@ impl Glance {
         } else {
             row.detail.clone()
         };
-        let detail = if row.stale {
+        let detail = if row.stale && row.show_source {
+            format!("{} · {}", row.instrument.source_label(), t!("watch.old"))
+        } else if row.stale {
             t!("watch.old").into()
-        } else if row.session.is_some() {
-            format!("{} · {}", row.instrument.provider.name(), row.session.unwrap())
+        } else if let Some(session) = row.session {
+            format!("{} · {session}", row.instrument.provider.name())
         } else if row.class == AssetClass::Fund {
             row.nav_date().unwrap_or_else(|| row.stamp())
         } else if code.is_empty() {
-            row.instrument.provider.name().to_owned()
+            row.instrument.source_label()
         } else {
-            format!("{} · {}", code, row.instrument.provider.name())
+            format!("{} · {}", code, row.instrument.source_label())
         };
         let name = row.name.clone();
         let base = self.baseline(row).0;

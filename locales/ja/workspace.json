@@ -7,7 +7,7 @@
     "watchlistEmpty": "通貨ペア、株式、投信、金を検索して追加できます。",
     "addInstrument": "ウォッチリストに追加",
     "search": "検索",
-    "searchPlaceholder": "通貨ペア、株式、投信、金、オンチェーントークン",
+    "searchPlaceholder": "コード、銘柄名、または okx:BTC のように指定",
     "searchHint": "コードまたは名前を入力",
     "noResults": "見つかりません",
     "yours": "マイリスト",
@@ -148,6 +148,7 @@
     "fixed": "基準 %{price}"
   },
   "finder": {
+    "markets": "市場の検索結果",
     "stage": "比較に追加",
     "unstage": "比較から外す",
     "launch": "%{n} 件を比較",

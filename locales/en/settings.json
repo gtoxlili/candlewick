@@ -9,13 +9,9 @@
       "searching": "Searching…",
       "noResults": "No results",
       "manual": "Add as typed",
-      "liquidity": "%{value} liquidity"
+      "liquidity": "%{value} USD liquidity"
     },
-    "crypto": {
-      "footnote": "Switching preserves each exchange’s pairs and their order. Other symbols are shared.",
-      "exchange": "Crypto exchange",
-      "page": "Market data"
-    },
+    "marketData": "Market data",
     "holdings": {
       "title": "Holdings sync",
       "notSet": "Not set",

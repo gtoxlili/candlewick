@@ -177,7 +177,7 @@ impl Glance {
                     }
                 })
                 .aria_label(t!("workspace.watchlist"))
-                .aria_value(self.watch.rows[active].instrument.pair_label())
+                .aria_value(self.watch.rows[active].instrument.quote_label())
                 .aria_description(hint.clone())
                 .aria_numeric_value_step(1.)
                 .aria_keyshortcuts(if pull { "ArrowUp ArrowDown W" } else { "ArrowUp ArrowDown" })

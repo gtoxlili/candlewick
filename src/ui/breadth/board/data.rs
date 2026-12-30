@@ -126,6 +126,7 @@ impl Order {
 pub(super) struct Entry {
     pub index: usize,
     pub item: Instrument,
+    show_source: bool,
     class: AssetClass,
     basis: Basis,
     origin: Origin,
@@ -145,6 +146,7 @@ impl Entry {
         Self {
             index: i,
             item: row.instrument.clone(),
+            show_source: row.show_source,
             class: row.class,
             basis: market.basis,
             origin: market.section.origin,
@@ -230,6 +232,7 @@ impl Entry {
         use Field::*;
         let value =
             match field {
+                Instrument if !export && self.show_source => Some(self.item.quote_label()),
                 Instrument => Some(self.item.pair_label()),
                 Price => self.price().map(price),
                 Return => r.map(|m| {

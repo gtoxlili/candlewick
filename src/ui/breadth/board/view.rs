@@ -95,7 +95,10 @@ impl Overview {
         let rows = &t.delegate().rows;
         let range = t.selected_cells().map(|(r, _)| r);
         let slot = t.delegate().index(self.selected);
-        let list: Vec<_> = rows.iter().map(|r| (r.item.short_label(), r.reading)).collect();
+        let list: Vec<_> = rows
+            .iter()
+            .map(|r| (r.item.compact_label(rows.iter().map(|v| &v.item)), r.reading))
+            .collect();
         let cap = self.section.limit;
         let (low, high) = self.section.bounds;
         let graph = optics::plate(move |g, cx| {

@@ -33,12 +33,13 @@ CANDLEWICK_RENDER_DIR="$out" CANDLEWICK_STUDIO=horizon,exposure,sheet \
   cargo test --locked --features test-support --test studio
 ```
 
-普通离线场景各自从 Unix 毫秒 `1793947482000` 开始，按需调整模拟行情时间。帧时钟单独前进，屏幕上的本地时刻仍遵循运行环境的时区。不指定场景时会跑完整的离线检查。多个名字用逗号分隔，执行顺序由 `src/ui/testing/studio.rs` 中的 `SCENES` 固定。名字拼错会报错。联网的 `public`、`settlement` 各自单独运行，离线检查不会顺便访问行情服务。
+普通离线场景各自从 Unix 毫秒 `1793947482000` 开始，按需调整模拟行情时间。帧时钟单独前进，屏幕上的本地时刻仍遵循运行环境的时区。不指定场景时会跑完整的离线检查。多个名字用逗号分隔，执行顺序由 `src/ui/testing/studio.rs` 中的 `SCENES` 固定。名字拼错会报错。联网的 `public`、`public-venues`、`settlement` 各自单独运行，离线检查不会顺便访问行情服务。
 
 | 想看什么 | 场景 |
 |---|---|
 | 从系统栏传入选中项，经过速览、搜索、对照和持仓，再从价格图返回 | `journey` |
 | 第一次启动、分批到达的报价、空状态、查找与恢复数据权限 | `arrival`、`debut`、`finder`、`access` |
+| 同币对跨交易所搜索、加入自选、置顶、对照与提醒，链上池和同股双来源共存 | `venues` |
 | 快看、浮窗、报价脉冲、拉开最近一分钟、历史回看与快速折返 | `glance`、`desktop`、`pulse`、`minute`、`dial`、`rack`、`rewind`、`index` |
 | 行情总览、同步对时、两次查看之间、对照与交易时钟 | `breadth`、`level`、`sweep`、`board`、`recap`、`study`、`hours` |
 | 品种图、等差与对数坐标、盘口、黄金、加载失败、联动量尺 | `chart`、`axis`、`ink`、`gold`、`faults`、`ruler`、`bookmark` |
@@ -47,6 +48,8 @@ CANDLEWICK_RENDER_DIR="$out" CANDLEWICK_STUDIO=horizon,exposure,sheet \
 | 设置、遮蔽余额、键盘与快捷键 | `prefs`、`cover`、`deck`、`keys` |
 | 满载接收、系统栏读数、反复打开与释放速览 | `resident` |
 | 材质、显示偏好、边界值与连续纹理上传 | `material`、`display`、`edge`、`texture`、`stream` |
+
+`cargo test --locked --lib spot_venues_together -- --ignored --nocapture` 单独联网查找 BTC/USDT，并发检查三家现货交易所的目录、K 线、盘口和逐笔成交。固定使用公开标的，无需账户。
 
 `ink` 在两个尺寸不同的图表窗口编辑同一品种，跨窗口撤销和重做，检查草稿与拖动中的位置不会被提前保存。最后核对隔离目录中写出的偏好和画线。
 
@@ -158,10 +161,12 @@ CANDLEWICK_RENDER_DIR="$out" cargo test --locked --lib portable::glyph
 
 ## 公开行情
 
-下面的命令会联网。品种写在测试里，通过生产协议读取公开数据。不会初始化已安装应用的账户、凭据或本地 API。`settlement` 同时打开两个独立的 BTC/USDT 一秒图，检查两窗是否共享同一订阅，能否在 35 秒内观察到同一周期从未确认变成量额相同，并核对均价是否在高低之间。供应商频控、交易日、地域和连接状况都会影响结果。遇到失败先看各来源的单独结果。
+下面的命令会联网。品种写在测试里，通过生产协议读取公开数据。不会初始化已安装应用的账户、凭据或本地 API。`public-venues` 在空自选里查找 BTC/USDT，通过键盘逐个加入三家交易所，再检查速览和常驻订阅能否同时收到三路新报价。`settlement` 同时打开两个独立的 BTC/USDT 一秒图，检查两窗是否共享同一订阅，能否在 35 秒内观察到同一周期从未确认变成量额相同，并核对均价是否在高低之间。供应商频控、交易日、地域和连接状况都会影响结果。遇到失败先看各来源的单独结果。
 
 ```sh
 CANDLEWICK_RENDER_DIR="$out" CANDLEWICK_STUDIO=public \
+  cargo test --locked --features test-support --test studio
+CANDLEWICK_RENDER_DIR="$out" CANDLEWICK_STUDIO=public-venues \
   cargo test --locked --features test-support --test studio
 CANDLEWICK_RENDER_DIR="$out" CANDLEWICK_STUDIO=settlement \
   cargo test --locked --features test-support --test studio

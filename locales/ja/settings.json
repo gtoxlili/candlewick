@@ -9,13 +9,9 @@
       "searching": "検索中…",
       "noResults": "見つかりません",
       "manual": "入力どおり追加",
-      "liquidity": "流動性 %{value}"
+      "liquidity": "流動性 %{value} USD"
     },
-    "crypto": {
-      "footnote": "通貨ペアと並び順は取引所ごとに保持されます。その他の銘柄は共通です。",
-      "exchange": "暗号資産取引所",
-      "page": "市場データ"
-    },
+    "marketData": "市場データ",
     "holdings": {
       "title": "保有資産の同期",
       "notSet": "未設定",

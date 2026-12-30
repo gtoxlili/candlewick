@@ -58,7 +58,7 @@ fn bar_choices(app: &App) -> (Vec<BarChoice>, BarSource) {
         });
     }
     choices.extend(model.settings.watchlist.iter().map(|instrument| BarChoice {
-        label: format!("{} · {}", instrument.pair_label(), instrument.provider.name()).into(),
+        label: instrument.quote_label().into(),
         source: BarSource::Instrument(instrument.id()),
     }));
     let selected = if model.settings.holdings_in_bar && has_holdings {

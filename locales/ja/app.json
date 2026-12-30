@@ -112,7 +112,6 @@
   },
   "error": {
     "saveFailed": "設定を保存できません：%{error}",
-    "unsupportedExchange": "対応していない取引所です：%{name}",
     "watchlistFull": "最大 %{max} 件まで追加できます",
     "duplicate": "追加済みです：%{symbol}",
     "onePinned": "メニューバーに表示できるのは 1 件だけです",
@@ -138,7 +137,7 @@
     "invalidPair": "無効な取引ペアです：%{symbol}",
     "pairMismatch": "取引ペアと通貨が一致しません：%{symbol}",
     "unsupportedInterval": "対応していない期間です：%{seconds} 秒",
-    "pairListFailed": "取引ペアの一覧を読み込めませんでした。SOL/USDT のようにペア全体を入力してください",
+    "pairListFailed": "%{source} の通貨ペア一覧を取得できません。SOL/USDT のように入力してください。",
     "exchangeReply": "%{message}（%{code}）",
     "clockSkew": "システムの時刻がずれています。合わせてからもう一度お試しください",
     "keyNotFound": "API キーが存在しません",
@@ -175,7 +174,6 @@
     "noConfigDir": "設定フォルダが見つかりません",
     "agentServer": "ローカル API を起動できません：%{error}",
     "agentSkill": "スキルを書き込めません：%{error}",
-    "otherExchange": "ウォッチリストには %{exchange} のペアだけを入れられます。追加するには「設定 → 市場データ」で取引所を切り替えてください。",
     "originalProtected": "既存ファイルを読み取れないため、元のまま保持しました。"
   }
 }

@@ -81,7 +81,7 @@ fn check_navigation(cx: &mut HeadlessAppContext, window: AnyWindowHandle) {
         assert_eq!(window.find(market_data).focused(), Some(true));
         window.press("enter", cx);
         assert!(window.try_find("bar-source").is_none());
-        assert!(window.try_find("exchange-select").is_some());
+        assert!(window.try_find("source-details").is_some());
     })
     .unwrap();
 }

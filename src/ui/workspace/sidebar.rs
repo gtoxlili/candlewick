@@ -355,7 +355,11 @@ impl Sidebar {
         let menu_row = row.clone();
         let compare_id = row.id.clone();
         let dragged = DraggedRow { id: row.id.clone(), name: row.name.clone() };
-        let caption = if row.stale {
+        let caption = if row.show_source {
+            let source = row.instrument.source_label();
+            let detail = if row.stale { t!("watch.old") } else { &row.detail };
+            format!("{source} · {detail}")
+        } else if row.stale {
             t!("watch.old").into()
         } else if let Some(session) = row.session {
             format!("{} · {session}", row.detail)

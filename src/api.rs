@@ -522,13 +522,6 @@ pub fn add_to_watchlist(app: &App, instrument: Instrument) -> CmdResult<Settings
     if settings.watchlist.iter().any(|entry| entry.id() == instrument.id()) {
         return Ok(settings);
     }
-    // The watchlist holds one exchange's pairs; saving another's would drop it.
-    if instrument.provider.is_exchange() && instrument.provider != settings.exchange {
-        return Err(CommandError::Invalid(t!(
-            "error.otherExchange",
-            exchange = settings.exchange.name()
-        )));
-    }
     let mut entry = instrument;
     entry.pinned = settings.watchlist.is_empty() && !settings.holdings_in_bar;
     settings.watchlist.push(entry);
@@ -565,4 +558,85 @@ pub fn pin(app: &App, id: &str) -> CmdResult<Settings> {
     }
     settings.holdings_in_bar = false;
     save_settings(app, settings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Quote, Shared, Status};
+    use gpui_kit::TestAppContext;
+
+    #[test]
+    fn same_pair_independent_quotes_cost_alert_pin_and_subscription_lifetimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cx = TestAppContext::single();
+        let path = dir.path().join("settings.json");
+        let (shared, mut feed) = Shared::new(
+            Settings::default(),
+            path.clone(),
+            Default::default(),
+            dir.path().join("credentials.json"),
+        );
+        let app = cx.update(|cx| App::new(cx, runtime.handle().clone(), shared));
+        let pairs = ProviderId::EXCHANGES.map(|source| source.provider().usdt_pair("BTC").unwrap());
+        let [binance, bybit, okx] = &pairs;
+        for (pair, last) in pairs.iter().zip([100., 101., 102.]) {
+            add_to_watchlist(&app, pair.clone()).unwrap();
+            let mut m = app.shared().model();
+            m.feeds.entry(pair.provider).or_default().status = Status::Live;
+            assert!(market::record_quote(
+                &mut m,
+                pair.id(),
+                Quote { last, ..Default::default() },
+                None
+            ));
+        }
+        assert_eq!(get_settings(&app).watchlist.len(), 5);
+        let view = bar::view(&app);
+        for (i, pair) in [0, 3, 4].into_iter().zip(&pairs) {
+            assert!(view.rows[i].detail.contains(pair.provider.name()));
+        }
+        feed.borrow_and_update();
+        let settings = pin(&app, &bybit.id()).unwrap();
+        assert!(!feed.has_changed().unwrap());
+        assert_eq!(model::load(&path), settings);
+        assert_eq!(settings.pinned().unwrap().id(), bybit.id());
+        assert_eq!(alert_baseline(&app, binance, None), Some(100.));
+        assert_eq!(alert_baseline(&app, bybit, None), Some(101.));
+        assert_eq!(alert_baseline(&app, okx, None), Some(102.));
+
+        let a = create_alert(&app, binance.clone(), 120., None).unwrap();
+        let b = create_alert(&app, bybit.clone(), 120., None).unwrap();
+        let crossing = Quote { last: 125., ..Default::default() };
+        {
+            let m = app.shared().model();
+            let id = bybit.id();
+            let fired: Vec<_> = m.alerts.crossings(&id, crossing).map(|(id, _)| id).collect();
+            assert_eq!(fired, [b.id.as_str()]);
+        }
+        let lot = create_manual_holding(
+            &app,
+            crate::manual::Input {
+                platform: "Custody".into(),
+                instrument: okx.clone(),
+                cost: Some(95.),
+                amount: 2.,
+            },
+        )
+        .unwrap();
+        assert_eq!(ChartPosition::read(&app, Some(okx)).unit_cost, Some(95.));
+        assert_eq!(ChartPosition::read(&app, Some(bybit)).unit_cost, None);
+        for pair in [okx, bybit] {
+            remove_from_watchlist(&app, &pair.id()).unwrap();
+            assert_eq!(feed.borrow().symbols[&pair.provider], std::slice::from_ref(&pair.symbol));
+        }
+        assert_eq!(get_settings(&app).watchlist, Settings::default().watchlist);
+        remove_alert(&app, &b.id).unwrap();
+        assert!(!feed.borrow().symbols.contains_key(&bybit.provider));
+        assert_eq!(get_instrument_alerts(&app, &binance.id()).unwrap()[0].id, a.id);
+        remove_manual_holding(&app, &lot.id).unwrap();
+        assert!(!feed.borrow().symbols.contains_key(&okx.provider));
+        assert_eq!(alert_baseline(&app, binance, None), Some(100.));
+    }
 }

@@ -36,8 +36,10 @@ fn isolated(offline: bool) -> tempfile::TempDir {
 
 /// Exercise the actual UI on a simulated clock and the platform renderer.
 pub fn run_studio() {
-    let online =
-        matches!(std::env::var("CANDLEWICK_STUDIO").as_deref(), Ok("public" | "settlement"));
+    let online = matches!(
+        std::env::var("CANDLEWICK_STUDIO").as_deref(),
+        Ok("public" | "public-venues" | "settlement")
+    );
     let _profile = isolated(!online);
     crate::ui::testing::studio::run();
 }

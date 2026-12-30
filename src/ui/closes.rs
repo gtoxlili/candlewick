@@ -50,7 +50,7 @@ pub fn disconnected(provider: ProviderId) -> String {
 }
 
 pub fn source_action() -> &'static str {
-    if crate::app::PREVIEW { t!("workspace.search") } else { t!("settings.crypto.page") }
+    if crate::app::PREVIEW { t!("workspace.search") } else { t!("settings.marketData") }
 }
 
 pub fn open_source(app: &crate::app::App) -> std::io::Result<()> {

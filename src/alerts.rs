@@ -351,7 +351,7 @@ pub(crate) fn rearm(shared: &Shared, id: &str, live: Option<f64>) -> Result<Aler
 pub(crate) fn post(app: &App, alert: Alert) {
     let Some(trigger) = alert.triggered else { return };
     app.on_gpui(move |cx| {
-        let instrument = alert.instrument.pair_label();
+        let instrument = alert.instrument.quote_label();
         let price = format::threshold(trigger.price, alert.instrument.decimals);
         let target = format::threshold(alert.target, alert.instrument.decimals);
         let title = match alert.direction {

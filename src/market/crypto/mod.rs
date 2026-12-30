@@ -29,6 +29,7 @@ use crate::{
     http,
     model::{FeedControl, Instrument},
 };
+pub(crate) use pairs::{normalize as pair_key, quote_rank};
 
 /// How often a socket gets the exchange's keepalive frame, where it wants
 /// one: Bybit asks for 20 seconds, OKX hangs up after 30 without traffic.

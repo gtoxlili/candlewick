@@ -1,5 +1,5 @@
 //! System-wide search and temporary market comparisons. Local results
-//! are synchronous, then each source appends its own section. Neither
+//! are synchronous, then matching venues arrive in parallel. Neither
 //! query changes nor previews subscribe a new symbol to the watchlist.
 
 mod preview;
@@ -112,6 +112,10 @@ pub struct SearchWindow {
     state: Entity<CommandState>,
     query: String,
     results: Search,
+    /// Snapshot local matches for one query so saving a result does not
+    /// move it to another group while the user adds the next venue.
+    local: Vec<Candidate>,
+    navigated: bool,
     generation: u64,
     task: Option<Task<()>>,
     groups: Vec<(SharedString, Vec<Entry>)>,
@@ -148,11 +152,14 @@ impl SearchWindow {
         observers.push(ui::observe(&app, Topic::Locale, cx, |this, _| this.regroup()));
         observers.push(ui::observe(&app, Topic::Quotes, cx, |_, _| {}));
         observers.push(ui::observe(&app, Topic::Portfolio, cx, |this, _| {
-            this.funds = Self::portfolio(&this.app);
+            this.refresh_portfolio();
         }));
-        observers.push(ui::observe_in(&app, Topic::Settings, w, cx, |this, w, cx| {
-            this.funds = Self::portfolio(&this.app);
-            this.search(this.query.clone(), w, cx);
+        observers.push(ui::observe(&app, Topic::Settings, cx, |this, _| {
+            this.refresh_portfolio();
+            if this.query.trim().is_empty() {
+                this.refresh_local();
+            }
+            this.regroup();
         }));
         let state = cx.new(|cx| CommandState::new(w, cx));
         state.update(cx, |s, cx| s.focus(w, cx));
@@ -167,6 +174,8 @@ impl SearchWindow {
             state,
             query: String::new(),
             results: Search::default(),
+            local: Vec::new(),
+            navigated: false,
             generation: 0,
             task: None,
             groups: Vec::new(),
@@ -179,6 +188,7 @@ impl SearchWindow {
             #[cfg(feature = "test-support")]
             fixture: None,
         };
+        search.refresh_local();
         search.regroup();
         search
     }
@@ -197,18 +207,20 @@ impl SearchWindow {
         self.query = query;
         self.generation = self.generation.wrapping_add(1);
         self.results = Search::default();
+        self.refresh_local();
+        self.navigated = false;
         self.task = None;
         self.message = None;
         let query = self.query.trim().to_owned();
-        self.state.update(cx, |s, cx| s.set_loading(!query.is_empty(), w, cx));
+        let lookup = market::Lookup::parse(&query);
+        self.state.update(cx, |s, cx| s.set_loading(!lookup.term.is_empty(), w, cx));
         self.regroup();
         cx.notify();
-        if query.is_empty() {
+        if lookup.term.is_empty() {
             return;
         }
         let generation = self.generation;
         let app = self.app.clone();
-        let exchange = app.shared().model().settings.exchange;
         let timer = cx.background_executor().timer(Duration::from_millis(165));
         #[cfg(feature = "test-support")]
         let sample = self.fixture.clone();
@@ -220,7 +232,7 @@ impl SearchWindow {
                     search.update_in(cx, |this, w, cx| this.accept(generation, found, true, w, cx));
                 return;
             }
-            let mut sources = ui::discovery::Sources::query(&app, exchange, query);
+            let mut sources = ui::discovery::Sources::query(&app, &query);
             while let Some((found, done)) = sources.next().await {
                 if search
                     .update_in(cx, |this, w, cx| this.accept(generation, found, done, w, cx))
@@ -245,6 +257,11 @@ impl SearchWindow {
         }
         self.results.candidates.append(&mut found.candidates);
         self.results.notes.append(&mut found.notes);
+        // Command preserves row indices, not quote identities. Append only
+        // once the user moves the cursor, even if another venue is slow.
+        if !self.navigated {
+            market::Lookup::parse(&self.query).rank(&mut self.results.candidates);
+        }
         if done {
             self.state.update(cx, |s, cx| s.set_loading(false, w, cx));
         }
@@ -252,9 +269,23 @@ impl SearchWindow {
         cx.notify();
     }
 
-    fn regroup(&mut self) {
+    fn refresh_portfolio(&mut self) {
+        let funds = Self::portfolio(&self.app);
+        if funds.is_some() != self.funds.is_some() {
+            self.refresh_local();
+            self.regroup();
+        }
+        self.funds = funds;
+    }
+
+    fn refresh_local(&mut self) {
         let m = self.app.shared().model();
-        self.listed = m.settings.watchlist.iter().map(Instrument::id).collect();
+        self.local = ui::discovery::local(&m, &self.query, !m.settings.cover_balances);
+    }
+
+    fn regroup(&mut self) {
+        self.listed =
+            self.app.shared().model().settings.watchlist.iter().map(Instrument::id).collect();
         let query = self.query.trim().to_lowercase();
         let mut seen = HashSet::new();
         let mut owned = Vec::new();
@@ -262,40 +293,45 @@ impl SearchWindow {
         if query.is_empty() || t!("workspace.holdings").to_lowercase().contains(&query) {
             owned.push(Entry::Holdings);
         }
-        for candidate in ui::discovery::local(&m, &query, !m.settings.cover_balances) {
+        for candidate in &self.local {
             seen.insert(candidate.instrument.id());
-            owned.push(Entry::Instrument(candidate));
+            owned.push(Entry::Instrument(candidate.clone()));
         }
-        drop(m);
         if !owned.is_empty() {
             groups.push((t!("workspace.yours").into(), owned));
         }
-        let mut sources: Vec<(market::ProviderId, Vec<Entry>)> = Vec::new();
-        for c in &self.results.candidates {
-            if !seen.insert(c.instrument.id()) {
-                continue;
-            }
-            let provider = c.instrument.provider;
-            let item = Entry::Instrument(c.clone());
-            if let Some((_, items)) = sources.iter_mut().find(|(s, _)| *s == provider) {
-                items.push(item)
-            } else {
-                sources.push((provider, vec![item]));
-            }
+        let markets: Vec<_> = self
+            .results
+            .candidates
+            .iter()
+            .filter(|c| seen.insert(c.instrument.id()))
+            .cloned()
+            .map(Entry::Instrument)
+            .collect();
+        if !markets.is_empty() {
+            groups.push((t!("finder.markets").into(), markets));
         }
-        groups.extend(sources.into_iter().map(|(source, items)| (source.name().into(), items)));
         self.groups = groups;
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn listings(&self, cx: &gpui_kit::App) -> Option<&[Candidate]> {
+        (!self.state.read(cx).is_loading()).then_some(&self.results.candidates)
     }
 
     fn entry(&self, i: IndexPath) -> Option<&Entry> {
         self.groups.get(i.section)?.1.get(i.row)
     }
-    fn selected(&self, cx: &gpui_kit::App) -> Option<&Entry> {
+    fn cursor(&self, cx: &gpui_kit::App) -> IndexPath {
         self.state
             .read(cx)
             .selected_index()
-            .and_then(|i| self.entry(i))
-            .or_else(|| self.groups.first()?.1.first())
+            .filter(|&i| self.entry(i).is_some())
+            .unwrap_or_else(|| IndexPath::new(0))
+    }
+
+    fn selected(&self, cx: &gpui_kit::App) -> Option<&Entry> {
+        self.entry(self.cursor(cx))
     }
 
     fn confirm(&mut self, entry: &Entry, new: bool, w: &mut Window, cx: &mut Context<Self>) {
@@ -332,6 +368,7 @@ impl SearchWindow {
             if self.listed.contains(&item.id()) {
                 return;
             }
+            self.navigated = true;
             self.message = api::add_to_watchlist(&self.app, item).err().map(|e| e.to_string());
             self.regroup();
             cx.notify();
@@ -340,6 +377,7 @@ impl SearchWindow {
 
     fn stage(&mut self, _: &actions::Stage, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = self.selected(cx).and_then(Entry::instrument).cloned() {
+            self.navigated = true;
             let opening = self.basket.0.is_empty();
             self.message =
                 if self.basket.toggle(&item) { None } else { Some(t!("study.full").to_owned()) };
@@ -376,7 +414,7 @@ struct Line {
 }
 
 impl Line {
-    fn render(&self, p: Palette, height: f32) -> impl IntoElement + use<> {
+    fn render(&self, p: Palette, height: f32, selected: bool) -> impl IntoElement + use<> {
         let icon = match self.cut {
             Some(cut) => optics::emblem(cut, p, 26.).into_any_element(),
             None => div()
@@ -443,7 +481,13 @@ impl Line {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_color(if self.warning { p.amber } else { p.muted })
+                                    .text_color(if self.warning {
+                                        p.amber
+                                    } else if selected && self.cut.is_some() {
+                                        p.glow
+                                    } else {
+                                        p.muted
+                                    })
                                     .child(self.origin.clone()),
                             )
                             .when(self.staged, |b| {
@@ -463,7 +507,7 @@ impl Line {
 }
 
 impl SearchWindow {
-    fn item(&self, entry: &Entry, p: Palette, height: f32) -> CommandItem {
+    fn item(&self, entry: &Entry, p: Palette, height: f32, selected: bool) -> CommandItem {
         let (line, keywords) = match entry {
             Entry::Holdings => {
                 let partial = self.funds.as_ref().is_some_and(|f| f.partial && f.total.is_some());
@@ -502,8 +546,14 @@ impl SearchWindow {
                         .then(|| Row::read(&m, item, crate::portfolio::now_ms() as u64))
                 };
                 let stale = quote.as_ref().is_some_and(|r| r.stale);
-                let mut origin = vec![item.provider.name().to_owned()];
-                origin.extend(name.venue);
+                let mut origin = vec![item.source_label()];
+                if item.provider == market::ProviderId::DexScreener {
+                    if let Some(venue) = item.venue.as_ref() {
+                        origin.insert(0, venue.chain.clone());
+                    }
+                } else {
+                    origin.extend(name.venue);
+                }
                 if c.manual {
                     origin.push(t!("finder.manual").into());
                 }
@@ -548,7 +598,7 @@ impl SearchWindow {
                 fields.join("  ")
             })
             .keywords(keywords)
-            .child(move |_, _| line.render(p, height))
+            .child(move |_, _| line.render(p, height, selected))
     }
 
     fn choices(
@@ -570,7 +620,7 @@ impl SearchWindow {
             .gap(px(if narrow { 3. } else { 6. }))
             .text_size(px(if narrow { 11. } else { 12. }));
         for (i, item) in self.basket.0.iter().cloned().enumerate() {
-            let label = format!("{}   ·   {}", item.pair_label(), item.provider.name());
+            let label = item.quote_label();
             let color = study::color(i, p);
             row = row.child(
                 div()
@@ -590,7 +640,7 @@ impl SearchWindow {
                     .hover(move |s| s.bg(color.alpha(0.20)))
                     .cursor_pointer()
                     .child(div().size(px(5.)).flex_shrink_0().rounded_full().bg(color))
-                    .child(div().min_w_0().truncate().child(item.short_label()))
+                    .child(div().min_w_0().truncate().child(item.compact_label(&self.basket.0)))
                     .child(div().text_color(p.muted).child("×"))
                     .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
                     .on_click(cx.listener(move |this, _, w, cx| {
@@ -715,6 +765,7 @@ impl SearchWindow {
                     listed,
                 )
                 .aria_disabled(!can_add)
+                .aria_description(item.quote_label())
                 .aria_keyshortcuts("Alt+Enter")
                 .text_color(p.muted)
                 .when(can_add, |b| {
@@ -758,7 +809,10 @@ impl Render for SearchWindow {
                 });
             })
             .on_select(move |_, _, cx| {
-                let _ = owner.update(cx, |_, cx| cx.notify());
+                let _ = owner.update(cx, |this, cx| {
+                    this.navigated = true;
+                    cx.notify();
+                });
             })
             .on_cancel(|w, _| w.remove_window())
             .empty(move |_, _, _| {
@@ -773,15 +827,18 @@ impl Render for SearchWindow {
         let pitch = pitch(w, sections);
         // Command supplies 0.375 rem of padding on each side.
         let height = pitch - 0.75 * f32::from(w.rem_size());
-        for (label, entries) in &self.groups {
+        let cursor = self.cursor(cx);
+        for (section, (label, entries)) in self.groups.iter().enumerate() {
             command = command.group({
                 let group =
-                    CommandGroup::new().items(entries.iter().map(|e| self.item(e, p, height)));
+                    CommandGroup::new().items(entries.iter().enumerate().map(|(row, e)| {
+                        self.item(e, p, height, cursor == IndexPath::new(row).section(section))
+                    }));
                 if sections { group.label(label.clone()) } else { group }
             });
         }
 
-        let entry = self.selected(cx).cloned();
+        let entry = self.entry(cursor).cloned();
         let instrument = entry.as_ref().and_then(Entry::instrument);
         let docked = compact(w);
         let narrow = w.viewport_size().width < px(575.);

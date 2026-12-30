@@ -112,8 +112,15 @@ impl Reader {
             .iter()
             .enumerate()
             .map(|(i, item)| Slice {
-                label: item.row.name.clone(),
-                symbol: item.row.instrument.base.clone(),
+                label: item
+                    .row
+                    .instrument
+                    .compact_label(r.tracks.iter().map(|v| &v.row.instrument)),
+                symbol: if item.row.show_source {
+                    item.row.instrument.source_label()
+                } else {
+                    item.row.instrument.base.clone()
+                },
                 pct: r.read(i, at).pct(),
             })
             .collect();

@@ -125,3 +125,25 @@ async fn public_market_protocols() {
     }
     assert_eq!(good, 5, "see per-source checks above");
 }
+
+/// A result guessed on directory failure is not evidence of a listed pair.
+#[tokio::test]
+#[ignore = "searches public directories and reads three spot feeds"]
+async fn spot_venues_together() {
+    let found = timeout(Duration::from_secs(40), search("BTC/USDT")).await.unwrap();
+    let spot: Vec<_> =
+        found.candidates.into_iter().filter(|c| c.instrument.provider.is_exchange()).collect();
+    let ids: Vec<_> = spot.iter().map(|c| (c.instrument.id(), c.manual)).collect();
+    println!("Spot listings (id, unverified): {ids:?}");
+    let readings =
+        futures_util::future::join_all(spot.into_iter().map(|c| sample(c.instrument))).await;
+    assert!(readings.iter().all(|&live| live));
+    assert_eq!(
+        ids,
+        [
+            ("binance:BTCUSDT".into(), false),
+            ("bybit:BTCUSDT".into(), false),
+            ("okx:BTC-USDT".into(), false)
+        ]
+    );
+}

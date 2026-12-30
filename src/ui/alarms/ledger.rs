@@ -80,7 +80,7 @@ impl Monitor {
         let hover = id.clone();
         let full = instrument.pair_label();
         let quote = instrument.quote.clone();
-        let source = instrument.provider.name();
+        let source = instrument.source_label();
         let ink = reading.ink(p);
         let fresh = reading.current.is_some();
         let color = if !fresh && !self.archive { p.faint } else { ink };

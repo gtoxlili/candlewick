@@ -395,7 +395,7 @@ impl RegistrationForm {
                     .child(t!("capital.useList")),
             );
         for (index, item) in items.into_iter().enumerate() {
-            let name = item.pair_label();
+            let name = item.quote_label();
             let picker = self.picker.clone();
             rows = rows.child(
                 div()

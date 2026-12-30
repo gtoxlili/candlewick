@@ -48,7 +48,7 @@ impl Glance {
                     .ghost()
                     .small()
                     .icon(IconName::ArrowUpRight)
-                    .label(t!("settings.crypto.page"))
+                    .label(t!("settings.marketData"))
                     .text_color(p.glow)
                     .on_click(cx.listener(|this, _, w, _| this.sources(w))),
             )
@@ -60,7 +60,7 @@ impl Glance {
             .id("quick-source-status")
             .role(Role::Button)
             .aria_label(hint.clone())
-            .aria_description(t!("settings.crypto.page"))
+            .aria_description(t!("settings.marketData"))
             .test_support()
             .flex_1()
             .min_w_0()
@@ -75,7 +75,7 @@ impl Glance {
             .hover(move |s| s.bg(p.fill_strong))
             .cursor_pointer()
             .tooltip(move |w, cx| {
-                Tooltip::new(format!("{}   ·   {}", hint, t!("settings.crypto.page"))).build(w, cx)
+                Tooltip::new(format!("{}   ·   {}", hint, t!("settings.marketData"))).build(w, cx)
             })
             .on_click(cx.listener(|this, _, w, _| this.sources(w)))
             .child(div().min_w_0().truncate().child(self.watch.caption.clone()))
@@ -97,7 +97,11 @@ impl Glance {
         let note = status.note.unwrap_or_else(|| t!("watch.waiting").to_owned());
         let label =
             if self.awaiting() { row.instrument.provider.name().to_owned() } else { note.clone() };
-        let name = row.instrument.pair_label();
+        let name = if row.show_source && !self.awaiting() {
+            row.instrument.quote_label()
+        } else {
+            row.instrument.pair_label()
+        };
         let hint = format!("{name}   ·   {note}");
         div()
             .id(SharedString::from(format!("quick-row-{index}")))

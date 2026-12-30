@@ -427,7 +427,7 @@ fn numbers(model: &Model, portfolio: Option<&(Portfolio, Indicator)>) -> Option<
     let quote = model.quotes.get(&pinned.id());
     Some(Ticker {
         wicks: None,
-        name: pinned.short_label(),
+        name: pinned.compact_label(&settings.watchlist),
         portfolio: false,
         indicator: Indicator::quote(model, pinned, quote.is_some()),
         show_symbol: settings.show_symbol,
@@ -583,7 +583,11 @@ fn rows(model: &Model) -> (Vec<Row>, String) {
             {
                 caption = Some(note);
             }
-            let (name, detail) = instrument.row_label();
+            let (name, mut detail) = instrument.row_label();
+            if model.settings.show_source(instrument) {
+                detail.push_str(" · ");
+                detail.push_str(&instrument.source_label());
+            }
             Row {
                 glyph,
                 session: quote.and_then(|q| q.session).map(Session::label),

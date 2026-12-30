@@ -179,7 +179,7 @@ impl Glance {
             .filter(|_| pct.is_some())
             .map(|(q, base)| format::measured_delta(q.last - base, decimals));
         let separate = !matches!(row.class, AssetClass::Crypto | AssetClass::Token);
-        let provider = row.instrument.provider.name();
+        let provider = row.instrument.source_label();
         let source =
             if separate && !row.instrument.base.is_empty() && row.name != row.instrument.base {
                 format!("{}  ·  {provider}", row.instrument.base)

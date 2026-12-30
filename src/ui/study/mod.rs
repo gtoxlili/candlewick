@@ -842,22 +842,35 @@ impl MarketView {
     }
 
     fn names(&self) -> Vec<(usize, String)> {
-        self.study
+        let rows: Vec<_> = self
+            .study
             .layers
             .iter()
             .enumerate()
             .filter(|(_, layer)| layer.series.usable())
-            .map(|(slot, layer)| {
-                let name = self.watch.rows.iter().find(|r| r.id == layer.id).map_or_else(
-                    String::new,
-                    |row| {
-                        if row.instrument.base.is_empty() {
-                            row.name.clone()
-                        } else {
-                            row.instrument.base.clone()
-                        }
-                    },
-                );
+            .filter_map(|(slot, layer)| {
+                self.watch.rows.iter().find(|r| r.id == layer.id).map(|r| (slot, &r.instrument))
+            })
+            .collect();
+        // The ledger already names the pair. In a same-pair comparison
+        // spend the narrow space at each axis on what actually differs.
+        let venues = rows.len() > 1
+            && rows.iter().all(|(_, item)| {
+                item.provider.is_exchange()
+                    && item.base == rows[0].1.base
+                    && item.quote == rows[0].1.quote
+            });
+        rows.iter()
+            .map(|&(slot, item)| {
+                let name = if venues {
+                    item.source_label()
+                } else if item.base.is_empty() {
+                    item.short_label()
+                } else if rows.iter().any(|(i, other)| *i != slot && item.base == other.base) {
+                    item.compact_label(rows.iter().map(|(_, i)| *i))
+                } else {
+                    item.base.clone()
+                };
                 (slot, name)
             })
             .collect()

@@ -19,10 +19,10 @@ Hiding amounts on screen leaves authorized account reads unchanged. Only local h
 
 | Method and path | Result |
 |---|---|
-| `GET /v1` | App version, active crypto `exchange`, configured `holdings` and `stocks` sources, history `intervals` in seconds by provider |
+| `GET /v1` | App version, public spot `exchanges`, configured `holdings` and `stocks` sources, history `intervals` in seconds by provider |
 | `GET /v1/portfolio` | Account equity, merged assets, open positions and valued local records |
-| `GET /v1/watchlist` | Symbols with last known quotes |
-| `GET /v1/search?q=SOL` | `found[]` with `id`, `instrument`, `metadata`, `liquidity`. Lookup gaps appear in `notes` |
+| `GET /v1/watchlist` | Last known quotes by `id` and `provider`. The same pair may appear on multiple venues |
+| `GET /v1/search?q=SOL` | `found[]` with `id`, `instrument`, `metadata`, `liquidity`. `manual: true` means the listing is unverified. Check `notes` for lookup gaps |
 | `GET /v1/market?id=…` | `metadata`, `chart` capabilities, `stats` and `book` |
 | `GET /v1/history?id=…&interval=86400` | `{kind, interval, points}` for OHLC or unit NAV |
 | `GET /v1/candles?id=…&interval=3600` | OHLC array. NAV funds return 400 |
@@ -32,7 +32,7 @@ Hiding amounts on screen leaves authorized account reads unchanged. Only local h
 
 ### Identity and units
 
-Market queries take a URL-encoded **quote ID** (`source:symbol`) even outside the watchlist. Search covers the active crypto exchange plus other sources. Availability, delay and depth depend on the feed and permissions.
+Market queries take a URL-encoded **quote ID** (`source:symbol`) even outside the watchlist. Search spans all venues. Scope a lookup with a prefix such as `q=bybit%3ABTC`, `q=ths%3A600519` or `q=dex%3ASOL`. Match the requested source by ID. Availability, delay and depth depend on the feed and permissions.
 
 - `binance:BTCUSDT`, `bybit:BTCUSDT`, `okx:BTC-USDT` quote the base asset in the second currency. `binance:~BTC-ETH` expresses ETH/BTC in reverse, with prices in ETH per BTC and quantities in BTC, including book and trades.
 - Longbridge searches by ticker or code. `longbridge:AAPL.US`, `longbridge:700.HK`, `longbridge:600519.SH` use USD, HKD and CNY respectively. Tonghuashun covers mainland shares, listed funds, indexes and boards such as `ths:510300.SH` and `ths:885525.TI`.

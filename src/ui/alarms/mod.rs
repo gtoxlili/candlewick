@@ -398,7 +398,7 @@ impl Monitor {
                     .when(&item == current, |s| s.text_color(p.glow).bg(p.glow.alpha(0.1)))
                     .hover(move |s| s.bg(p.fill_strong))
                     .child(div().flex_1().min_w_0().truncate().child(item.pair_label()))
-                    .child(div().text_size(px(11.)).text_color(p.muted).child(item.provider.name()))
+                    .child(div().text_size(px(11.)).text_color(p.muted).child(item.source_label()))
                     .on_click(cx.listener(move |this, _, w, cx| this.create(item.clone(), w, cx))),
             );
         }

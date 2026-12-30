@@ -2,7 +2,6 @@
 
 mod about;
 mod coingecko;
-mod crypto;
 mod display;
 mod guide;
 pub mod keys;
@@ -25,8 +24,8 @@ pub(crate) use longbridge::LongbridgeSection;
 use longbridge::LongbridgeSection;
 
 use self::{
-    about::GeneralPage, coingecko::CoinGeckoSection, crypto::ExchangeRow, display::DisplaySection,
-    keys::ApiKeysSection, ths::ThsSection,
+    about::GeneralPage, coingecko::CoinGeckoSection, display::DisplaySection, keys::ApiKeysSection,
+    ths::ThsSection,
 };
 use crate::{
     app::App,
@@ -74,7 +73,7 @@ impl Page {
         match self {
             Self::General => t!("settings.general.title"),
             Self::MenuBar => t!("settings.display.title"),
-            Self::MarketData => t!("settings.crypto.page"),
+            Self::MarketData => t!("settings.marketData"),
             Self::Accounts => t!("settings.holdings.page"),
             Self::Guide => t!("guide.title"),
         }
@@ -100,7 +99,6 @@ pub struct SettingsView {
     guide: guide::Guide,
     general: Entity<GeneralPage>,
     display: Entity<DisplaySection>,
-    exchange: Entity<ExchangeRow>,
     longbridge: Entity<LongbridgeSection>,
     ths: Entity<ThsSection>,
     coingecko: Entity<CoinGeckoSection>,
@@ -127,7 +125,6 @@ impl SettingsView {
             navigation: Page::ALL.map(|_| cx.focus_handle()),
             general: cx.new(|cx| GeneralPage::new(app.clone(), window, cx)),
             display: cx.new(|cx| DisplaySection::new(app.clone(), window, cx)),
-            exchange: cx.new(|cx| ExchangeRow::new(app.clone(), window, cx)),
             longbridge: cx.new(|cx| LongbridgeSection::new(app.clone(), window, cx)),
             ths: cx.new(|cx| ThsSection::new(app.clone(), cx)),
             coingecko: cx.new(|cx| CoinGeckoSection::new(app.clone(), window, cx)),
@@ -257,7 +254,7 @@ impl Render for SettingsView {
         let content = match self.page {
             Page::General => content.child(self.general.clone()),
             Page::MenuBar => content.child(self.display.clone()),
-            Page::MarketData => content.child(self.exchange.clone()).when_else(
+            Page::MarketData => content.when_else(
                 crate::app::PREVIEW,
                 |s| s.child(parts::preview(&self.app, cx)),
                 |s| {

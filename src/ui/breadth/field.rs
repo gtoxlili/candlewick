@@ -15,8 +15,11 @@ fn caption_room(h: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-fn plot_height(h: f32) -> f32 {
-    (h - 38. - 28. * caption_room(h)).max(1.)
+fn plot_height(h: f32, venues: bool) -> f32 {
+    // Reserve the same label band across a mixed row, including on a
+    // compact desk. Both pointer projection and accessibility use it.
+    let room = if venues { 1. } else { caption_room(h) };
+    (h - 38. - 28. * room).max(1.)
 }
 
 /// The canvas has a single hitbox. Give each instrument its own stable
@@ -77,6 +80,7 @@ pub(super) struct Layout {
     projection: Projection,
     bounds: Bounds<Pixels>,
     plot_height: f32,
+    venues: bool,
     ends: Vec<(usize, Origin, Bounds<Pixels>)>,
 }
 
@@ -244,6 +248,7 @@ struct Station {
     change: String,
     ends: Option<(String, String)>,
     name: String,
+    venue: Option<String>,
     basis: String,
     ink: Hsla,
 }
@@ -314,12 +319,15 @@ impl Station {
             (range.high > range.low)
                 .then(|| (format::price(range.high, d), format::price(range.low, d)))
         });
+        let (name, venue) =
+            row.instrument.compact_parts(view.watch.rows.iter().map(|r| &r.instrument));
         Self {
             pair: section.quotes[i].and_then(|m| Pair::read(row, view.basis, m)),
             head,
             ends,
             column: Column { cut: row.cut, reading, calibration: 1. },
-            name: row.name.clone(),
+            name,
+            venue: venue.or_else(|| row.show_source.then(|| row.instrument.source_label())),
             basis: if nav && !row.stale && row.quote.is_some() {
                 row.nav_date().unwrap_or_else(|| row.stamp())
             } else if quote.is_some() && !row.instrument.quote.is_empty() {
@@ -343,7 +351,11 @@ impl Station {
         let ink = self.ink;
         let selected = active == i;
         let w = proj.stride;
-        let caption = caption_room(g.h).min(((w - 86.) / 14.).clamp(0., 1.));
+        let caption = if layout.venues && !tiny {
+            1.
+        } else {
+            caption_room(g.h).min(((w - 86.) / 14.).clamp(0., 1.))
+        };
         let dy = g.h - if tiny { 13. } else { 14. + 20. * caption };
         let calibration = if w >= 96. && g.h > 241. { self.column.calibration } else { 1. };
         let waiting = calibration == 0. && self.column.reading.is_none();
@@ -372,12 +384,12 @@ impl Station {
         if selected {
             g.fill(x - w * 0.38, g.h - 1.5, w * 0.76, 1.4, if locked { p.brass } else { p.glow });
         }
-        let text = if tiny {
-            if self.name.is_ascii() && self.name.len() as f32 * 6.75 < w - 3. {
-                self.name.clone()
-            } else {
-                format!("{:02}", i + 1)
-            }
+        let text = if tiny
+            && (self.venue.is_some()
+                || !self.name.is_ascii()
+                || self.name.len() as f32 * 6.75 >= w - 3.)
+        {
+            format!("{:02}", i + 1)
         } else {
             self.name.clone()
         };
@@ -404,7 +416,18 @@ impl Station {
         // Do not leave a partially transparent caption on a stationary
         // window. Wait until there is a full line of clear space.
         if waiting || caption >= 0.7 {
-            g.fit((x, dy + 16.), self.basis.clone(), (10.5, w - 7.), p.muted, Align::Center, cx);
+            let mut caption = self.basis.clone();
+            if let Some(venue) = &self.venue
+                && !caption.starts_with(venue)
+            {
+                let combined = format!("{venue} · {caption}");
+                caption = if optics::text_width(g.window, combined.clone(), 10.5) <= w - 7. {
+                    combined
+                } else {
+                    venue.clone()
+                };
+            }
+            g.fit((x, dy + 16.), caption, (10.5, w - 7.), p.muted, Align::Center, cx);
         }
         if let Some(reading) = self.column.reading {
             let point = self.head.and_then(|h| h.receipt);
@@ -724,13 +747,15 @@ impl Overview {
         let measure = self.field.clone();
         let available = self.section.quotes.iter().any(Option::is_some);
         let tracks = self.section.sweep.as_ref().map(|v| v.tracks.clone());
+        let venues = stations.iter().any(|s| s.venue.is_some());
         let body = optics::plate(move |g, cx| {
-            let height = plot_height(g.h);
+            let height = plot_height(g.h, venues);
             let proj = Projection::new(g.w, height, stations.len(), bounds);
             let mut layout = Layout {
                 projection: proj,
                 bounds: g.bounds,
                 plot_height: height,
+                venues,
                 ends: Vec::with_capacity(stations.len() * 2),
             };
             let focus = proj.x(active);
@@ -794,7 +819,7 @@ impl Overview {
                             let Some(rect) = tree.parent_node().bounds() else {
                                 return;
                             };
-                            let h = plot_height(rect.height() as f32 / scale);
+                            let h = plot_height(rect.height() as f32 / scale, venues);
                             let n = readings.len();
                             let proj = Projection::new(rect.width() as f32 / scale, h, n, bounds);
                             for (i, (key, title, value)) in readings.into_iter().enumerate() {
