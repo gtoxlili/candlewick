@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     io::Read,
     sync::{
-        LazyLock, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -32,13 +32,13 @@ use tokio_tungstenite::tungstenite::{Message, protocol::CloseFrame};
 
 use super::{
     Account, api,
-    clock::Market,
-    proto::{self, cmd, sub_type, trade_session},
+    proto::{self, cmd, sub_type},
+    sessions::{Sessions, Update},
 };
 use crate::{
-    credentials::{self, LongbridgeKeys},
+    credentials::LongbridgeKeys,
     market::{self, Error, ProviderId},
-    model::{FeedControl, Quote, Session, Status},
+    model::{FeedControl, Status},
     net,
 };
 
@@ -60,7 +60,8 @@ const TOKEN_LIFETIME: i64 = 90 * 86_400;
 
 /// What the chart window gets for the symbols it watches.
 pub enum Push {
-    Quote(proto::PushQuote),
+    Quote(Arc<Sessions>),
+    Unavailable,
     Depth(proto::PushDepth),
     Trades(proto::PushTrade),
     /// The socket went down; pushes stop until [`Push::Resumed`].
@@ -184,18 +185,20 @@ fn closed(frame: Option<CloseFrame>) -> String {
 
 type Reply = oneshot::Sender<Result<Vec<u8>, Error>>;
 
-/// Latest quote state of a menu bar symbol, to turn pushes into prices with
-/// a change.
+/// Watchlist and open charts share a subscription and one set of clocks.
 struct Tracked {
-    market: Market,
-    /// Last price of the regular session: the close the extended sessions
-    /// are measured against.
-    regular_last: f64,
-    /// The regular session's reference: the previous day's close.
-    prev_close: f64,
-    session: i32,
-    /// Exchange-local day of the last update, `YYYYMMDD`.
-    day: i64,
+    quotes: Sessions,
+    subscribed: market::Origin,
+    in_bar: bool,
+    request: Option<Instant>,
+    retries: u8,
+}
+
+impl Tracked {
+    fn require_snapshot(&mut self) {
+        self.request = Some(Instant::now());
+        self.retries = 0;
+    }
 }
 
 struct Service {
@@ -215,12 +218,13 @@ struct Wanted {
     keys: Option<LongbridgeKeys>,
     symbols: Vec<String>,
     paused: u8,
+    epoch: crate::model::AccountEpoch,
 }
 
 impl Wanted {
     fn of(control: &FeedControl) -> Self {
-        let (symbols, paused) = market::wanted(control, PROVIDER);
-        Self { keys: control.credentials.longbridge.clone(), symbols, paused }
+        let market::Demand { symbols, paused, epoch } = market::wanted(control, PROVIDER);
+        Self { keys: control.credentials.longbridge.clone(), symbols, paused, epoch }
     }
 }
 
@@ -250,16 +254,20 @@ impl Service {
             market::set_status(&self.app, PROVIDER, Status::Connecting);
             let started = Instant::now();
             let end = match self.connect(&keys).await {
-                Ok((connection, account, route)) => {
+                Ok((connection, account, route, authenticated)) => {
+                    let wanted = Wanted::of(&self.control.borrow_and_update());
+                    if wanted.keys.as_ref() != Some(&authenticated) {
+                        continue;
+                    }
                     log::info!("longbridge connected ({route})");
                     failures = 0;
                     self.publish_account(&account);
                     market::set_status(&self.app, PROVIDER, Status::Live);
-                    // A renewed token has reached the control meanwhile.
-                    let wanted = Wanted::of(&self.control.borrow_and_update());
+                    // The connection now belongs to the active credential.
                     self.pump(connection, wanted).await
                 }
                 Err(Connect::Shutdown) => return,
+                Err(Connect::Reconfigure) => continue,
                 Err(Connect::Failed(e)) => End::Lost(e.to_string()),
             };
             let reason = match end {
@@ -347,6 +355,9 @@ impl Service {
             Command::Call { cmd, body, reply } => self.waiting.push((cmd, body, reply)),
             Command::Account { reply } => self.accounts.push(reply),
             Command::Watch { id, symbol, sink } => {
+                if !configured {
+                    let _ = sink.send(Push::Offline);
+                }
                 self.watchers.insert(id, (symbol, sink));
             }
             Command::Unwatch { id } => {
@@ -375,9 +386,12 @@ impl Service {
     async fn connect(
         &self,
         keys: &LongbridgeKeys,
-    ) -> Result<(Connection, Account, net::Route), Connect> {
+    ) -> Result<(Connection, Account, net::Route, LongbridgeKeys), Connect> {
         let login = async {
             let keys = self.renew(keys).await;
+            if self.control.borrow().credentials.longbridge.as_ref() != Some(&keys) {
+                return Ok(None);
+            }
             let hosts = api::hosts().await;
             let otp = api::one_time_password(&keys).await?;
             // Names and messages come back in this language.
@@ -404,11 +418,12 @@ impl Service {
                     &proto::QuoteProfileRequest { language: language.to_owned() },
                 )
                 .await?;
-            Ok::<_, Error>((connection, Account::from_profile(&profile), route))
+            Ok::<_, Error>(Some((connection, Account::from_profile(&profile), route, keys)))
         };
         tokio::select! {
             result = timeout(CONNECT_TIMEOUT, login) => match result {
-                Ok(Ok(connected)) => Ok(connected),
+                Ok(Ok(Some(connected))) => Ok(connected),
+                Ok(Ok(None))=>Err(Connect::Reconfigure),
                 Ok(Err(e)) => Err(Connect::Failed(e)),
                 Err(_) => Err(Connect::Failed(Error::Message(t!(
                     "error.sourceConnectTimeout",
@@ -438,19 +453,26 @@ impl Service {
             Ok(token) => {
                 let renewed = LongbridgeKeys { access_token: token, ..keys.clone() };
                 let shared = self.app.shared();
-                let mut stored = shared.credentials();
-                stored.longbridge = Some(renewed.clone());
-                if let Err(e) = credentials::save(&shared.credentials_path, &stored) {
-                    log::warn!("cannot save the renewed Longbridge token: {e}");
+                // Never resurrect a key removed or replaced while renewal
+                // was in flight. A failed write leaves the old token intact.
+                match shared.edit_credentials(|next| {
+                    if next.longbridge.as_ref() == Some(keys) {
+                        next.longbridge = Some(renewed.clone());
+                    }
+                }) {
+                    Ok(true) => {
+                        log::info!("renewed the Longbridge access token");
+                        renewed
+                    }
+                    Ok(false) => keys.clone(),
+                    Err(e) => {
+                        log::warn!("cannot save the renewed Longbridge token: {e}");
+                        keys.clone()
+                    }
                 }
-                let credentials = stored.clone();
-                drop(stored);
-                shared.control.send_modify(|control| control.credentials = credentials);
-                log::info!("renewed the Longbridge access token");
-                renewed
             }
             Err(e) => {
-                log::warn!("cannot renew the Longbridge access token: {e}");
+                log::warn!("cannot renew the Longbridge access token: {}", e.diagnostic());
                 keys.clone()
             }
         }
@@ -519,6 +541,14 @@ impl Service {
                             Ok(())
                         }
                         Command::Watch { id, symbol, sink } => {
+                            let _ = sink.send(Push::Resumed);
+                            if let Some(entry) = self.tracked.get(&symbol) {
+                                if entry.quotes.latest().is_some() {
+                                    let _ = sink.send(Push::Quote(Arc::new(entry.quotes.clone())));
+                                } else if entry.request.is_none() {
+                                    let _ = sink.send(Push::Unavailable);
+                                }
+                            }
                             self.watchers.insert(id, (symbol, sink));
                             self.sync_subscriptions(&mut connection, &wanted, &mut subscribed, false).await
                         }
@@ -536,7 +566,10 @@ impl Service {
                         return End::Shutdown;
                     }
                     let now = Wanted::of(&self.control.borrow_and_update());
-                    if now.keys != wanted.keys {
+                    if now.epoch != wanted.epoch || now.keys != wanted.keys {
+                        for (_, sink) in self.watchers.values() {
+                            let _ = sink.send(Push::Offline);
+                        }
                         return End::Reconfigure;
                     }
                     if now != wanted {
@@ -556,6 +589,9 @@ impl Service {
                         return End::Lost(t!("error.sourceSilent", source = PROVIDER.name()));
                     }
                     connection.expire_requests();
+                    if let Err(e) = self.refresh_quotes(&mut connection).await {
+                        return End::Lost(e.to_string());
+                    }
                     if self.needed(&wanted) || !connection.inflight.is_empty() {
                         idle_since = None;
                     } else if idle_since.get_or_insert_with(Instant::now).elapsed() > IDLE_GRACE {
@@ -631,22 +667,62 @@ impl Service {
         }
         *subscribed = desired;
 
-        // Quotes missed while asleep are refreshed on waking.
-        if wanted.paused != 0 {
+        if fresh {
             self.tracked.clear();
         }
-        // Menu bar symbols need their reference prices before the pushes mean
-        // anything: all of them after a (re)connect, new ones otherwise.
-        let symbols: Vec<String> = wanted
-            .symbols
-            .iter()
-            .filter(|symbol| fresh || !self.tracked.contains_key(*symbol))
-            .cloned()
-            .collect();
-        self.tracked.retain(|symbol, _| wanted.symbols.contains(symbol));
-        if !symbols.is_empty() && wanted.paused == 0 {
-            let request = proto::MultiSecurityRequest { symbol: symbols };
-            connection.send(cmd::QUOTE, &request.encode_to_vec(), Pending::Snapshot).await?;
+        self.tracked.retain(|symbol, _| subscribed.contains_key(symbol));
+        for symbol in subscribed.keys() {
+            let Some(market) = super::market_of(symbol) else { continue };
+            let in_bar = wanted.paused == 0 && wanted.symbols.contains(symbol);
+            let entry = self.tracked.entry(symbol.clone()).or_insert_with(|| Tracked {
+                quotes: Sessions::new(market),
+                subscribed: market::Origin::begin(PROVIDER, wanted.epoch),
+                in_bar,
+                request: Some(Instant::now()),
+                retries: 0,
+            });
+            if in_bar && !entry.in_bar {
+                entry.require_snapshot();
+            }
+            entry.in_bar = in_bar;
+        }
+        self.refresh_quotes(connection).await
+    }
+
+    /// Batch new subscriptions and session boundaries. A missing reference is
+    /// retried twice, without making one snapshot request per incoming push.
+    async fn refresh_quotes(&mut self, connection: &mut Connection) -> Result<(), Error> {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for (symbol, entry) in &mut self.tracked {
+            if !entry.request.is_some_and(|at| at <= now) {
+                continue;
+            }
+            if entry.retries == 3 {
+                entry.request = None;
+                if entry.quotes.latest().is_none() {
+                    for (watched, sink) in self.watchers.values() {
+                        if watched == symbol {
+                            let _ = sink.send(Push::Unavailable);
+                        }
+                    }
+                }
+                continue;
+            }
+            entry.request =
+                Some(now + REQUEST_TIMEOUT + Duration::from_secs(5 * u64::from(entry.retries)));
+            entry.retries += 1;
+            due.push(symbol.clone());
+        }
+        for symbols in due.chunks(500) {
+            let request = proto::MultiSecurityRequest { symbol: symbols.to_vec() };
+            connection
+                .send(
+                    cmd::QUOTE,
+                    &request.encode_to_vec(),
+                    Pending::Snapshot(std::time::Instant::now()),
+                )
+                .await?;
         }
         Ok(())
     }
@@ -664,12 +740,12 @@ impl Service {
                     log::warn!("longbridge {what} failed: {e}");
                 }
             }
-            Pending::Snapshot => match result.and_then(|body| {
+            Pending::Snapshot(started) => match result.and_then(|body| {
                 proto::QuoteResponse::decode(body.as_slice()).map_err(|_| bad_data())
             }) {
                 Ok(response) => {
                     for quote in response.secu_quote {
-                        changed |= self.apply_snapshot(&quote);
+                        changed |= self.apply_snapshot(&quote, started);
                     }
                 }
                 Err(e) => log::warn!("longbridge quote snapshot failed: {e}"),
@@ -684,9 +760,16 @@ impl Service {
         match cmd {
             cmd::PUSH_QUOTE => {
                 let Ok(push) = proto::PushQuote::decode(body) else { return false };
-                let changed = self.apply_push(connection, &push).await;
-                self.forward(&push.symbol, || Push::Quote(push.clone()));
-                changed
+                let Some(entry) = self.tracked.get_mut(&push.symbol) else { return false };
+                let started = entry.subscribed.started;
+                let update = entry.quotes.push(&push);
+                if update.refresh {
+                    entry.require_snapshot();
+                    if let Err(e) = self.refresh_quotes(connection).await {
+                        log::warn!("longbridge snapshot request failed: {e}");
+                    }
+                }
+                self.publish(&push.symbol, update, started)
             }
             cmd::PUSH_DEPTH => {
                 if let Ok(push) = proto::PushDepth::decode(body) {
@@ -708,78 +791,67 @@ impl Service {
         self.watchers.retain(|_, (watched, sink)| watched != symbol || sink.send(push()).is_ok());
     }
 
-    /// A menu bar symbol's full quote: the regular session, and the US
-    /// extended sessions, whichever traded last. Returns whether it changed.
-    fn apply_snapshot(&mut self, quote: &proto::SecurityQuote) -> bool {
-        let Some(market) = super::market_of(&quote.symbol) else { return false };
-        let (last, reference, session) = super::latest(quote);
-        let (regular_last, prev_close) = (decimal(&quote.last_done), decimal(&quote.prev_close));
-        let timestamp =
-            [&quote.pre_market_quote, &quote.post_market_quote, &quote.over_night_quote]
-                .into_iter()
-                .flatten()
-                .map(|ext| ext.timestamp)
-                .fold(quote.timestamp, i64::max);
-        self.tracked.insert(
-            quote.symbol.clone(),
-            Tracked { market, regular_last, prev_close, session, day: day_of(market, timestamp) },
-        );
-        self.store(&quote.symbol, last, reference, session)
-    }
-
-    /// A pushed change. A new session or trading day moves the reference
-    /// price, so it asks for a fresh snapshot.
-    async fn apply_push(&mut self, connection: &mut Connection, push: &proto::PushQuote) -> bool {
-        const END_OF_DAY: i32 = 1;
-        let last = decimal(&push.last_done);
-        if push.tag == END_OF_DAY || last <= 0.0 {
+    fn apply_snapshot(&mut self, q: &proto::SecurityQuote, started: std::time::Instant) -> bool {
+        let Some(entry) = self.tracked.get_mut(&q.symbol) else { return false };
+        if started < entry.subscribed.started {
             return false;
         }
-        let Some(tracked) = self.tracked.get_mut(&push.symbol) else { return false };
-        let day = day_of(tracked.market, push.timestamp);
-        if push.trade_session != tracked.session || day != tracked.day {
-            tracked.session = push.trade_session;
-            tracked.day = day;
-            let request = proto::MultiSecurityRequest { symbol: vec![push.symbol.clone()] };
-            if let Err(e) =
-                connection.send(cmd::QUOTE, &request.encode_to_vec(), Pending::Snapshot).await
-            {
-                log::warn!("longbridge snapshot request failed: {e}");
-            }
+        let update = entry.quotes.snapshot(q);
+        if entry.quotes.latest().is_some_and(|s| s.change.is_some()) {
+            entry.request = None;
         }
-        let reference = if push.trade_session == trade_session::INTRADAY {
-            tracked.regular_last = last;
-            tracked.prev_close
-        } else {
-            tracked.regular_last
-        };
-        let session = push.trade_session;
-        self.store(&push.symbol, last, reference, session)
+        self.publish(&q.symbol, update, started)
     }
 
-    /// Writes a menu bar quote; returns whether it changed.
-    fn store(&self, symbol: &str, last: f64, reference: f64, session: i32) -> bool {
-        let quote =
-            Quote { last, open: reference, session: session_of(session), ..Default::default() };
+    fn publish(&self, symbol: &str, update: Update, started: std::time::Instant) -> bool {
+        if !update.publish {
+            return false;
+        }
+        let entry = &self.tracked[symbol];
+        let origin = market::Origin { started, ..entry.subscribed };
+        if self.control.borrow().chart_epoch(PROVIDER) != origin.epoch {
+            return false;
+        }
+        let mut reading = None;
+        for (watched, sink) in self.watchers.values() {
+            if watched == symbol {
+                let value = reading.get_or_insert_with(|| Arc::new(entry.quotes.clone()));
+                let _ = sink.send(Push::Quote(value.clone()));
+            }
+        }
+        if !entry.in_bar || !(update.observed || update.reference_changed) {
+            return false;
+        }
+        let (quote, source) = entry.quotes.quote();
         let id = market::instrument_id(PROVIDER, symbol);
-        market::record_live_quotes(
-            &self.app,
-            PROVIDER,
-            std::time::Instant::now(),
-            [(id, quote, None)],
-        )
+        if update.observed {
+            return market::record_live_quotes(&self.app, origin, [(id, quote, source)]);
+        }
+        // A delayed snapshot supplied a baseline for a price we already
+        // received. This is a correction, never a second tick or an alert.
+        let mut model = self.app.shared().model();
+        if origin.accepts(&self.control.borrow(), &model)
+            && let Some(prior) = model.quotes.get_mut(&id)
+            && (prior.last, prior.session, prior.time.source) == (quote.last, quote.session, source)
+            && prior.open != quote.open
+        {
+            prior.open = quote.open;
+            return true;
+        }
+        false
     }
 }
 
 enum Connect {
+    Reconfigure,
     Failed(Error),
     Shutdown,
 }
 
 enum Pending {
     Call(Reply),
-    /// The menu bar's quote snapshot.
-    Snapshot,
+    /// Quote snapshot and the instant the request started.
+    Snapshot(std::time::Instant),
     /// Subscriptions: only failures matter, and only for the log.
     Ignore(&'static str),
 }
@@ -933,24 +1005,6 @@ fn sub_types(flags: i32) -> Vec<i32> {
         .into_iter()
         .filter(|t| flags & (1 << t) != 0)
         .collect()
-}
-
-fn decimal(text: &str) -> f64 {
-    text.parse().unwrap_or(0.0)
-}
-
-fn day_of(market: Market, epoch: i64) -> i64 {
-    let t = market.local(epoch);
-    t.year * 10_000 + i64::from(t.month) * 100 + i64::from(t.day)
-}
-
-fn session_of(session: i32) -> Option<Session> {
-    match session {
-        trade_session::PRE => Some(Session::Pre),
-        trade_session::POST => Some(Session::Post),
-        trade_session::OVERNIGHT => Some(Session::Overnight),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

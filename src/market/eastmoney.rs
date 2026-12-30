@@ -3,6 +3,9 @@
 //! quantities are grams. NAVs carry their publication date, not a live-price
 //! timestamp. Income-per-10,000-share series are not unit NAVs and are refused.
 
+pub(crate) mod archive;
+pub(crate) mod gold;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex},
@@ -13,7 +16,7 @@ use futures_util::{StreamExt as _, stream};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::{
-    sync::{mpsc::UnboundedSender, oneshot, watch},
+    sync::{oneshot, watch},
     time::{Instant, sleep},
 };
 
@@ -211,10 +214,9 @@ impl Provider for Eastmoney {
                     let limit = limit.clamp(1, 1000);
                     // `beg=0` makes this endpoint ignore lmt and return the full history.
                     let url = format!(
-                        "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={GOLD}&klt=101&fqt=0&end={end_date}&lmt={limit}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55"
+                        "https://push2his.eastmoney.com/api/qt/stock/kline/get?secid={GOLD}&klt=101&fqt=0&end={end_date}&lmt={limit}&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57"
                     );
-                    let found: GoldHistory = http::get_json(&url).await?;
-                    found.history(end, limit)
+                    archive::history(&url, end, limit).await
                 }
             }
         })
@@ -232,7 +234,7 @@ impl Provider for Eastmoney {
         &self,
         instrument: Instrument,
         mut stop: oneshot::Receiver<()>,
-        events: UnboundedSender<LiveEvent>,
+        events: crate::market::channel::Sender,
     ) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             let Some(symbol) = Symbol::parse(&instrument.symbol) else { return };
@@ -401,6 +403,8 @@ async fn search(query: &str) -> Search {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Snapshot {
+    intraday: bool,
+    previous_nav: Option<f64>,
     last: f64,
     reference: Option<f64>,
     high: Option<f64>,
@@ -424,6 +428,7 @@ impl Snapshot {
             change_pct: self
                 .reference
                 .and_then(|reference| crate::portfolio::pct(self.last, reference)),
+            intraday: self.intraday,
             onchain: None,
         }
     }
@@ -439,13 +444,7 @@ async fn snapshot(symbol: &Symbol) -> Result<Snapshot, Error> {
             let found: NavEnvelope = http::get_json_with(&url, REFERER).await?;
             found.snapshot()
         }
-        Symbol::Gold => {
-            let url = format!(
-                "https://push2.eastmoney.com/api/qt/stock/get?secid={GOLD}&fields=f43,f44,f45,f48,f58,f59,f60,f86"
-            );
-            let found: GoldEnvelope = http::get_json(&url).await?;
-            found.snapshot()
-        }
+        Symbol::Gold => gold::quote().await,
     }
 }
 
@@ -511,7 +510,15 @@ impl NavEnvelope {
                 // The shared painter stores price samples as degenerate candles.
                 // Presentation::NetAssetValue prevents OHLC or candle-mode UI;
                 // the public history endpoint exposes these as {time, value}.
-                Ok(Candle { time, open: value, high: value, low: value, close: value })
+                Ok(Candle {
+                    time,
+                    open: value,
+                    high: value,
+                    low: value,
+                    close: value,
+                    turnover: Default::default(),
+                    origin: Default::default(),
+                })
             })
             .collect::<Result<Vec<_>, Error>>()?;
         finish_history(&mut points, end, limit);
@@ -522,14 +529,14 @@ impl NavEnvelope {
         let data = self.data()?;
         let latest = data.navs.first().ok_or_else(bad_data)?;
         let source_time = nav_time(&latest.date).ok_or_else(bad_data)?;
-        let reference = data
-            .navs
-            .get(1)
-            .filter(|previous| nav_time(&previous.date).is_some_and(|time| time < source_time))
-            .and_then(|previous| positive(&previous.value));
+        let prior = data.navs.get(1).and_then(|previous| {
+            let date = nav_time(&previous.date).filter(|time| *time < source_time)?;
+            Some((date, positive(&previous.value)?))
+        });
         Ok(Snapshot {
             last: positive(&latest.value).ok_or_else(bad_data)?,
-            reference,
+            reference: prior.map(|p| p.1),
+            previous_nav: prior.map(|p| p.0),
             source_time: Some(source_time),
             ..Snapshot::default()
         })
@@ -576,6 +583,8 @@ struct GoldData {
     f45: Value,
     #[serde(default)]
     f48: Value,
+    #[serde(default)]
+    f57: Option<String>,
     f59: u32,
     #[serde(default)]
     f60: Value,
@@ -589,13 +598,17 @@ impl GoldEnvelope {
             return Err(bad_data());
         }
         let data = self.data.ok_or_else(bad_data)?;
-        if data.f59 > 8 {
+        if data.f59 > 8
+            || data.f57.as_ref().is_some_and(|code| !code.eq_ignore_ascii_case("AU9999"))
+        {
             return Err(bad_data());
         }
         let number =
             |value: &Value| value.as_f64().filter(|value| value.is_finite() && *value > 0.);
         let scale = 10f64.powi(data.f59 as i32);
         Ok(Snapshot {
+            intraday: false,
+            previous_nav: None,
             last: number(&data.f43).ok_or_else(bad_data)? / scale,
             reference: number(&data.f60).map(|reference| reference / scale),
             high: number(&data.f44).map(|value| value / scale),
@@ -658,7 +671,10 @@ impl GoldHistory {
                 if low > open.min(close) || high < open.max(close) || low > high {
                     return Err(bad_data());
                 }
-                Ok(Candle { time, open, high, low, close })
+                // f57 is CNY. f56 is an exchange volume, not grams.
+                let turnover =
+                    super::Turnover::reported(fields.get(6).and_then(|s| s.parse().ok()));
+                Ok(Candle { time, open, high, low, close, turnover, origin: Default::default() })
             })
             .collect::<Result<Vec<_>, Error>>()?;
         finish_history(&mut candles, end, limit);
@@ -673,9 +689,16 @@ fn backoff(failures: u32) -> Duration {
 async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
     let mut due: HashMap<String, Instant> = HashMap::new();
     let mut failures: HashMap<String, u32> = HashMap::new();
+    let mut live = false;
+    let mut epoch = None;
     loop {
         let wanted = super::wanted(&control.borrow_and_update(), ID);
-        let (symbols, paused) = &wanted;
+        let super::Demand { symbols, paused, .. } = &wanted;
+        if epoch.replace(wanted.epoch) != Some(wanted.epoch) {
+            due.clear();
+            failures.clear();
+            live = false;
+        }
         let active: HashSet<_> = symbols.iter().map(String::as_str).collect();
         due.retain(|symbol, _| active.contains(symbol.as_str()));
         failures.retain(|symbol, _| active.contains(symbol.as_str()));
@@ -687,6 +710,7 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
             );
             due.clear();
             failures.clear();
+            live = false;
             if super::changed(&mut control, ID, &wanted).await.is_err() {
                 return;
             }
@@ -699,9 +723,10 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
             .cloned()
             .collect();
         if !asked.is_empty() {
-            if due.is_empty() {
+            if !live {
                 super::set_status(&app, ID, Status::Connecting);
             }
+            let origin = super::Origin::begin(ID, wanted.epoch);
             let round = stream::iter(asked.into_iter().map(|symbol| async move {
                 let result = match Symbol::parse(&symbol) {
                     Some(parsed) => snapshot(&parsed).await,
@@ -718,7 +743,7 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
                     continue;
                 }
             };
-            let started = std::time::Instant::now();
+            let mut missed = Vec::new();
             let mut quotes = Vec::new();
             {
                 let model = app.shared().model();
@@ -736,8 +761,13 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
                                 Quote {
                                     last: snapshot.last,
                                     open: snapshot.reference.unwrap_or(0.),
+                                    range: crate::model::PriceRange::from_stats(snapshot.stats()),
                                     session: None,
-                                    ..Default::default()
+                                    time: crate::model::QuoteTime {
+                                        intraday: snapshot.intraday,
+                                        previous_nav: snapshot.previous_nav,
+                                        ..Default::default()
+                                    },
                                 },
                                 snapshot.source_time,
                             ));
@@ -749,24 +779,15 @@ async fn watch_quotes(app: App, mut control: watch::Receiver<FeedControl>) {
                             log::warn!("eastmoney quote of {symbol}: {error}");
                             let attempts = failures.entry(symbol.clone()).or_default();
                             *attempts = attempts.saturating_add(1);
-                            due.insert(symbol, Instant::now() + backoff(*attempts));
+                            let delay = backoff(*attempts);
+                            missed.push((id, delay.as_secs()));
+                            due.insert(symbol, Instant::now() + delay);
                         }
                     }
                 }
             }
-            if failures.is_empty() {
-                super::set_status(&app, ID, Status::Live);
-            } else {
-                let wait = failures
-                    .keys()
-                    .filter_map(|symbol| due.get(symbol))
-                    .copied()
-                    .min()
-                    .map(|at| at.saturating_duration_since(Instant::now()).as_secs())
-                    .unwrap_or(5);
-                super::set_status(&app, ID, Status::Retrying { retry_in_secs: wait });
-            }
-            if super::record_live_quotes(&app, ID, started, quotes) {
+            live = true;
+            if super::record_poll(&app, origin, quotes, missed) {
                 super::quotes_changed(&app);
             }
         }
@@ -791,12 +812,22 @@ mod tests {
         let snapshot = serde_json::from_str::<NavEnvelope>(response).unwrap().snapshot().unwrap();
         assert_eq!(snapshot.last, 3.0022);
         assert_eq!(snapshot.reference, Some(3.0545));
+        assert_eq!(snapshot.previous_nav, nav_time("2026-11-05"));
+        let interval = response.replace("2026-11-05", "2026-10-30");
+        let series = serde_json::from_str::<NavEnvelope>(&interval).unwrap().snapshot().unwrap();
+        assert_eq!(series.previous_nav, nav_time("2026-10-30"));
+        for malformed in ["2026-11-06", "2026-11-07", "invalid"] {
+            let pair = response.replace("2026-11-05", malformed);
+            let point = serde_json::from_str::<NavEnvelope>(&pair).unwrap().snapshot().unwrap();
+            assert_eq!((point.previous_nav, point.reference), (None, None));
+        }
         let mut first_nav: Value = serde_json::from_str(response).unwrap();
         first_nav["Data"]["LSJZList"].as_array_mut().unwrap().pop();
         let first_nav =
             serde_json::from_value::<NavEnvelope>(first_nav).unwrap().snapshot().unwrap();
         assert_eq!(first_nav.last, 3.0022);
         assert_eq!(first_nav.reference, None);
+        assert_eq!(first_nav.previous_nav, None);
         let stats = serde_json::to_value(first_nav.stats()).unwrap();
         assert_eq!(stats["last"], 3.0022);
         assert!(stats["change"].is_null() && stats["changePct"].is_null());
@@ -861,6 +892,9 @@ mod tests {
         assert!(serde_json::from_str::<NavEnvelope>(&income).unwrap().history(None, 20).is_err());
 
         // Gold prices are already decimals here, unlike scaled quote fields.
+        let cash = r#"{"rc":0,"data":{"code":"AU9999","klines":["2026-12-28,783.00,775.94,785.50,773.10,888678,6906285312.00"]}}"#;
+        let bars = serde_json::from_str::<GoldHistory>(cash).unwrap().history(None, 1).unwrap();
+        assert_eq!(bars[0].turnover.amount(), Some(6_906_285_312.));
         let gold = r#"{"rc":0,"data":{"code":"AU9999","klines":["2026-11-05,868.30,884.09,891.00,865.00","2026-11-06,887.00,868.57,887.00,866.14"]}}"#;
         let history = serde_json::from_str::<GoldHistory>(gold).unwrap().history(None, 1).unwrap();
         assert_eq!(

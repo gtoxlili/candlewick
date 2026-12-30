@@ -6,39 +6,46 @@
 //! still moving. Text is shaped once per value and colour, and formatted once
 //! per value, so a settled chart paints without allocating.
 
+mod flags;
 mod math;
 mod reform;
 mod state;
+mod trace;
 
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 use gpui_kit::{
     App as GpuiApp, Bounds, BoxShadow, ContentMask, Context, Entity, EntityId, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Path, PathBuilder, Pixels, Point, Render, Rgba,
+    InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels, Point, Render, Rgba,
     ShapedLine, SharedString, Styled, TestSupportExt as _, TextAlign, TextRun, Window, canvas, div,
-    fill, font, linear_color_stop, linear_gradient, point, px, quad, rgb, size,
+    fill, font, point, px, quad, size,
 };
 
 use super::{geometry::Frame, labels, market::visible_stats, model_state::ChartModel};
 use crate::{
     format,
-    ui::{prefs::Mode, theme::Palette},
+    ui::{
+        optics::{Align, Plate},
+        prefs::Mode,
+        prism::Prism,
+        theme::Palette,
+    },
 };
 use state::{Input, State};
 
 /// How far the left edge erases what it covers, in CSS pixels.
-const LEFT_FADE: f64 = 40.0;
+const LEFT_FADE: f64 = 20.0;
 /// The least room between two price labels: one line of axis text.
 const GRID_LABEL_GAP: f64 = 14.0;
 /// The label cache keys text by what it shows, in one of these roles.
 const LABEL_GRID: u8 = 0;
 const LABEL_TIME: u8 = 1;
-const LABEL_EMPTY: u8 = 2;
+const LABEL_DECADE: u8 = 2;
 const LABEL_BADGE: u8 = 3;
 const LABEL_TEMPLATE: u8 = 4;
 
@@ -72,17 +79,19 @@ impl Render for PriceCanvas {
         self.painter.borrow_mut().set_dark(dark);
         // The frame is advanced after this one is drawn, so every view that
         // paints it paints the same one: the canvas, the overlay above it, and
-        // the hover card.
+        // the readout.
         self.schedule_tick(window, cx);
         let painter = self.painter.clone();
+        let at_paint = self.model.clone();
         let prepaint_painter = painter.clone();
-        let model = self.model.clone();
-        let prepaint_model = model.clone();
+        let prepaint_model = self.model.clone();
         div().id("PriceCanvas").test_support().size_full().child(
             canvas(
                 move |bounds, window, cx| {
                     let mut painter = prepaint_painter.borrow_mut();
-                    if painter.bounds != Some(bounds) {
+                    if painter.bounds != Some(bounds)
+                        || painter.chart.series != Some(prepaint_model.read(cx).generation())
+                    {
                         // The first frame, or a window that changed size: lay the
                         // chart out again here, where the size is exact, with no
                         // time passing, and let the tick after this frame keep
@@ -92,7 +101,27 @@ impl Render for PriceCanvas {
                 },
                 move |bounds, (), window, cx| {
                     let mut painter = painter.borrow_mut();
-                    draw(&mut painter, palette, dark, bounds, &model, window, cx);
+                    let model = at_paint.read(cx);
+                    let Some(frame) = painter.chart.frame else {
+                        let fault =
+                            model.market().and_then(|m| m.current().fault()).map(|f| f.reason);
+                        let cut = model.instrument().map(crate::ui::prism::identity);
+                        draw_loading(&painter, bounds, palette, window, cx, fault, cut);
+                        return;
+                    };
+                    let reserved = painter.reserve(model, cx);
+                    draw(&mut painter, palette, bounds, window, cx, frame, reserved);
+                    if frame.plot_x > 14.01 {
+                        let mut plate =
+                            Plate { window, bounds, w: frame.width as f32, h: frame.height as f32 };
+                        let ticks = painter
+                            .visible_grid
+                            .iter()
+                            .map(|tick| (tick.value, tick.pos, tick.alpha));
+                        at_paint.update(cx, |model, cx| {
+                            super::datum::paint(&mut plate, palette, model, frame, ticks, cx)
+                        });
+                    }
                 },
             )
             .size_full(),
@@ -189,7 +218,7 @@ impl TextCache {
                 .or_insert_with(|| SharedString::from(text()))
                 .clone();
             let text_font = if cfg!(target_os = "macos") {
-                font(if kind == LABEL_EMPTY { ".SystemUIFont" } else { "SF Mono" })
+                font("SF Mono")
             } else {
                 gpui_kit::Font {
                     features: crate::ui::tabular_features(),
@@ -211,11 +240,15 @@ impl TextCache {
 
 struct Painter {
     chart: State,
+    identity: Prism,
+    daily: Option<i64>,
+    decimals: usize,
     last: Option<Instant>,
     text: TextCache,
     dark: bool,
     /// The price labels drawn this frame.
     visible_grid: Vec<state::Tick>,
+    price_flags: Vec<flags::Flag>,
     /// The time labels drawn this frame: tick, text width, and the span it reads for.
     visible_times: Vec<(state::Tick, f64, f64)>,
     badge_width: f64,
@@ -232,10 +265,14 @@ impl Painter {
     fn new() -> Self {
         Self {
             chart: State::default(),
+            identity: Prism::default(),
+            daily: None,
+            decimals: 2,
             last: None,
             text: TextCache::default(),
             dark: false,
             visible_grid: Vec::new(),
+            price_flags: Vec::new(),
             visible_times: Vec::new(),
             badge_width: 0.0,
             dt: 16.67,
@@ -275,7 +312,7 @@ impl Painter {
         self.last = Some(clock);
         self.dt = dt;
         self.bounds = Some(bounds);
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+        let now = crate::calendar::now().as_secs_f64();
         let width = f64::from(f32::from(bounds.size.width));
         let height = f64::from(f32::from(bounds.size.height));
         let mouse = window.mouse_position();
@@ -290,20 +327,35 @@ impl Painter {
             model.update_clock(now);
             let now = model.chart_now(now);
             let line_mode = model.mode() == Mode::Line;
+            let logarithmic = model.logarithmic;
+            let relative = model.datum.is_some();
+            let footer = super::datum::required(model.volume.available());
+            let volume = model.volume.shown();
             let tick_decimals = model.instrument().and_then(|i| i.decimals);
             let series = model.generation();
+            let daily = model
+                .market()
+                .filter(|m| m.interval() >= 86400)
+                .and_then(|_| model.spec().map(|spec| spec.date_offset()));
+            if daily != self.daily || chart.series != Some(series) {
+                self.text.clear();
+                self.daily = daily;
+                self.badge_width = 0.;
+            }
+            let day_anchor = daily.map_or(day_anchor, |offset| 1_704_067_200. - offset as f64);
             let dragging = model.analysis().dragging();
             let frame = model.frame.clone();
-            let (market, viewport, _) = model.parts_mut();
-            let glide = viewport.glide_tick();
+            let calendar = (model.presentation() != crate::market::Presentation::Trading)
+                .then(|| model.equal_dates());
+            let (market, viewport, analysis) = model.parts_mut();
             let Some(market) = market else {
                 chart.advance(
                     dt,
                     Input {
                         candles: &[],
+                        dates: None,
                         live: None,
-                        line: &[],
-                        price: None,
+                        step: 0.01,
                         series,
                         candle_width: 60.0,
                         now,
@@ -313,47 +365,68 @@ impl Painter {
                         axis_width: 64.0,
                         loading: false,
                         line_mode: false,
+                        logarithmic,
+                        relative,
+                        volume: false,
                         hover_x: None,
                         reduce_motion,
                     },
                     &mut viewport.view,
                 );
-                chart.moving |= glide;
                 return write_frame(&frame, chart.frame);
             };
             let data = market.chart_data();
-            let price = data.price.or(data.live.map(|c| c.close)).unwrap_or(1.0);
+            let price = data
+                .price
+                .or(data.live.map(|c| c.close))
+                .or_else(|| data.candles.last().map(|c| c.close))
+                .unwrap_or(1.0);
             let decimals = format::decimals(price, tick_decimals);
+            self.decimals = decimals;
             let key = (price.to_bits(), decimals);
             if *axis_key != Some(key) {
-                *axis_width = (16.0
-                    + 6.8
+                *axis_width = (24.0
+                    + 6.9
                         * format::price(if price == 0.0 { 1.0 } else { price }, decimals).len()
                             as f64)
                     .max(64.0);
                 *axis_key = Some(key);
             }
-            let hover_x =
-                (my >= 0.0 && my <= height && !dragging && !viewport.dragging()).then_some(mx);
+            let hover_x = (my >= state::TOP
+                && my <= height - super::geometry::TIME_AXIS
+                && !dragging
+                && !viewport.dragging())
+            .then_some(mx);
             let input = Input {
                 candles: data.candles,
+                dates: calendar.map(|dense| (analysis.candles(), dense)),
                 live: data.live,
-                line: data.line,
-                price: data.price,
+                step: 10_f64.powi(-(decimals as i32)),
                 series,
                 candle_width: f64::from(data.interval),
                 now,
                 day_anchor,
                 width,
                 height,
-                axis_width: *axis_width,
+                axis_width: if data.live.is_none()
+                    && data
+                        .candles
+                        .last()
+                        .is_some_and(|c| c.origin == crate::market::HistorySource::ShanghaiGold)
+                {
+                    axis_width.max(88.).max(footer)
+                } else {
+                    axis_width.max(footer)
+                },
                 loading: !data.loaded && data.candles.is_empty() && data.live.is_none(),
                 line_mode,
+                logarithmic,
+                relative,
+                volume,
                 hover_x,
                 reduce_motion,
             };
             chart.advance(dt, input, &mut viewport.view);
-            chart.moving |= glide;
             let visible = match (viewport.view.left, viewport.view.right) {
                 (Some(left), Some(right)) => {
                     visible_stats(&data, left, right, right - left, viewport.view.end.is_none())
@@ -385,7 +458,7 @@ fn write_frame(frame: &Rc<Cell<Option<Frame>>>, next: Option<Frame>) -> bool {
 
 fn local_day_anchor() -> f64 {
     let t = 1_704_110_400_i64;
-    let parts = format::local_time_parts(t);
+    let parts = crate::calendar::local(t);
     let day_shift = if parts.year < 2024 {
         -1.0
     } else if parts.day > 1 {
@@ -486,66 +559,6 @@ fn dashed(
     }
 }
 
-/// The cubic path of the line, filled down to `bottom` when asked.
-fn path(
-    bounds: Bounds<Pixels>,
-    points: &[(f64, f64)],
-    controls: &[[(f64, f64); 3]],
-    fill_path: bool,
-    bottom: f64,
-) -> Option<Path> {
-    let first = *points.first()?;
-    let mut path = if fill_path { PathBuilder::fill() } else { PathBuilder::stroke(px(2.0)) };
-    path.move_to(at(bounds, first));
-    for [a, b, end] in controls {
-        path.cubic_bezier_to(at(bounds, *end), at(bounds, *a), at(bounds, *b));
-    }
-    if fill_path {
-        path.line_to(at(bounds, (points.last()?.0, bottom)));
-        path.line_to(at(bounds, (first.0, bottom)));
-        path.close();
-    }
-    path.build().ok()
-}
-
-/// The area under the line between two x positions, down to `bottom`. Built
-/// from the sampled points rather than the spline: it only ever paints the
-/// 40 px the left edge fades out, where the difference is sub-pixel.
-fn area_band(
-    bounds: Bounds<Pixels>,
-    points: &[(f64, f64)],
-    x0: f64,
-    x1: f64,
-    bottom: f64,
-) -> Option<Path> {
-    let interp = |x: f64| -> Option<f64> {
-        let mut previous = points.first().copied()?;
-        for point in &points[1..] {
-            if point.0 >= x {
-                let dx = point.0 - previous.0;
-                let t = if dx > 0.0 { ((x - previous.0) / dx).clamp(0.0, 1.0) } else { 0.0 };
-                return Some(previous.1 + (point.1 - previous.1) * t);
-            }
-            previous = *point;
-        }
-        Some(previous.1)
-    };
-    let y0 = interp(x0)?;
-    let y1 = interp(x1)?;
-    let mut path = PathBuilder::fill();
-    path.move_to(at(bounds, (x0, y0)));
-    for point in points.iter().filter(|p| p.0 > x0 && p.0 < x1) {
-        path.line_to(at(bounds, *point));
-    }
-    path.line_to(at(bounds, (x1, y1)));
-    path.line_to(at(bounds, (x1, bottom)));
-    path.line_to(at(bounds, (x0, bottom)));
-    path.close();
-    path.build().ok()
-}
-
-/// One frame's ink: the theme's neutrals at the alphas the chart draws them.
-#[derive(Clone, Copy)]
 struct Ink {
     grid: Hsla,
     label: Hsla,
@@ -553,44 +566,38 @@ struct Ink {
 }
 
 impl Ink {
-    fn new(dark: bool) -> Self {
-        let white: Hsla = rgb(if dark { 0xffffff } else { 0x000000 }).into();
+    fn new(p: Palette) -> Self {
         Self {
-            grid: rgba(white, 0.06),
-            label: rgba(white, if dark { 0.4 } else { 0.35 }),
-            time: rgba(white, if dark { 0.35 } else { 0.3 }),
+            grid: rgba(p.glow, if p.dark { 0.15 } else { 0.17 }),
+            label: rgba(p.foreground, 0.65),
+            time: rgba(p.foreground, 0.61),
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw(
     painter: &mut Painter,
     palette: Palette,
-    dark: bool,
     bounds: Bounds<Pixels>,
-    model: &Entity<ChartModel>,
     window: &mut Window,
     cx: &mut GpuiApp,
+    frame: Frame,
+    reserved: [Option<(f64, f64)>; 2],
 ) {
-    let decimals = {
-        let model = model.read(cx);
-        let price = model.market().and_then(|m| m.stats()).map_or(0.0, |s| s.last);
-        format::decimals(price, model.instrument().and_then(|i| i.decimals))
-    };
-    let ink = Ink::new(dark);
+    let decimals = painter.decimals;
+    let ink = Ink::new(palette);
     let state = &painter.chart;
-    let Some(frame) = state.frame else {
-        draw_loading(state, bounds, palette, ink.label, &mut painter.text, window, cx);
-        return;
-    };
     let px0 = frame.plot_x;
     let py = frame.plot_y;
     let pw = frame.plot_w;
     let ph = frame.plot_h;
     painter.visible_grid.clear();
     for tick in &state.grid {
-        if tick.alpha <= 0.0 || tick.pos < py - 10.0 || tick.pos > py + ph + 10.0 {
+        if tick.alpha <= 0.0
+            || tick.pos < py - 10.0
+            || tick.pos > py + ph + 10.0
+            || (frame.time_axis() > py + ph + 8. && tick.pos > py + ph - 7.)
+        {
             continue;
         }
         dashed(window, bounds, px0, tick.pos, pw, 1.0, 3.0, rgba(ink.grid, tick.alpha), true, px0);
@@ -606,130 +613,65 @@ fn draw(
         }
     }
     for tick in &painter.visible_grid {
+        if painter.price_flags.iter().any(|flag| (tick.pos - flag.y).abs() < 17.) {
+            continue;
+        }
+        if state.tip.is_some()
+            && (tick.pos - state.badge_y).abs() < if state.published.is_some() { 29. } else { 19. }
+        {
+            continue;
+        }
+        // A 1.25 / 1.5 tick on a log scale can have more digits than
+        // exchange quotes. Its price and the adjacent return must agree.
+        let decades = frame.axis.uses_decades();
+        let label = || {
+            if decades {
+                format::number(tick.value)
+            } else {
+                format::measured_value(tick.value, decimals)
+            }
+        };
         let shaped = painter.text.line(
-            LABEL_GRID,
+            if decades { LABEL_DECADE } else { LABEL_GRID },
             tick.value,
             decimals,
             tick.alpha,
             ink.label,
             11.0,
             window,
-            || format::price(tick.value, decimals),
+            label,
         );
         if let Some(shaped) = shaped {
-            let _ = shaped.paint(
-                at(bounds, (px0 + pw + 8.0, tick.pos - 7.0)),
-                px(14.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            let limit = (frame.width - px0 - pw - 12.) as f32;
+            if f32::from(shaped.width()) <= limit {
+                let _ = shaped.paint(
+                    at(bounds, (px0 + pw + 8.0, tick.pos - 7.0)),
+                    px(14.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            } else {
+                let mut g = Plate { window, bounds, w: frame.width as f32, h: frame.height as f32 };
+                g.numeral(
+                    ((px0 + pw + 8.) as f32, tick.pos as f32),
+                    label(),
+                    (11., limit),
+                    rgba(ink.label, tick.alpha),
+                    Align::Start,
+                    cx,
+                );
+            }
         }
     }
     let clip = ContentMask { bounds: rect(bounds, px0 - 1.0, py, pw + 2.0, ph) };
     window.with_content_mask(Some(clip), |window| {
-        if state.line_presence > 0.001 && state.points.len() > 1 {
-            if state.line_mode > 0.01
-                && let Some(fill_path) = path(bounds, &state.points, &state.controls, true, py + ph)
-            {
-                let fill_alpha = state.line_presence
-                    * state.line_mode
-                    * state.reveal
-                    * state.dim
-                    * if dark { 0.12 } else { 0.08 };
-                let gradient = |alpha| {
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(rgba(palette.glow, alpha), 0.0),
-                        linear_color_stop(rgba(palette.glow, 0.0), 1.0),
-                    )
-                };
-                let split = state
-                    .hover_x
-                    .filter(|_| state.scrub > 0.0)
-                    .map(|hover| hover.clamp(px0, px0 + pw));
-                let main_from = match split {
-                    Some(x) => x.max(px0 + LEFT_FADE),
-                    None => px0 + LEFT_FADE,
-                };
-                window.with_content_mask(
-                    Some(ContentMask {
-                        bounds: rect(bounds, main_from, py, px0 + pw + 1.0 - main_from, ph),
-                    }),
-                    |window| {
-                        let alpha = split.map_or(fill_alpha, |x| {
-                            if x < px0 + LEFT_FADE {
-                                fill_alpha
-                            } else {
-                                fill_alpha * (1.0 - 0.6 * state.scrub)
-                            }
-                        });
-                        window.paint_path(fill_path, gradient(alpha));
-                    },
-                );
-                // The left edge fades the fill out in four steps, each a small
-                // polygon of the points inside it.
-                for step in 1..=4 {
-                    let x0 = px0 + LEFT_FADE * f64::from(step - 1) / 4.0;
-                    let x1 = px0 + LEFT_FADE * f64::from(step) / 4.0;
-                    if let Some(band) = area_band(bounds, &state.points, x0, x1, py + ph) {
-                        window.paint_path(band, gradient(fill_alpha * f64::from(step) / 4.0));
-                    }
-                }
-            }
-            if let Some(line) = path(bounds, &state.points, &state.controls, false, py + ph) {
-                let blend = (state.reveal * 3.0).min(1.0)
-                    * if state.line_presence > 0.001 {
-                        state.line_mode / state.line_presence
-                    } else {
-                        1.0
-                    };
-                let color = mix(ink.label, palette.glow, blend);
-                let breath = if state.reveal < 1.0 {
-                    let breath = state.breath;
-                    breath + (1.0 - breath) * state.reveal
-                } else {
-                    1.0
-                };
-                let alpha = state.line_presence * breath * state.dim;
-                if let Some(hover) = state.hover_x.filter(|_| state.scrub > 0.0) {
-                    let split = hover.clamp(px0, px0 + pw);
-                    window.with_content_mask(
-                        Some(ContentMask {
-                            bounds: rect(bounds, px0 - 1.0, py, split - px0 + 1.0, ph),
-                        }),
-                        |window| {
-                            window.paint_path(line.clone(), rgba(color, alpha));
-                        },
-                    );
-                    window.with_content_mask(
-                        Some(ContentMask {
-                            bounds: rect(bounds, split, py, px0 + pw + 1.0 - split, ph),
-                        }),
-                        |window| {
-                            window.paint_path(line, rgba(color, alpha * (1.0 - 0.6 * state.scrub)));
-                        },
-                    );
-                } else {
-                    let first = state.points.first().map_or(px0, |p| p.0);
-                    let last = state.points.last().map_or(px0 + pw, |p| p.0);
-                    let width = (last - first).max(1.0);
-                    let start = ((px0 - first) / width).clamp(0.0, 1.0) as f32;
-                    let end = ((px0 + LEFT_FADE - first) / width).clamp(start as f64, 1.0) as f32;
-                    window.paint_path(
-                        line,
-                        linear_gradient(
-                            90.0,
-                            linear_color_stop(rgba(color, 0.0), start),
-                            linear_color_stop(rgba(color, alpha), end),
-                        ),
-                    );
-                }
-            }
+        if state.line_mode > 0.001 {
+            trace::line(window, bounds, palette, frame, state);
         }
         if let Some(close_y) = state.close_y
-            && state.line_presence < 0.99
+            && state.line_mode < 0.99
         {
             let alpha = if state.reveal <= 0.4 {
                 0.0
@@ -745,99 +687,20 @@ fn draw(
                 4.0,
                 4.0,
                 rgba(
-                    mix(palette.down, palette.up, state.bull),
-                    alpha * (1.0 - state.line_presence) * 0.4 * state.dim,
+                    if state.published.is_some() {
+                        palette.brass
+                    } else {
+                        mix(palette.down, palette.up, state.bull)
+                    },
+                    alpha * (1.0 - state.line_mode) * 0.4 * state.dim,
                 ),
                 true,
                 px0,
             );
-            if state.line_presence > 0.01 && !state.off_plot {
-                dashed(
-                    window,
-                    bounds,
-                    px0,
-                    close_y.clamp(py, py + ph),
-                    pw,
-                    4.0,
-                    4.0,
-                    rgba(
-                        palette.glow,
-                        alpha * state.line_presence * 0.4 * (1.0 - 0.2 * state.scrub) * state.dim,
-                    ),
-                    true,
-                    px0,
-                );
-            }
         }
-        for candle in &state.candles {
-            let color =
-                mix(mix(palette.down, palette.up, candle.bull), palette.glow, state.line_presence);
-            let alpha = candle.alpha * fade_at(candle.x, px0) * state.dim;
-            if alpha <= 0.0 {
-                continue;
-            }
-            let top = candle.open.min(candle.close);
-            let bottom = candle.open.max(candle.close);
-            if top - candle.high > 0.5 {
-                square(
-                    window,
-                    bounds,
-                    candle.x - candle.wick / 2.0,
-                    candle.high,
-                    candle.wick,
-                    top - candle.high,
-                    rgba(color, alpha),
-                    candle.wick / 2.0,
-                );
-            }
-            if candle.low - bottom > 0.5 {
-                square(
-                    window,
-                    bounds,
-                    candle.x - candle.wick / 2.0,
-                    bottom,
-                    candle.wick,
-                    candle.low - bottom,
-                    rgba(color, alpha),
-                    candle.wick / 2.0,
-                );
-            }
-            square(
-                window,
-                bounds,
-                candle.x - candle.width / 2.0,
-                top,
-                candle.width,
-                (bottom - top).max(1.0),
-                rgba(color, alpha),
-                if candle.width > 6.0 { 1.5 } else { 0.0 },
-            );
-            if candle.live {
-                let shadow_bounds = rect(
-                    bounds,
-                    candle.x - candle.width / 2.0,
-                    top,
-                    candle.width,
-                    (bottom - top).max(1.0),
-                );
-                let shadow =
-                    BoxShadow::new(px(0.0), px(0.0), rgba(color, alpha * 0.2)).blur_radius(px(8.0));
-                window.paint_drop_shadows(shadow_bounds, px(1.5).into(), &[shadow]);
-                let glow = state.live_glow * alpha;
-                square(
-                    window,
-                    bounds,
-                    candle.x - candle.width / 2.0,
-                    top,
-                    candle.width,
-                    (bottom - top).max(1.0),
-                    rgba(color, glow),
-                    1.5,
-                );
-            }
-        }
+        trace::candles(window, bounds, palette, frame, state);
         if let Some((x, y)) = state.tip
-            && state.line_presence > 0.5
+            && state.line_mode > 0.5
         {
             let alpha = state.dot_alpha * state.dim;
             if let Some((radius, ring_alpha)) = state.ring {
@@ -861,8 +724,8 @@ fn draw(
                     window.paint_path(p, rgba(palette.glow, alpha * ring_alpha));
                 }
             }
-            let outer: Hsla = rgb(if dark { 0x282828 } else { 0xffffff }).into();
-            let shadow = BoxShadow::new(px(0.0), px(1.0), rgba(gpui_kit::black(), 0.2 * alpha))
+            let outer = palette.background;
+            let shadow = BoxShadow::new(px(0.0), px(1.0), rgba(palette.glow, 0.45 * alpha))
                 .blur_radius(px((6.0 * (1.0 - state.scrub)) as f32));
             window.paint_drop_shadows(
                 rect(bounds, x - 6.5, y - 6.5, 13.0, 13.0),
@@ -877,21 +740,45 @@ fn draw(
                 y - 3.5,
                 7.0,
                 7.0,
-                rgba(mix(palette.glow, outer, state.scrub * 0.7), alpha),
+                rgba(
+                    mix(
+                        if state.published.is_some() { palette.brass } else { palette.glow },
+                        outer,
+                        state.scrub * 0.7,
+                    ),
+                    alpha,
+                ),
                 3.5,
             );
         }
     });
+    if state.gap {
+        let mut g = Plate {
+            window,
+            bounds,
+            w: f32::from(bounds.size.width),
+            h: f32::from(bounds.size.height),
+        };
+        g.label(
+            ((px0 + pw / 2.) as f32, (py + ph / 2.) as f32),
+            t!("chart.gapData").to_owned(),
+            12.,
+            palette.muted,
+            Align::Center,
+            cx,
+        );
+    }
+    let axis_y = frame.time_axis();
     // The axis baseline fades out at the left edge like everything else.
     for step in 0..4 {
         let x = px0 + LEFT_FADE * f64::from(step) / 4.0;
         let w = LEFT_FADE / 4.0;
         window.paint_quad(fill(
-            rect(bounds, x, py + ph, w, 1.0),
+            rect(bounds, x, axis_y, w, 1.0),
             rgba(ink.grid, fade_at(x + w / 2.0, px0)),
         ));
     }
-    window.paint_quad(fill(rect(bounds, px0 + LEFT_FADE, py + ph, pw - LEFT_FADE, 1.0), ink.grid));
+    window.paint_quad(fill(rect(bounds, px0 + LEFT_FADE, axis_y, pw - LEFT_FADE, 1.0), ink.grid));
     // The time labels, merged in order with those of a picture the chart is
     // leaving. Where two would overlap, the more visible one is drawn, so a
     // handover swaps them rather than piling them up.
@@ -915,10 +802,16 @@ fn draw(
             ink.time,
             11.0,
             window,
-            || labels::axis_label(tick.value, span),
+            || labels::axis_label(tick.value, span, painter.daily),
         );
         let Some(shaped) = shaped else { continue };
         let tw = f64::from(f32::from(shaped.width()));
+        if tick.pos + tw / 2. > px0 + pw + 1. || (px0 > 20. && tick.pos - tw / 2. < px0) {
+            continue;
+        }
+        if reserved.iter().flatten().any(|&(x, half)| (tick.pos - x).abs() <= half + tw * 0.5) {
+            continue;
+        }
         if let Some((previous, previous_width, previous_span)) = painter.visible_times.last_mut()
             && tick.pos - tw / 2.0 < previous.pos + *previous_width / 2.0 + 8.0
         {
@@ -932,10 +825,8 @@ fn draw(
         painter.visible_times.push((tick, tw, span));
     }
     for (tick, tw, span) in &painter.visible_times {
-        window.paint_quad(fill(
-            rect(bounds, tick.pos, py + ph, 1.0, 5.0),
-            rgba(ink.grid, tick.alpha),
-        ));
+        window
+            .paint_quad(fill(rect(bounds, tick.pos, axis_y, 1.0, 5.0), rgba(ink.grid, tick.alpha)));
         if let Some(shaped) = painter.text.line(
             LABEL_TIME,
             tick.value,
@@ -944,10 +835,10 @@ fn draw(
             ink.time,
             11.0,
             window,
-            || labels::axis_label(tick.value, *span),
+            || labels::axis_label(tick.value, *span, painter.daily),
         ) {
             let _ = shaped.paint(
-                at(bounds, (tick.pos - tw / 2.0, py + ph + 7.0)),
+                at(bounds, (tick.pos - tw / 2.0, axis_y + 7.0)),
                 px(14.0),
                 TextAlign::Left,
                 None,
@@ -956,14 +847,43 @@ fn draw(
             );
         }
     }
-    if state.line_mode > 0.5
-        && let Some(value) = state.badge_value
+    if !painter.price_flags.is_empty() {
+        let mut plate = Plate { window, bounds, w: frame.width as f32, h: frame.height as f32 };
+        flags::paint(&mut plate, frame, &painter.price_flags, decimals, palette, cx);
+    }
+    if let Some(value) = state.badge_value
         && state.tip.is_some()
+        && !painter.price_flags.iter().any(|flag| {
+            (state.badge_y - flag.y).abs() < if state.published.is_some() { 28. } else { 21. }
+        })
     {
-        let alpha = ((state.line_mode - 0.5) * 2.0).clamp(0.0, 1.0)
-            * ((state.reveal - 0.25) / 0.25).clamp(0.0, 1.0)
-            * state.dim;
-        let color = mix(palette.down, palette.up, state.momentum);
+        let alpha = ((state.reveal - 0.25) / 0.25).clamp(0.0, 1.0) * state.dim;
+        if let Some(published) = state.published {
+            let width = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            let mut g = Plate { window, bounds, w: width, h };
+            let left = (px0 + pw) as f32 - 2.;
+            let right = (width - 5.).max(left + 1.);
+            let y = (state.badge_y as f32).clamp(20., (h - 21.).max(20.));
+            let ink = rgba(palette.brass, alpha);
+            let day = labels::axis_label(published, 86_400., painter.daily);
+            let label = format!("{day}  {}", t!("chart.ohlc.close"));
+            g.fill(left, y - 18., right - left, 36., rgba(palette.brass, alpha * 0.12));
+            g.fill(left, y - 18., 1.2, 36., ink);
+            g.shape([(left - 4., y), (left, y - 3.), (left, y + 3.)], ink);
+            let x = (left + right) * 0.5;
+            g.fit((x, y - 8.), label, (10., right - left - 7.), ink, Align::Center, cx);
+            g.numeral(
+                (x, y + 7.),
+                format::price(value, decimals),
+                (12., right - left - 7.),
+                rgba(palette.foreground, alpha),
+                Align::Center,
+                cx,
+            );
+            return;
+        }
+        let color = mix(mix(palette.down, palette.up, state.bull), palette.glow, state.line_mode);
         let template_width = painter
             .text
             .line(LABEL_TEMPLATE, value, decimals, 1.0, gpui_kit::white(), 11.0, window, || {
@@ -998,7 +918,7 @@ fn draw(
             value,
             decimals,
             alpha,
-            gpui_kit::white(),
+            palette.primary_foreground,
             11.0,
             window,
             || format::price(value, decimals),
@@ -1015,76 +935,50 @@ fn draw(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_loading(
-    state: &State,
+    painter: &Painter,
     bounds: Bounds<Pixels>,
-    palette: Palette,
-    ink: Hsla,
-    cache: &mut TextCache,
+    p: Palette,
     window: &mut Window,
     cx: &mut GpuiApp,
+    fault: Option<super::market::recovery::Reason>,
+    cut: Option<candlewick_prism::Cut>,
 ) {
-    let w = f64::from(f32::from(bounds.size.width));
-    let h = f64::from(f32::from(bounds.size.height));
-    let pw = (w - 78.0).max(1.0);
-    let ph = (h - 44.0).max(1.0);
-    let empty = 1.0 - state.loading;
-    let text = cache
-        .line(
-            LABEL_EMPTY,
-            0.0,
-            crate::i18n::current() as usize,
-            empty,
-            rgba(ink, 0.35),
-            12.0,
-            window,
-            || t!("chart.emptyData").to_string(),
-        )
-        .map(|line| (line.clone(), f64::from(f32::from(line.width()))));
-    let tw = text.as_ref().map_or(0.0, |(_, width)| *width);
-    if let Some(wave) = path(bounds, &state.wave_points, &state.wave_controls, false, 0.0) {
-        let breath = state.breath;
-        if state.loading > 0.0 {
-            window.paint_path(
-                wave.clone(),
-                rgba(mix(ink, palette.glow, state.line_mode), breath * state.loading),
-            );
-        }
-        if empty > 0.0 {
-            let center = 14.0 + pw / 2.0;
-            let left = ((center - tw / 2.0 - 20.0 - 14.0) / pw).clamp(0.0, 1.0) as f32;
-            let right = ((center + tw / 2.0 + 20.0 - 14.0) / pw).clamp(0.0, 1.0) as f32;
-            let fade = (30.0 / pw) as f32;
-            let color = rgba(ink, breath * empty);
-            window.paint_path(
-                wave.clone(),
-                linear_gradient(
-                    90.0,
-                    linear_color_stop(color, (left - fade).max(0.0)),
-                    linear_color_stop(rgba(color, 0.0), left),
-                ),
-            );
-            window.paint_path(
-                wave,
-                linear_gradient(
-                    90.0,
-                    linear_color_stop(rgba(color, 0.0), right),
-                    linear_color_stop(color, (right + fade).min(1.0)),
-                ),
-            );
-        }
-    }
-    if empty > 0.01
-        && let Some((text, tw)) = text
-    {
-        let _ = text.paint(
-            at(bounds, (14.0 + (pw - tw) / 2.0, 16.0 + ph / 2.0 - 6.0)),
-            px(15.0),
-            TextAlign::Left,
-            None,
-            window,
-            cx,
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let height = (h * 0.52).min(136.);
+    let width = (height * 1.55).min(w);
+    let top = (h - height - 32.) * 0.5;
+    let waiting = painter.chart.loading >= 0.5;
+    if height > 45. && width > 36. {
+        let bounds = rect(
+            bounds,
+            f64::from((w - width) / 2.),
+            f64::from(top),
+            f64::from(width),
+            f64::from(height),
         );
+        let mut g = Plate { window, bounds, w: width, h: height };
+        use candlewick_prism::Glass;
+        // Preserve identity between the bar and an unpopulated chart.
+        // There is deliberately no price geometry before history arrives.
+        let glass = cut.map_or(Glass::Mark, |cut| Glass::Quote(cut, None));
+        painter.identity.paint(&mut g, glass, p, 1., candlewick_prism::sweep::REST);
     }
+    let mut g = Plate { window, bounds, w, h };
+    let text = if let Some(reason) = fault {
+        reason.label()
+    } else if waiting {
+        t!("chart.waitingData")
+    } else {
+        t!("chart.emptyData")
+    };
+    g.fit(
+        (w / 2., if height > 45. { top + height + 16. } else { h / 2. }),
+        text.to_owned(),
+        (12., w - 20.),
+        if fault.is_some() { p.amber } else { p.muted },
+        Align::Center,
+        cx,
+    );
 }

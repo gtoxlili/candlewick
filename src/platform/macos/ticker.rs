@@ -9,8 +9,9 @@ use block2::RcBlock;
 use objc2::{AnyThread, rc::Retained, runtime::Bool};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSAttributedStringNSStringDrawing, NSColor, NSFont, NSFontAttributeName, NSFontWeightMedium,
-    NSForegroundColorAttributeName, NSImage, NSImageCacheMode, NSStatusBar,
+    NSAttributedStringNSStringDrawing, NSColor, NSCompositingOperation, NSFont,
+    NSFontAttributeName, NSFontWeightMedium, NSForegroundColorAttributeName, NSImage,
+    NSImageCacheMode, NSRectFillUsingOperation, NSStatusBar,
 };
 use objc2_foundation::{
     NSArray, NSData, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize, NSString,
@@ -110,6 +111,80 @@ pub fn trend_color(direction: Direction, scheme: ColorScheme) -> Option<Retained
     })
 }
 
+/// The image to the left of a native single-line status title. Keep
+/// AppKit's template handling intact unless the strip needs colored ink.
+pub fn leading(ticker: &Ticker, scheme: ColorScheme) -> Option<Retained<NSImage>> {
+    if ticker.wicks.is_none() {
+        return ticker.glyph().map(template);
+    }
+    let lead = Leading::new(ticker, scheme);
+    let height = ICON_SIZE;
+    let size = NSSize::new(lead.width(), height);
+    let draw = RcBlock::new(move |_: NSRect| -> Bool {
+        lead.draw(height);
+        Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw);
+    image.setCacheMode(NSImageCacheMode::Never);
+    image.setAccessibilityDescription(Some(&NSString::from_str(&ticker.spoken())));
+    Some(image)
+}
+
+struct Leading {
+    glyph: Option<Glyph>,
+    wicks: Option<bar::wicks::Wicks>,
+    scheme: ColorScheme,
+}
+
+impl Leading {
+    fn new(ticker: &Ticker, scheme: ColorScheme) -> Self {
+        Self { glyph: ticker.glyph(), wicks: ticker.wicks.clone(), scheme }
+    }
+
+    fn width(&self) -> f64 {
+        let strip = self.wicks.as_ref().map_or(0., |w| f64::from(w.width()));
+        match (self.glyph, self.wicks.is_some()) {
+            (None, _) => strip,
+            (Some(_), true) => strip + ICON_GAP + ICON_SIZE,
+            (Some(_), false) => ICON_SIZE,
+        }
+    }
+
+    fn draw(&self, height: f64) {
+        if let Some(wicks) = &self.wicks {
+            let ceiling = ((height + f64::from(bar::wicks::HEIGHT)) / 2.).round();
+            let label = NSColor::labelColor();
+            let tint = |direction| {
+                trend_color(direction, self.scheme)
+                    .and_then(|c| label.blendedColorWithFraction_ofColor(0.76, &c))
+                    .unwrap_or_else(|| label.clone())
+            };
+            let (up, down) = (tint(Direction::Up), tint(Direction::Down));
+            wicks.paint(|s| {
+                let ink = match s.direction {
+                    Direction::Flat => &label,
+                    Direction::Up => &up,
+                    Direction::Down => &down,
+                };
+                ink.colorWithAlphaComponent(f64::from(s.opacity)).setFill();
+                let origin = NSPoint::new(f64::from(s.x), ceiling - f64::from(s.y + s.h));
+                let size = NSSize::new(f64::from(s.w), f64::from(s.h));
+                NSRectFillUsingOperation(
+                    NSRect::new(origin, size),
+                    NSCompositingOperation::SourceOver,
+                );
+            });
+        }
+        if let Some(glyph) = self.glyph {
+            let dark = is_dark(&NSAppearance::currentDrawingAppearance());
+            let origin =
+                NSPoint::new(self.width() - ICON_SIZE, ((height - ICON_SIZE) / 2.0).floor());
+            let rect = NSRect::new(origin, NSSize::new(ICON_SIZE, ICON_SIZE));
+            icon(glyph, if dark { Ink::White } else { Ink::Black }).drawInRect(rect);
+        }
+    }
+}
+
 /// The symbol, vertically centered, then the price over the change, both
 /// right-aligned. Colors are resolved each time the image is drawn, so they
 /// follow the menu bar's own light or dark appearance.
@@ -120,7 +195,7 @@ pub fn image(ticker: &Ticker, scheme: ColorScheme) -> Retained<NSImage> {
         NSFont::systemFontOfSize_weight(NSFont::menuBarFontOfSize(0.0).pointSize(), medium);
     let row_font = NSFont::monospacedDigitSystemFontOfSize_weight(ROW_SIZE, medium);
 
-    let glyph = ticker.glyph();
+    let lead = Leading::new(ticker, scheme);
     let symbol = ticker.symbol().map(|s| styled(s, &symbol_font, &NSColor::labelColor()));
     let price = styled(&ticker.price, &row_font, &NSColor::labelColor());
     // Styled at draw time: the tint mixes into the text color of whichever
@@ -139,7 +214,7 @@ pub fn image(ticker: &Ticker, scheme: ColorScheme) -> Retained<NSImage> {
     });
 
     let height = NSStatusBar::systemStatusBar().thickness();
-    let icon_width = if glyph.is_some() { ICON_SIZE + ICON_GAP } else { 0.0 };
+    let icon_width = if lead.width() > 0. { lead.width() + ICON_GAP } else { 0.0 };
     let symbol_width = symbol.as_ref().map_or(0.0, |s| (s.size().width + SYMBOL_GAP).ceil());
     let price_width = price.size().width;
     let change_width = change.as_ref().map_or(0.0, |c| c().size().width);
@@ -151,12 +226,7 @@ pub fn image(ticker: &Ticker, scheme: ColorScheme) -> Retained<NSImage> {
     let (row_cap, row_descender) = (row_font.capHeight(), row_font.descender());
     let draw = RcBlock::new(move |_: NSRect| -> Bool {
         let symbol_y = ((height - symbol_cap) / 2.0).round() + symbol_descender;
-        if let Some(glyph) = glyph {
-            let dark = is_dark(&NSAppearance::currentDrawingAppearance());
-            let origin = NSPoint::new(0.0, ((height - ICON_SIZE) / 2.0).floor());
-            let rect = NSRect::new(origin, NSSize::new(ICON_SIZE, ICON_SIZE));
-            icon(glyph, if dark { Ink::White } else { Ink::Black }).drawInRect(rect);
-        }
+        lead.draw(height);
         if let Some(symbol) = &symbol {
             symbol.drawAtPoint(NSPoint::new(icon_width, symbol_y));
         }

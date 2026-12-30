@@ -106,7 +106,7 @@ jobs:
             echo "release=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          bump=patch
+          bump="patch"
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             case "$RELEASE_BUMP" in
               patch|minor) bump="$RELEASE_BUMP" ;;
@@ -138,7 +138,7 @@ jobs:
             sed -i "/^name = \"candlewick\"$/{n;s/^version = \"${current}\"$/version = \"${next}\"/}" Cargo.lock
             # Every file must now say it; a pattern that missed fails here.
             [[ "$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)" == "$next" ]]
-            grep -A1 -x 'name = "candlewick"' Cargo.lock | grep -qx "version = \"${next}\""
+            grep -A1 -Fx 'name = "candlewick"' Cargo.lock | grep -Fx "version = \"${next}\"" >/dev/null
             git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               commit -qam "chore: release v${next}"
             # A push that lands in between makes this fail; the next run
@@ -194,15 +194,18 @@ jobs:
         run: cargo install cargo-packager --locked
 
       - name: Lint
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
       - name: Build installer
         env:
           # The packager's `before-packaging-command` builds this target too.
           CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+          # The installed app should run on a clean PC without a separate
+          # Visual C++ Redistributable installation.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-Ctarget-feature=+crt-static"
         run: cargo packager --release --target x86_64-pc-windows-msvc
 
       # The upload takes seconds when it works; when the connection stalls,
@@ -272,11 +275,11 @@ jobs:
 
       - name: Lint
         run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
       # codesign asks trustd to chain the certificate up to Apple's root, and
       # trustd does not take the intermediate from the temporary keychain

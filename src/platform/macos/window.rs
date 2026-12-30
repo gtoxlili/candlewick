@@ -19,7 +19,40 @@ pub const TOGGLE_SIDEBAR: &str = "ctrl-cmd-s";
 
 pub const ACTIVATION_RAISES_WINDOWS: bool = true;
 
+fn display_options() -> crate::ui::theme::DisplayOptions {
+    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    crate::ui::theme::DisplayOptions {
+        reduce_motion: workspace.accessibilityDisplayShouldReduceMotion(),
+        solid: workspace.accessibilityDisplayShouldReduceTransparency(),
+        contrast: workspace.accessibilityDisplayShouldIncreaseContrast(),
+    }
+}
+
+fn observe_display(app: &App, cx: &mut gpui_kit::App) {
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification};
+    use objc2_foundation::NSNotification;
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+    let app = app.clone();
+    display_options().install(&app, cx);
+    let block = block2::RcBlock::new(move |_: std::ptr::NonNull<NSNotification>| {
+        let handle = app.clone();
+        app.on_gpui(move |cx| display_options().install(&handle, cx));
+    });
+    // SAFETY: a process-lifetime observer of a constant notification.
+    // The posting thread only queues an update on the GPUI main thread.
+    let token = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    std::mem::forget(token);
+}
+
 pub fn init(app: &App, cx: &mut gpui_kit::App) {
+    observe_display(app, cx);
     let handle = app.clone();
     cx.on_action(move |_: &Settings, _| {
         let _ = window::open_settings(&handle);
@@ -70,7 +103,7 @@ pub fn init(app: &App, cx: &mut gpui_kit::App) {
 pub fn relabel(cx: &mut gpui_kit::App) {
     use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
     cx.set_menus([
-        Menu::new("Candlewick").items([
+        Menu::new(crate::app::NAME).items([
             MenuItem::action(t!("appMenu.about"), About),
             MenuItem::action(t!("tray.settings"), Settings),
             MenuItem::separator(),
@@ -97,15 +130,24 @@ pub fn relabel(cx: &mut gpui_kit::App) {
                 t!("workspace.toggleSidebar"),
                 crate::ui::workspace::actions::ToggleSidebar,
             ),
+            MenuItem::action(t!("watch.market"), crate::ui::workspace::actions::ShowMarket),
+            MenuItem::action(t!("study.title"), crate::ui::workspace::actions::ShowComparison),
+            MenuItem::action(t!("recap.title"), crate::ui::workspace::actions::ShowRecap),
+            MenuItem::action(t!("watch.alarm"), crate::ui::workspace::actions::ShowAlerts),
             MenuItem::action(t!("workspace.holdings"), crate::ui::workspace::actions::ShowHoldings),
             MenuItem::action(t!("workspace.back"), crate::ui::workspace::actions::Back),
             MenuItem::action(t!("workspace.forward"), crate::ui::workspace::actions::Forward),
         ]),
         Menu::new(t!("appMenu.window")).items([
+            MenuItem::action(t!("guide.title"), crate::ui::workspace::actions::Guide),
+            MenuItem::separator(),
             MenuItem::action(t!("appMenu.minimize"), Minimize),
             MenuItem::action(t!("appMenu.closeWindow"), Close),
         ]),
     ]);
+    // AppKit otherwise discovers only the literal English menu title.
+    // A language change replaces the entire NSMenu tree.
+    gpui_kit::component::menu::set_window_menu(t!("appMenu.window"), cx);
 }
 
 /// A window is about to open: the app shows in the Dock and the app switcher
@@ -159,4 +201,15 @@ pub fn bring_to_front(window: &Window) {
 
 pub fn did_close_all(cx: &mut gpui_kit::App) {
     cx.set_activation_policy(ActivationPolicy::Accessory);
+}
+
+/// A desktop quote is an accessory panel. It stays below menus and
+/// transient popovers, including our own quick view. Keeping it visible
+/// never activates Candlewick or opts an ordinary window into this level.
+pub(crate) fn keep_visible(window: &Window) {
+    with_native_window(window, |native| {
+        native.setLevel(objc2_app_kit::NSFloatingWindowLevel);
+        native.setHidesOnDeactivate(false);
+        native.orderFrontRegardless();
+    });
 }

@@ -30,7 +30,7 @@ pub fn system_proxy() -> Proxy {
     Proxy::custom(|url| {
         let proxy = net::proxy_url(url.host_str()?)?;
         Url::parse(&proxy)
-            .inspect_err(|e| log::warn!("proxy {proxy} unusable ({e}), connecting directly"))
+            .inspect_err(|e| log::warn!("proxy unusable ({e}), connecting directly"))
             .ok()
     })
 }
@@ -69,8 +69,9 @@ fn status(code: &u16) -> String {
 
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
-        log::debug!("http: {e:?}");
-        if e.is_timeout() {
+        // A request error can include its full signed URL. Only the
+        // normalized category and HTTP status belong in diagnostic logs.
+        let failure = if e.is_timeout() {
             Self::Timeout
         } else if e.is_connect() {
             Self::Connect
@@ -80,13 +81,19 @@ impl From<reqwest::Error> for Error {
             Self::Status(status.as_u16())
         } else {
             Self::Other
-        }
+        };
+        log::debug!("http: {failure:?}");
+        failure
     }
 }
 
 /// Sends the request `build` makes, again without the proxy if the configured
 /// one refuses the connection.
 pub async fn send(build: impl Fn(&Client) -> RequestBuilder) -> Result<Response, Error> {
+    #[cfg(feature = "test-support")]
+    if crate::test_support::offline() {
+        return Err(Error::Connect);
+    }
     let clients = &*CLIENTS;
     match build(&clients.routed).send().await {
         Err(e) if proxy_refused(&e) => {
@@ -111,6 +118,11 @@ pub async fn get_json_with<T: DeserializeOwned>(
         headers.iter().fold(client.get(url), |request, (name, value)| request.header(*name, *value))
     })
     .await?;
+    Ok(checked(response)?.json().await?)
+}
+
+/// Apply the same status and Retry-After handling to non-JSON and POST reads.
+pub fn checked(response: Response) -> Result<Response, Error> {
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after = response
@@ -123,7 +135,7 @@ pub async fn get_json_with<T: DeserializeOwned>(
     if !status.is_success() {
         return Err(Error::Status(status.as_u16()));
     }
-    Ok(response.json().await?)
+    Ok(response)
 }
 
 /// The connection was refused while a proxy was configured for the host.

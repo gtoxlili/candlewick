@@ -3,7 +3,10 @@
 
 use crate::market::Candle;
 
-use super::model::{Anchor, Drawing, FIB_LEVELS};
+use super::{
+    model::{Anchor, Drawing, FIB_LEVELS},
+    scale::PriceAxis,
+};
 
 /// A point in logical pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +33,46 @@ impl Rect {
         self.y + self.h
     }
 
+    /// Clip *before* stroke tessellation. A user line spanning a year
+    /// can extend millions of dashes beyond a minute-scale viewport.
+    pub(super) fn clip(&self, mut a: Point, mut b: Point) -> Option<(Point, Point)> {
+        if self.contains(a) && self.contains(b) {
+            return Some((a, b));
+        }
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        for (edge, lower) in [(self.x, true), (self.right(), false)] {
+            let outside = |p: Point| if lower { p.x < edge } else { p.x > edge };
+            if outside(a) && outside(b) {
+                return None;
+            }
+            let crossing =
+                || Point { x: edge, y: a.y + (b.y - a.y) * ((edge - a.x) / (b.x - a.x)) };
+            if outside(a) {
+                a = crossing()
+            } else if outside(b) {
+                b = crossing()
+            }
+        }
+        for (edge, lower) in [(self.y, true), (self.bottom(), false)] {
+            let outside = |p: Point| if lower { p.y < edge } else { p.y > edge };
+            if outside(a) && outside(b) {
+                return None;
+            }
+            let crossing =
+                || Point { y: edge, x: a.x + (b.x - a.x) * ((edge - a.y) / (b.y - a.y)) };
+            if outside(a) {
+                a = crossing()
+            } else if outside(b) {
+                b = crossing()
+            }
+        }
+        Some((a, b))
+    }
+
     pub fn contains(&self, p: Point) -> bool {
         p.x >= self.x && p.x <= self.right() && p.y >= self.y && p.y <= self.bottom()
     }
@@ -42,9 +85,8 @@ pub struct Frame {
     /// Epoch seconds at the plot's edges.
     pub left: f64,
     pub right: f64,
-    /// The value range drawn.
-    pub min: f64,
-    pub max: f64,
+    /// Both the price domain and the scale visible on this frame.
+    pub axis: PriceAxis,
     pub plot_x: f64,
     pub plot_y: f64,
     pub plot_w: f64,
@@ -55,6 +97,8 @@ pub struct Frame {
     pub now: f64,
     /// Seconds per candle.
     pub candle_width: f64,
+    /// Progress from the calendar to equal spacing between reported dates.
+    pub spacing: f64,
     /// Pointer x and fade while the hovered candle remains visible.
     pub hover_x: Option<f64>,
     pub scrub: f64,
@@ -67,7 +111,13 @@ pub struct Frame {
     pub settled: f64,
 }
 
+pub(super) const TIME_AXIS: f64 = 28.;
+
 impl Frame {
+    pub(in crate::ui) fn time_axis(&self) -> f64 {
+        (self.height - TIME_AXIS).max(self.plot_y + self.plot_h)
+    }
+
     /// Whether two frames map time and price to the same pixels, within a
     /// twentieth of a pixel: what another layer painting over the chart
     /// depends on. `now` moves on every frame whether or not anything was
@@ -76,19 +126,18 @@ impl Frame {
     pub fn same_geometry(&self, other: &Self) -> bool {
         let candle = |c: Option<Candle>| c.map(|c| (c.time, c.open, c.high, c.low, c.close));
         let span = (self.right - self.left).abs().max(1e-9);
-        let range = (self.max - self.min).abs().max(1e-12);
         let dx = |a: f64, b: f64| ((b - a) / span * self.plot_w).abs() < 0.05;
-        let dy = |a: f64, b: f64| ((b - a) / range * self.plot_h).abs() < 0.05;
         let near = |a: f64, b: f64, tolerance: f64| (a - b).abs() < tolerance;
-        self.plot_x == other.plot_x
+        self.height == other.height
+            && self.plot_x == other.plot_x
             && self.plot_y == other.plot_y
             && self.plot_w == other.plot_w
             && self.plot_h == other.plot_h
             && dx(self.left, other.left)
             && dx(self.right, other.right)
-            && dy(self.min, other.min)
-            && dy(self.max, other.max)
+            && self.axis.agrees(other.axis, self.plot_h)
             && near(self.candle_width, other.candle_width, 1e-6)
+            && self.spacing == other.spacing
             && self.hover_x.is_none() == other.hover_x.is_none()
             && self.hover_x.zip(other.hover_x).is_none_or(|(a, b)| near(a, b, 0.05))
             && near(self.scrub, other.scrub, 0.002)
@@ -103,8 +152,7 @@ impl PartialEq for Frame {
         let candle = |c: Option<Candle>| c.map(|c| (c.time, c.open, c.high, c.low, c.close));
         self.left == other.left
             && self.right == other.right
-            && self.min == other.min
-            && self.max == other.max
+            && self.axis == other.axis
             && self.plot_x == other.plot_x
             && self.plot_y == other.plot_y
             && self.plot_w == other.plot_w
@@ -113,6 +161,7 @@ impl PartialEq for Frame {
             && self.height == other.height
             && self.now == other.now
             && self.candle_width == other.candle_width
+            && self.spacing == other.spacing
             && self.hover_x == other.hover_x
             && self.scrub == other.scrub
             && self.line_mode == other.line_mode
@@ -123,23 +172,29 @@ impl PartialEq for Frame {
 
 /// Time and price to pixels and back, for one frame.
 #[derive(Clone, Copy, Debug)]
-pub struct Mapping {
+pub struct Mapping<'a> {
+    dates: super::dates::Dates<'a>,
     left: f64,
     span: f64,
-    min: f64,
-    range: f64,
+    axis: PriceAxis,
     plot_x: f64,
     plot_y: f64,
     plot_w: f64,
     plot_h: f64,
 }
 
-pub fn mapping(frame: &Frame) -> Mapping {
+pub fn mapping(frame: &Frame) -> Mapping<'static> {
+    dated(frame, &[])
+}
+
+pub fn dated<'a>(frame: &Frame, candles: &'a [Candle]) -> Mapping<'a> {
+    let dates = super::dates::Dates::new(candles, frame.candle_width, frame.spacing);
+    let left = dates.project(frame.left);
     Mapping {
-        left: frame.left,
-        span: nonzero(frame.right - frame.left, 1.0),
-        min: frame.min,
-        range: nonzero(frame.max - frame.min, 1e-9),
+        dates,
+        left,
+        span: nonzero(dates.project(frame.right) - left, 1.),
+        axis: frame.axis,
         plot_x: frame.plot_x,
         plot_y: frame.plot_y,
         plot_w: frame.plot_w,
@@ -152,21 +207,29 @@ fn nonzero(value: f64, fallback: f64) -> f64 {
     if value == 0.0 || value.is_nan() { fallback } else { value }
 }
 
-impl Mapping {
+impl Mapping<'_> {
+    pub fn hover(&self, x: f64) -> Option<Candle> {
+        self.dates.hover(self.time(x))
+    }
     pub fn x(&self, time: f64) -> f64 {
-        self.plot_x + ((time - self.left) / self.span) * self.plot_w
+        self.plot_x + ((self.dates.project(time) - self.left) / self.span) * self.plot_w
+    }
+
+    /// Candle duration in projected time, without intervening calendar gaps.
+    pub(super) fn pitch(&self, duration: f64) -> f64 {
+        duration * self.plot_w / self.span
     }
 
     pub fn y(&self, price: f64) -> f64 {
-        self.plot_y + (1.0 - (price - self.min) / self.range) * self.plot_h
+        self.plot_y + (1.0 - self.axis.fraction(price)) * self.plot_h
     }
 
     pub fn time(&self, x: f64) -> f64 {
-        self.left + ((x - self.plot_x) / self.plot_w) * self.span
+        self.dates.time(self.left + ((x - self.plot_x) / self.plot_w) * self.span)
     }
 
     pub fn price(&self, y: f64) -> f64 {
-        self.min + (1.0 - (y - self.plot_y) / self.plot_h) * self.range
+        self.axis.price(1.0 - (y - self.plot_y) / self.plot_h)
     }
 
     pub fn plot(&self) -> Rect {
@@ -243,8 +306,8 @@ pub fn fib_span(a: Point, b: Point, plot: Rect) -> (f64, f64) {
     (a.x.min(b.x), plot.x + plot.w)
 }
 
-/// The seven retracement values between `from` and `to`, in the same unit:
-/// prices for the labels, pixel y for the lines.
+/// Arithmetic price retracements. Apply the current axis to each
+/// resulting price. Screen-space interpolation fails on a log axis.
 pub fn fib_values(from: f64, to: f64) -> [f64; FIB_LEVELS.len()] {
     FIB_LEVELS.map(|level| from + (to - from) * level)
 }
@@ -288,7 +351,8 @@ fn hit_one(drawing: &Drawing, map: &Mapping, p: Point) -> Option<Hit> {
         }
         Drawing::Fib { .. } => {
             let (x0, x1) = fib_span(pa, pb, map.plot());
-            let on_level = fib_values(pa.y, pb.y)
+            let on_level = fib_values(a.price, b.price)
+                .map(|price| map.y(price))
                 .iter()
                 .any(|y| p.x >= x0 - LINE_PX && p.x <= x1 && (y - p.y).abs() <= LINE_PX);
             (on_level || distance_to_segment(p, pa, pb) <= LINE_PX).then(|| hit(id, HitPart::Body))
@@ -319,8 +383,7 @@ mod tests {
         Frame {
             left: 1000.0,
             right: 1600.0,
-            min: 90.0,
-            max: 110.0,
+            axis: PriceAxis::linear(90., 110.),
             plot_x: 40.0,
             plot_y: 10.0,
             plot_w: 600.0,
@@ -332,13 +395,22 @@ mod tests {
             hover_x: None,
             scrub: 0.0,
             line_mode: 0.0,
+            spacing: 0.,
             hover: None,
             settled: 1.0,
         }
     }
 
     fn candle(time: f64, open: f64, high: f64, low: f64, close: f64) -> Candle {
-        Candle { time, open, high, low, close }
+        Candle {
+            time,
+            open,
+            high,
+            low,
+            close,
+            turnover: Default::default(),
+            origin: Default::default(),
+        }
     }
 
     fn point(x: f64, y: f64) -> Point {
@@ -380,6 +452,22 @@ mod tests {
     }
 
     #[test]
+    fn clip_avoids_tessellating_long_invisible_dashes_without_flattening_the_slope() {
+        let r = Rect { x: 0., y: 0., w: 100., h: 80. };
+        let a = point(-1e9, -1e9 + 10.);
+        let b = point(1e9, 1e9 + 10.);
+        let (left, bottom) = r.clip(a, b).unwrap();
+        assert!(distance(left, point(0., 10.)) < 1e-6);
+        assert!(distance(bottom, point(70., 80.)) < 1e-6);
+        assert_eq!(
+            r.clip(point(90., 80.), point(90., -1e8)),
+            Some((point(90., 80.), point(90., 0.)))
+        );
+        assert!(r.clip(point(-1., -1.), point(1., -1.)).is_none());
+        assert!(r.clip(point(1., f64::INFINITY), point(2., 2.)).is_none());
+    }
+
+    #[test]
     fn a_frame_maps_both_ways() {
         let map = mapping(&frame());
         assert_eq!(map.x(1300.0), 340.0);
@@ -393,7 +481,7 @@ mod tests {
     fn an_empty_frame_still_maps() {
         let mut frame = frame();
         frame.right = frame.left;
-        frame.max = frame.min;
+        frame.axis = PriceAxis::linear(90., 90.);
         let map = mapping(&frame);
         assert_eq!(map.x(1000.0), 40.0);
         assert!(map.y(-0.0).is_finite());
@@ -475,10 +563,20 @@ mod tests {
         for (value, expected) in values.iter().zip(expected) {
             assert!((value - expected).abs() < EPSILON, "{value} != {expected}");
         }
-        // Pixels work the same way, falling prices too.
+        // The swing can be in either direction.
         let values = fib_values(300.0, 100.0);
         assert!((values[3] - 200.0).abs() < EPSILON);
         assert!((values[6] - 100.0).abs() < EPSILON);
+    }
+
+    #[test]
+    fn log_fib_hits_the_printed_price_not_an_equal_pixel_interval() {
+        let frame = Frame { axis: PriceAxis::fitted((1., 1000.), 1.), ..frame() };
+        let map = mapping(&frame);
+        let drawings = [fib("f", anchor(1100., 1.), anchor(1400., 1000.))];
+        let hit = |price| hit_test(&drawings, &map, point(map.x(1500.), map.y(price)));
+        assert_eq!(hit(500.5), Some(super::hit("f", HitPart::Body)));
+        assert!(hit(1000_f64.sqrt()).is_none());
     }
 
     #[test]

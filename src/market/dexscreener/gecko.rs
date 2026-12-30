@@ -465,7 +465,16 @@ pub async fn candles(
         .ohlcv_list
         .iter()
         .filter_map(|row| match row[..] {
-            [time, open, high, low, close, ..] => Some(Candle { time, open, high, low, close }),
+            [time, open, high, low, close, ..] => Some(Candle {
+                time,
+                open,
+                high,
+                low,
+                close,
+                // The OHLCV call above requests USD, not a token quantity.
+                turnover: crate::market::Turnover::reported(row.get(5).copied()),
+                origin: Default::default(),
+            }),
             _ => None,
         })
         .filter(|c| c.low > 0.0 && end.is_none_or(|end| c.time < end))
@@ -534,7 +543,11 @@ impl RawTrade {
     fn trade(&self) -> Option<Trade> {
         let a = &self.attributes;
         let secs = epoch(&a.block_timestamp)?;
-        let buy = a.kind == "buy";
+        let buy = match a.kind.as_str() {
+            "buy" => true,
+            "sell" => false,
+            _ => return None,
+        };
         let (price, qty) = if buy {
             (&a.price_to_in_usd, &a.to_token_amount)
         } else {
@@ -552,7 +565,7 @@ impl RawTrade {
             price,
             qty,
             time: secs as f64 * 1000.0,
-            sell: !buy,
+            direction: crate::market::TradeDirection::from_sell(!buy),
             extended: false,
         })
     }
@@ -610,8 +623,14 @@ mod tests {
         let mut list: Vec<Trade> = trades.data.iter().filter_map(RawTrade::trade).collect();
         list.sort_by(|a, b| a.time.total_cmp(&b.time));
         assert_eq!(list.len(), 2);
-        assert_eq!((list[0].price, list[0].qty, list[0].sell), (0.218478, 662.570033, false));
-        assert_eq!((list[1].price, list[1].qty, list[1].sell), (0.217794, 6.253593, true));
+        assert_eq!(
+            (list[0].price, list[0].qty, list[0].direction),
+            (0.218478, 662.570033, crate::market::TradeDirection::Buy)
+        );
+        assert_eq!(
+            (list[1].price, list[1].qty, list[1].direction),
+            (0.217794, 6.253593, crate::market::TradeDirection::Sell)
+        );
         assert!(list[0].id < list[1].id && list[1].id < 1 << 53);
         assert_eq!(trades.data[1].trade().unwrap().id, list[1].id);
     }

@@ -6,7 +6,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::i18n::{self, Locale};
+use crate::{
+    calendar::{Civil, local},
+    i18n::{self, Locale},
+};
 
 /// Decimals for a price: the pair's tick precision when known, otherwise
 /// about six significant digits.
@@ -14,11 +17,14 @@ pub fn decimals(price: f64, tick_decimals: Option<u8>) -> usize {
     if let Some(d) = tick_decimals {
         return usize::from(d);
     }
-    if price.is_nan() || price <= 0.0 {
+    if !price.is_finite() || price <= 0.0 {
         return 2;
     }
+    // A thinly traded token can be quoted below 10^-18. The chart
+    // and alert step use this exponent too, even when the printed
+    // mantissa fits in just six places. Keep its power of ten finite.
     let int_digits = price.log10().floor() as i32 + 1;
-    (6 - int_digits).clamp(2, 10) as usize
+    (6 - int_digits).clamp(2, 307) as usize
 }
 
 /// The menu bar has little room: whole units once a price reaches 1,000.
@@ -26,8 +32,30 @@ pub fn compact_decimals(price: f64, tick_decimals: Option<u8>) -> usize {
     if price >= 1000.0 { 0 } else { decimals(price, tick_decimals) }
 }
 
-/// Fixed decimals with comma-grouped thousands: `84049.95` → `84,049.95`.
+/// A single reading. For a shared axis or a run of prices, compute
+/// `decimals` once for the series and pass it to `price` instead.
+pub fn quote(value: f64, tick: Option<u8>) -> String {
+    price(value, decimals(value, tick))
+}
+
+/// Group thousands and keep the tick digits. Move the decimal point
+/// when more than twelve places include a long run of leading zeros,
+/// or when even a fixed-point 18-place label would be insufficient.
 pub fn price(value: f64, decimals: usize) -> String {
+    if !value.is_finite() {
+        return "—".into();
+    }
+    if decimals > 18 || (decimals > 12 && value != 0. && value.abs() < 1e-7) {
+        if value == 0. {
+            return "0".into();
+        }
+        let precision = value.abs().log10().floor() as i32 + decimals.min(350) as i32;
+        return if (0..=15).contains(&precision) {
+            format!("{:.*e}", precision as usize, value)
+        } else {
+            format!("{value:e}")
+        };
+    }
     let raw = format!("{:.*}", decimals, value.abs());
     let (int, frac) = raw.split_once('.').unwrap_or((raw.as_str(), ""));
     let mut out = String::with_capacity(raw.len() + int.len() / 3 + 1);
@@ -47,10 +75,44 @@ pub fn price(value: f64, decimals: usize) -> String {
     out
 }
 
-/// An amount held: up to eight decimals for small ones, fewer as they grow,
+/// Accept the app's grouped notation. Never turn a mistyped decimal comma
+/// such as "1,25" into 125. Signs and limits belong to the input field.
+pub fn parse_number(text: &str) -> Option<f64> {
+    let raw = text.trim();
+    if raw.contains(',') {
+        let whole = raw.split('.').next()?;
+        let mut groups = whole.split(',');
+        let first = groups.next()?;
+        if !(1..=3).contains(&first.len())
+            || !first.bytes().all(|d| d.is_ascii_digit())
+            || groups.any(|part| part.len() != 3 || !part.bytes().all(|d| d.is_ascii_digit()))
+            || raw[whole.len()..].contains(',')
+        {
+            return None;
+        }
+    }
+    raw.replace(',', "").parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+/// A user-entered alert is a comparison threshold, not a trade rounded
+/// to the nearest tick. Keep the venue's usual padding and any additional
+/// digits needed to represent the actual comparison value.
+pub fn threshold(value: f64, tick: Option<u8>) -> String {
+    let exact = value.to_string();
+    let places = exact.split_once('.').map_or(0, |(_, frac)| frac.len());
+    if places > 18 || tick.is_some_and(|d| d > 18) || value.abs() >= 1e18 {
+        return format!("{value:e}");
+    }
+    price(value, decimals(value, tick).max(places))
+}
+
+/// An amount held: show subunits below 10⁻⁸, fewer places as they grow,
 /// none trailing: `1.5`, `0.00012345`, `12,345.67`.
 pub fn amount(value: f64) -> String {
     let magnitude = value.abs();
+    if magnitude > 0. && magnitude < 1e-8 {
+        return number(value);
+    }
     let decimals = if magnitude >= 1000.0 {
         2
     } else if magnitude >= 1.0 {
@@ -66,6 +128,40 @@ pub fn amount(value: f64) -> String {
         }
         None => text,
     }
+}
+
+/// Up to twelve significant digits, keeping tiny positive quotes visible.
+pub fn number(x: f64) -> String {
+    if x == 0. || !x.is_finite() {
+        return amount(x);
+    }
+    let places = (11. - x.abs().log10().floor()).max(0.) as usize;
+    if places > 18 || x.abs() >= 1e15 {
+        let mut mantissa = format!("{x:.11e}");
+        if let Some(at) = mantissa.find('e') {
+            let end = mantissa[..at].trim_end_matches('0').trim_end_matches('.').len();
+            mantissa.replace_range(end..at, "");
+        }
+        return mantissa;
+    }
+    let mut value = price(x, places);
+    if value.contains('.') {
+        while value.ends_with('0') {
+            value.pop();
+        }
+        if value.ends_with('.') {
+            value.pop();
+        }
+    }
+    value
+}
+
+/// Actual settlement units can be much smaller than one cent.
+pub fn signed_number(value: f64) -> String {
+    if value == 0. {
+        return "0".into();
+    }
+    format!("{}{}", if value < 0. { "−" } else { "+" }, number(value.abs()))
 }
 
 /// A signed amount with fixed decimals, signed as it rounds: `+12.34`,
@@ -92,6 +188,13 @@ fn compact_in(value: f64, locale: Locale) -> String {
     }
     if value.is_infinite() {
         return if value < 0.0 { "-∞" } else { "∞" }.to_owned();
+    }
+    if value != 0. && value.abs() < 0.01 {
+        return if value.abs() < 0.00001 {
+            format!("{value:.2e}")
+        } else {
+            price(value, (-value.abs().log10().floor()) as usize + 2)
+        };
     }
     static EN: [(f64, &str); 5] = [(1.0, ""), (1e3, "K"), (1e6, "M"), (1e9, "B"), (1e12, "T")];
     static ZH_CN: [(f64, &str); 4] = [(1.0, ""), (1e4, "万"), (1e8, "亿"), (1e12, "万亿")];
@@ -134,6 +237,8 @@ fn qty_in(value: f64, locale: Locale) -> String {
         2
     } else if magnitude >= 1.0 {
         4
+    } else if magnitude > 0. && magnitude < 0.00001 {
+        return format!("{value:.2e}");
     } else {
         5
     };
@@ -162,6 +267,11 @@ pub fn clock(ms: f64) -> String {
     let secs = (ms / 1000.0).floor() as i64;
     let (hour, minute, second) = local_time(secs);
     format!("{hour:02}:{minute:02}:{second:02}")
+}
+
+/// Local wall time of a millisecond-stamped observation.
+pub(crate) fn clock_ms(ms: u64) -> String {
+    format!("{}.{:03}", clock(ms as f64), ms % 1000)
 }
 
 /// A stretch of time in words, rounded to its largest unit: `45 seconds`,
@@ -233,22 +343,22 @@ pub fn range(from: f64, to: f64) -> String {
 }
 
 fn range_in(from: f64, to: f64, locale: Locale, now: i64) -> String {
-    let a = local_time_parts(from.floor() as i64);
-    let b = local_time_parts(to.floor() as i64);
+    let a = local(from.floor() as i64);
+    let b = local(to.floor() as i64);
     let span = to - from;
     if span < 2.0 * DAY {
-        let today = local_time_parts(now);
+        let today = local(now);
         let dated = !a.same_date(today) || !b.same_date(today);
         let seconds = span < 10.0 * MINUTE;
         if dated { dated_clock(a, b, seconds, locale) } else { clock_range(a, b, seconds, locale) }
     } else {
-        let this_year = local_time_parts(now).year;
+        let this_year = local(now).year;
         let with_years = a.year != this_year || b.year != this_year;
         dates(a, b, with_years, locale)
     }
 }
 
-fn clock_range(a: LocalTime, b: LocalTime, seconds: bool, locale: Locale) -> String {
+fn clock_range(a: Civil, b: Civil, seconds: bool, locale: Locale) -> String {
     if a == b {
         return clock_text(a, seconds, locale);
     }
@@ -266,7 +376,7 @@ fn clock_range(a: LocalTime, b: LocalTime, seconds: bool, locale: Locale) -> Str
     }
 }
 
-fn clock_text(time: LocalTime, seconds: bool, locale: Locale) -> String {
+fn clock_text(time: Civil, seconds: bool, locale: Locale) -> String {
     match (locale, seconds) {
         (Locale::Ja, false) => format!("{}時{:02}分", time.hour, time.minute),
         (_, false) => format!("{:02}:{:02}", time.hour, time.minute),
@@ -274,7 +384,7 @@ fn clock_text(time: LocalTime, seconds: bool, locale: Locale) -> String {
     }
 }
 
-fn dated_clock(a: LocalTime, b: LocalTime, seconds: bool, locale: Locale) -> String {
+fn dated_clock(a: Civil, b: Civil, seconds: bool, locale: Locale) -> String {
     let with_year = a.year != b.year;
     if a.same_date(b) {
         let clock = clock_range(a, b, seconds, locale);
@@ -286,7 +396,7 @@ fn dated_clock(a: LocalTime, b: LocalTime, seconds: bool, locale: Locale) -> Str
     }
     // With both dates shown, Japanese writes plain clock digits rather than
     // its 時/分 form.
-    let dated_time = |time: LocalTime| {
+    let dated_time = |time: Civil| {
         if locale == Locale::Ja && !seconds {
             format!("{}:{:02}", time.hour, time.minute)
         } else {
@@ -313,7 +423,7 @@ fn dated_clock(a: LocalTime, b: LocalTime, seconds: bool, locale: Locale) -> Str
     }
 }
 
-fn dates(a: LocalTime, b: LocalTime, with_years: bool, locale: Locale) -> String {
+fn dates(a: Civil, b: Civil, with_years: bool, locale: Locale) -> String {
     match locale {
         Locale::En => {
             let same_year = a.year == b.year;
@@ -354,7 +464,7 @@ fn dates(a: LocalTime, b: LocalTime, with_years: bool, locale: Locale) -> String
     }
 }
 
-fn english_date(time: LocalTime, with_year: bool) -> String {
+fn english_date(time: Civil, with_year: bool) -> String {
     if with_year {
         format!("{} {}, {}", month_name(time.month), time.day, time.year)
     } else {
@@ -363,7 +473,7 @@ fn english_date(time: LocalTime, with_year: bool) -> String {
 }
 
 /// `5/3`, `2025/12/30`; Japanese dates in a range pad month and day.
-fn numeric_date(time: LocalTime, with_year: bool, pad: bool) -> String {
+fn numeric_date(time: Civil, with_year: bool, pad: bool) -> String {
     let (month, day) = if pad {
         (format!("{:02}", time.month), format!("{:02}", time.day))
     } else {
@@ -372,10 +482,10 @@ fn numeric_date(time: LocalTime, with_year: bool, pad: bool) -> String {
     if with_year { format!("{}/{month}/{day}", time.year) } else { format!("{month}/{day}") }
 }
 
-fn month_name(month: i32) -> &'static str {
+fn month_name(month: u32) -> &'static str {
     const MONTHS: [&str; 12] =
         ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    MONTHS[(month - 1).clamp(0, 11) as usize]
+    MONTHS[month.clamp(1, 12) as usize - 1]
 }
 
 const MINUTE: f64 = 60.0;
@@ -390,61 +500,8 @@ enum Unit {
     Day,
 }
 
-/// A civil date and wall-clock time in the local time zone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LocalTime {
-    pub year: i32,
-    pub month: i32,
-    pub day: i32,
-    pub hour: i32,
-    pub minute: i32,
-    pub second: i32,
-}
-
-impl LocalTime {
-    fn same_date(self, other: Self) -> bool {
-        (self.year, self.month, self.day) == (other.year, other.month, other.day)
-    }
-}
-
-/// The C runtime's local time. `struct tm` starts with seconds, minutes,
-/// hours, the day of the month, the month and the year on both platforms;
-/// the buffer leaves room for the rest of it.
-pub fn local_time_parts(secs: i64) -> LocalTime {
-    let mut tm = [0i32; 16];
-    let ok = {
-        #[cfg(unix)]
-        {
-            unsafe extern "C" {
-                fn localtime_r(time: *const i64, out: *mut i32) -> *mut i32;
-            }
-            // SAFETY: `tm` is larger than `struct tm` on every supported Unix.
-            !unsafe { localtime_r(&secs, tm.as_mut_ptr()) }.is_null()
-        }
-        #[cfg(windows)]
-        {
-            unsafe extern "C" {
-                fn _localtime64_s(out: *mut i32, time: *const i64) -> i32;
-            }
-            // SAFETY: `tm` is larger than the CRT's `struct tm`.
-            unsafe { _localtime64_s(tm.as_mut_ptr(), &secs) == 0 }
-        }
-    };
-    if !ok {
-        return LocalTime { year: 1970, month: 1, day: 1, hour: 0, minute: 0, second: 0 };
-    }
-    LocalTime {
-        year: tm[5] + 1900,
-        month: tm[4] + 1,
-        day: tm[3],
-        hour: tm[2],
-        minute: tm[1],
-        second: tm[0],
-    }
-}
-
-fn local_time(secs: i64) -> (i32, i32, i32) {
-    let time = local_time_parts(secs);
+fn local_time(secs: i64) -> (u32, u32, u32) {
+    let time = local(secs);
     (time.hour, time.minute, time.second)
 }
 
@@ -511,9 +568,13 @@ fn group_thousands(text: &str, from: usize) -> String {
     out
 }
 
-/// 24h change in percent, or `None` when the open price is unusable.
+/// Percent change from the named reference. Missing references have no return.
 pub fn change_pct(last: f64, open: f64) -> Option<f64> {
-    if open > 0.0 && last.is_finite() { Some((last - open) / open * 100.0) } else { None }
+    if !open.is_finite() || open <= 0. || !last.is_finite() {
+        return None;
+    }
+    let pct = (last - open) / open * 100.;
+    pct.is_finite().then_some(pct)
 }
 
 /// Direction of a change after rounding to the two decimals we display, so a
@@ -545,9 +606,81 @@ pub fn change_signed(pct: f64) -> String {
     }
 }
 
+/// A deliberately selected interval can be only a tick long. Keep at
+/// least two significant digits even when its change would be displayed
+/// as zero on the status bar. Match `Palette::measured` in detail views.
+pub(crate) fn measured_pct(v: f64) -> String {
+    if !v.is_finite() {
+        return "—".into();
+    }
+    let n = measurement_decimals(v);
+    if n > 7 {
+        let sign = if v < 0. { "−" } else { "+" };
+        format!("{sign}{:.1e}%", v.abs())
+    } else {
+        format!("{}%", signed(v, n))
+    }
+}
+/// Respect the normal display precision except below one display unit.
+/// A nonzero liability smaller than one yen or one cent is still a liability.
+pub(crate) fn measured_value(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return "—".to_owned();
+    }
+    if v == 0. || v.abs() >= 10f64.powi(-(decimals as i32)) {
+        return price(v, decimals);
+    }
+    let needed = measurement_decimals(v).max(decimals);
+    if needed > 10 {
+        return format!("{v:.1e}");
+    }
+    price(v, needed)
+}
+
+/// Changes read from a ruler can be finer than the default price precision
+/// (for example, after inverting a pair). Never flag a coloured zero.
+pub(crate) fn measured_delta(v: f64, decimals: usize) -> String {
+    if !v.is_finite() {
+        return "—".to_owned();
+    }
+    let abs = measured_value(v.abs(), decimals);
+    if v == 0. {
+        abs
+    } else {
+        let sign = if v < 0. { "−" } else { "+" };
+        format!("{sign}{abs}")
+    }
+}
+
+pub(crate) fn measurement_decimals(v: f64) -> usize {
+    if v.abs() >= 0.1 || v == 0. { 2 } else { 1 + (-v.abs().log10().floor()) as usize }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_intervals_keep_the_smallest_moves_visible() {
+        assert_eq!(measured_pct(-0.), "0.00%");
+        assert_eq!(measured_pct(0.02142), "+0.021%");
+        assert_eq!(measured_pct(-0.00014), "−0.00014%");
+        assert_eq!(measured_pct(-0.000000022), "−2.2e-8%");
+        assert_eq!(measured_pct(2.1399), "+2.14%");
+        assert_eq!(measured_pct(f64::NAN), "—");
+        assert_eq!(number(6.6321e-11), "6.6321e-11");
+        assert_eq!(number(-1e-10), "-1e-10");
+        assert_eq!(number(1.12345678901e18), "1.12345678901e18");
+        assert_eq!(measured_value(-0.003423, 2), "-0.0034");
+        assert_eq!(measured_value(-0.457, 0), "-0.46");
+        assert_eq!(measured_value(-1.5e-12, 0), "-1.5e-12");
+        assert_eq!(measured_value(0., 0), "0");
+        assert_eq!(measured_delta(0., 2), "0.00");
+        assert_eq!(measured_delta(-0.00013, 2), "−0.00013");
+        assert_eq!(measured_delta(0.000000000015, 2), "+1.5e-11");
+        assert_eq!(measured_delta(11.1556871, 4), "+11.1557");
+        assert_eq!(measured_delta(0.000000000015, 12), "+0.000000000015");
+    }
 
     // Expected strings follow what Binance's own UI shows for these pairs.
     #[test]
@@ -573,7 +706,33 @@ mod tests {
         assert_eq!(decimals(84049.95, None), 2);
         assert_eq!(decimals(182.33, None), 3);
         assert_eq!(decimals(0.00001234, None), 10);
+        assert_eq!(decimals(0.00000000123, None), 14);
         assert_eq!(decimals(0.0, None), 2);
+    }
+
+    #[test]
+    fn quotes_do_not_fall_to_zero_before_the_first_display_tick() {
+        for n in [1.23456e-19, 6.43e-84, 1e-301, f64::MIN_POSITIVE, f64::from_bits(1)] {
+            let places = decimals(n, None);
+            assert!(10f64.powi(-(places as i32)).is_normal());
+            let mark = price(n, places);
+            if places < 307 {
+                assert!(mark.len() <= 14, "{mark}");
+            }
+            assert_eq!(parse_number(&mark), Some(n), "{mark}");
+            assert_eq!(parse_number(&threshold(n, Some(4))), Some(n));
+        }
+        assert_eq!(price(2.54e-27, decimals(2.54e-27, None)), "2.54000e-27");
+        assert_eq!(price(0., 24), "0");
+        assert_eq!(price(1.23e-17, 19), "1.23e-17");
+        assert_eq!(quote(9.86712e-12, None), "9.86712e-12");
+        assert_eq!(quote(9.86712e-12, Some(14)), "9.87e-12");
+        assert_eq!(quote(0.0000123178, None), "0.0000123178");
+        assert_eq!(quote(1.12345e-8, None), "1.12345e-8");
+        assert_eq!(quote(0.00000001, Some(8)), "0.00000001");
+        assert_eq!(decimals(0.0095, Some(2)), 2);
+        assert_eq!(amount(1.2e-25), "1.2e-25");
+        assert_eq!(amount(-3e-13), "-3e-13");
     }
 
     // Held amounts read like the holdings window shows them: no trailing
@@ -614,6 +773,7 @@ mod tests {
             (1e16, "10,000T", "10,000万亿", "1京"),
             (-12345.0, "-12.35K", "-1.23万", "-1.23万"),
             (1.005, "1.01", "1.01", "1.01"),
+            (0.00256, "0.00256", "0.00256", "0.00256"),
         ] {
             assert_eq!(compact_in(value, Locale::En), en, "{value}");
             assert_eq!(compact_in(value, Locale::ZhCn), zh_cn, "{value}");
@@ -626,6 +786,7 @@ mod tests {
         for (value, en, zh_cn) in [
             (0.0, "0.00000", "0.00000"),
             (0.00012345, "0.00012", "0.00012"),
+            (0.00000002, "2.00e-8", "2.00e-8"),
             (1.23456, "1.2346", "1.2346"),
             (1234.567, "1,234.57", "1,234.57"),
             (99999.0, "99,999.00", "99,999.00"),

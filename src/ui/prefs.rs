@@ -62,11 +62,13 @@ pub struct UiPrefs {
 }
 
 impl UiPrefs {
-    pub fn load(path: &Path) -> Self {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    pub fn load(path: &Path) -> io::Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -91,6 +93,20 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn a_saved_level_reopens_on_the_exact_side_of_a_trigger() {
+        // Prices obtained by inverting the pointer are not always
+        // representable in a small fixed number of decimal places.
+        for i in 0..257 {
+            let position = f64::from(i) / 256.;
+            let price = 0.000_000_000_031 * (position * 35.).exp();
+            let mark = Drawing::Level { id: "limit".into(), price };
+            let json = serde_json::to_vec(&mark).unwrap();
+            let restored: Drawing = serde_json::from_slice(&json).unwrap();
+            assert_eq!(mark, restored);
+        }
+    }
+
+    #[test]
     fn round_trip_and_invalid_files() {
         let dir = std::env::temp_dir().join(format!(
             "candlewick-prefs-{}-{}",
@@ -98,7 +114,7 @@ mod tests {
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ));
         let path = dir.join("ui.json");
-        assert_eq!(UiPrefs::load(&path).chart.interval, 60);
+        assert_eq!(UiPrefs::load(&path).unwrap().chart.interval, 60);
         let mut prefs = UiPrefs::default();
         prefs.chart.interval = 300;
         prefs.chart.modes.insert(300, Mode::Line);
@@ -107,12 +123,20 @@ mod tests {
             .drawings
             .insert("pair".into(), vec![Drawing::Level { id: "a".into(), price: 42.0 }]);
         prefs.save(&path).unwrap();
-        let loaded = UiPrefs::load(&path);
+        let loaded = UiPrefs::load(&path).unwrap();
         assert_eq!(loaded.chart.interval, 300);
         assert_eq!(loaded.chart.modes.get(&300), Some(&Mode::Line));
         assert_eq!(loaded.chart.drawings["pair"], prefs.chart.drawings["pair"]);
+        let value = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(value["chart"]["interval"], 300);
+        assert!(value["chart"].get("view").is_none());
+        fs::write(&path, br#"{"chart":{"interval":900,"drawings":{"x":[{"kind":"level","id":"before","price":2.75}]}}}"#).unwrap();
+        let old = UiPrefs::load(&path).unwrap();
+        assert_eq!(old.chart.interval, 900);
+        assert_eq!(old.chart.bars, 60.);
+        assert_eq!(old.chart.drawings["x"][0].id(), "before");
         fs::write(&path, b"{").unwrap();
-        assert_eq!(UiPrefs::load(&path).chart.interval, 60);
+        assert_eq!(UiPrefs::load(&path).unwrap_err().kind(), io::ErrorKind::InvalidData);
         fs::remove_dir_all(dir).unwrap();
     }
 }

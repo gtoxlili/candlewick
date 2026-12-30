@@ -1,107 +1,103 @@
 <p align="center">
-  <img src="icons/128x128@2x.png" width="128" height="128" alt="Candlewick app icon: a glowing live price line ending in a pulsing dot">
+  <img src="icons/128x128@2x.png" width="105" height="105" alt="Candlewick">
 </p>
 
 <h1 align="center">Candlewick</h1>
 
-<p align="center">Live crypto and stock prices in the macOS menu bar and the Windows taskbar, with a real-time chart, order book and trades.</p>
+<p align="center">Where did the price go between looks?</p>
+
+<p align="center">English　·　<a href="README.zh-CN.md">简体中文</a>　·　<a href="README.ja.md">日本語</a></p>
+
+Candlewick keeps markets and personal holdings in the macOS menu bar and the Windows taskbar. Glance at a price, check what changed while you were working, then take the reading that caught your eye into a chart.
 
 <p align="center">
-  <a href="https://github.com/gtoxlili/candlewick/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/gtoxlili/candlewick"></a>
-  <img alt="macOS 15 or later on Apple silicon" src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20silicon-black">
-  <img alt="Windows 10 or 11" src="https://img.shields.io/badge/Windows-10%20%C2%B7%2011-0078d4">
-  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/github/license/gtoxlili/candlewick"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/quick-en-dark.webp">
+    <img width="32%" alt="Latest BTC price, the path since the previous look and the watchlist" src="docs/images/quick-en-light.webp">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/dial-en-dark.webp">
+    <img width="32%" alt="The time dial compares the same instant across symbols" src="docs/images/dial-en-light.webp">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/holdings-en-dark.webp">
+    <img width="32%" alt="Positive asset allocation and individual valuations" src="docs/images/holdings-en-light.webp">
+  </picture>
 </p>
 
-<p align="center"><a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">Quick view　·　Time dial　·　Holdings<br>All screenshots on this page are app renders using simulated quotes and example holdings.</p>
 
-Crypto comes from Binance, Bybit or OKX public market data, no account needed; tokens that only trade on-chain come from DEX Screener and GeckoTerminal, also without an account. US, Hong Kong and China A-share stocks come from Longbridge, with your own OpenAPI keys; China A-shares, indexes, sector boards and ETFs can also come from Tonghuashun through its optional CLI. It speaks English, Simplified Chinese and Japanese.
+## Getting started
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-dark.png">
-  <img alt="The Candlewick chart window: BTC/USDT one-minute candlesticks updating live, the 24-hour high, low and volume, and a 20-level order book with buy and sell pressure" src="assets/chart-light.png">
-</picture>
+Get an installer from [Releases](https://github.com/gtoxlili/candlewick/releases). On an Apple silicon Mac running macOS 15 or later, drag Candlewick into Applications. On Windows 10 or 11 x64, use the `x64-setup.exe` installer. To try this checkout, [run the isolated preview](#running-from-source).
 
-## Features
+An installed copy opens a workspace on first launch. Close the windows and the ticker stays in the system bar. Click to open Quick view. Right-click for the system menu. Choose English, 简体中文 or 日本語, light or dark appearance, and the color for rising prices.
 
-- One instrument or your total always in the menu bar or taskbar, and up to 30 in the dropdown
-- A workspace window: holdings and the live watchlist in a sidebar you reorder by dragging and edit by right-clicking, beside a chart or your holdings; open several side by side
-- Search (⌘K, Ctrl+K on Windows) every source at once, and open any instrument's full chart without adding it
-- Crypto: Binance, Bybit or OKX, including inverse quotes such as BTC/ETH
-- On-chain: any pool DEX Screener lists, on Solana, Ethereum, Base, BNB Chain and the rest, priced in USD; add your own CoinGecko API key and candles come on your quota, faster on a paid plan
-- Stocks: US (including pre-market, after-hours and overnight), Hong Kong and China A-shares from Longbridge, by code; China A-shares, indexes, Tonghuashun's sector boards and ETFs from Tonghuashun, by code or Chinese name
-- A chart that moves with every trade, with the order book and recent trades, and your registered cost drawn on it
-- Price alerts: set a price on the chart and get one system notification when the live price reaches it
-- Chart analysis: a hover card with each candle's figures, moving averages and Bollinger Bands, and trend lines, levels, Fibonacci retracements and measurements that stay with the instrument
-- Sync exchange holdings with an API key, or register quantities and costs of stocks, ETFs, funds and gold held elsewhere; market prices and published NAVs update the combined portfolio in CNY, USD or JPY
-- Turn on AI access and Claude Code, Codex and OpenCode can read your quotes and holdings and maintain local registered holdings
-- English, 简体中文 or 日本語, following your system or picked in Settings
-- Red-up or green-up colors, launch at login, automatic updates
+1. **Click the price, then dismiss Quick view.** Each eligible quote becomes a reference. When you return, each small candle shows the move since then. The body ends at the latest reading. The wick remembers the extremes received along the way, even if the price has come all the way back. Click a candle to inspect that symbol.
+2. **Did they move together?** Drag across the trace to open the time dial. Turn it to compare the same moment across symbols. Each row keeps its actual receipt time. Pull down on the large price to inspect the last minute of quotes. Press D for earlier closes.
+3. **Keep working.** Press F to keep one quote on the desktop, or drag the vertical scale to a target and confirm a [price alert](docs/alerts.md). Alerts evaluate valid quotes received while the app is running. Sleep, outages or a gap between polls can hide a brief crossing.
 
-## Install
+Tap **/** in Quick view or a workspace to see the controls for that screen. Hold it for a peek. In Settings → Controls, press a key to find where it works.
 
-**macOS**: get `Candlewick_<version>_aarch64.dmg` from the [latest release](https://github.com/gtoxlili/candlewick/releases/latest) and drag Candlewick into Applications. It needs macOS 15 or later on Apple silicon. It lives in the menu bar, with no Dock icon.
+## Markets
 
-**Windows**: run `Candlewick_<version>_x64-setup.exe`. It needs Windows 10 or 11. If SmartScreen stops it, click More info, then Run anyway. The price appears beside the taskbar clock.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/market-en-dark.webp">
+    <img alt="Seven instruments on a common percentage scale, above locally received quotes" src="docs/images/market-en-light.webp">
+  </picture>
+</p>
 
-## Crypto pairs
+The columns share a percentage scale. Their reference periods can differ. Spot pairs use a rolling 24 hours, stocks and gold use the previous close, and funds use the previous published net asset value. The shape identifies the asset. Its position carries the reading. If the source supplies no high or low, the view draws only the known prices.
 
-Search for `BTC` or `ETH` to see spot markets on your selected exchange. Search for `BTC/ETH` to see how much ETH one BTC buys. When only ETH/BTC is listed, the chart and search result identify the inverse quote. The exchange link opens the original market.
+- Press **Y** and drag the % ruler to read the prices corresponding to a common move. Hold **H** or **L** to align highs or lows. Hold Space for bars.
+- The strip below records the last quote received in each completed five-second interval, for up to an hour. Drag to compare two times. **B** finds the interval where the most symbols changed price. **Z** finds a span with the broadest coverage. Dated NAVs leave this intraday strip blank.
+- Search with **⌘K / Ctrl+K**. Enter opens a result. Option+Enter / Alt+Enter adds it to the watchlist. Use ⌘J / Ctrl+J to stage up to four symbols across searches, then ⌘⇧↵ / Ctrl+Shift+Enter to compare them.
+- Press **T** for [market hours](docs/hours.md). Turn the rim to move all markets through time together. The schedule is independent of feed availability.
 
-## Stocks
+## Study a price
 
-Choose either or both sources under **Settings → Market data**.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/chart-en-dark.webp">
+    <img alt="BTC/USDT candles with an anchored volume-weighted average price and the order book" src="docs/images/chart-en-light.webp">
+  </picture>
+</p>
 
-- **Longbridge** covers US, Hong Kong and China A-shares. Paste the App Key, App Secret and Access Token from [Longbridge OpenAPI](https://open.longbridge.com/).
-- **Tonghuashun** covers A-shares, indexes, sector boards and listed funds. Install the [official CLI](https://fuyao.aicubes.cn/docs/developer-tools/cli/) separately with Node.js 22.x (22.13 or later) or 24+ using `npm install -g --ignore-scripts @hithink-tech/hithink-finance-cli`. Click **Connect** to reuse an existing login or authorize in your browser. Disconnecting only stops quotes in Candlewick. Watchlists are local to Candlewick.
+Hover over a candle for its open, high, low and close. Drag from the price axis to set a reference and move into the chart to pick a candle endpoint. Press **L** for a logarithmic scale. Choose a volume bar to anchor the volume-weighted average price. **V** maps horizontal distance to turnover. **X** opens a table of readings. The available tools depend on the feed.
 
-Search by code, such as AAPL, 700 or 600519, or by the current Chinese short name on Tonghuashun, such as 平安银行. Press ⌥↵ to add a result to the watchlist or ↵ to open it. Tonghuashun quotes refresh every few seconds during trading. Stocks, indexes and ETFs have daily and weekly charts. LOFs have quotes only.
+Hold ⌘ / Ctrl and click another watchlist entry for a separate workspace. You can link measurements between charts of the same symbol and share drawings. Open a chart from a holding to keep the original quote and time in view alongside independently loaded market history.
 
-## Holdings
+## Data and accounts
 
-1. Create an API key on the exchange; read permission is all it needs. OKX also asks for a passphrase.
-2. Paste it into Settings → Accounts.
-3. The dropdown now leads with Total and its 24h change. Its submenu sums things up: the day's PnL, each account, the largest holdings and open positions; any row opens the holdings in a workspace, where the total moves with the market while it shows.
-4. Settings → Menu bar → Show in menu bar (taskbar on Windows) → Total holdings puts the total there instead of a price.
+| Coverage | Connection |
+|---|---|
+| Spot, order book and trades | Public Binance, Bybit or OKX feeds. Search `BTC/ETH` to see a reciprocal quote when only the reverse market is listed |
+| US, Hong Kong and mainland Chinese equities | Connect [Longbridge OpenAPI](https://open.longbridge.com/) under Market data. Depth and sessions depend on entitlements |
+| A-shares, indexes, sectors and listed funds | Install the [official Tonghuashun CLI](https://fuyao.aicubes.cn/docs/developer-tools/cli/) separately and connect it in Settings |
+| CNY fund NAVs and Shanghai Au99.99 | Public Eastmoney data. Gold is priced in CNY per gram, with historical reports from the Shanghai Gold Exchange |
+| On-chain pools | DEX Screener, GeckoTerminal and an optional personal CoinGecko quota |
 
-## FAQ
+Register holdings individually or add read-only exchange keys under Settings → Accounts in the standard build. Press **⌘0 / Ctrl+0** to inspect assets, accounts and contracts. Switch between CNY, USD and JPY for one workspace. Press **R** to reconcile two valuations or **S** to test a price change on selected holdings. A subtotal only includes priced holdings. Price impact, unrealized P&L and the difference between valuations have [separate definitions](docs/holdings.md). Candlewick places no orders.
 
-**Does it work where the exchange's website is blocked?** Yes. It goes through your system proxy and switches to backup addresses when the main ones don't answer.
+Local quote history and valuation snapshots last for this session. Settings, registered holdings, alerts and account credentials stay in the local configuration directory. Protect this directory. `credentials.json` holds sensitive data in plain text. Optional [local agent access](docs/agent-access.md) is off by default. Once authorized, agents can read market and portfolio data and maintain registered holdings. Hiding balances in the UI leaves those permissions in effect.
 
-**How much does it use?** With no window open it holds the price connections and redraws the bar only when a quote arrives.
+## Running from source
 
-**Does it collect any data?** No. It only talks to the exchanges, DEX Screener, GeckoTerminal, Longbridge and Tonghuashun you use, and to GitHub for updates (you can turn that off in the settings). Keys stay on your computer, and Candlewick never trades. With AI access on, AI agents on your computer can read its data; other computers and web pages can't.
-
-**Is there a build for Intel Macs?** Not yet.
-
-## Build from source
-
-You need a Rust toolchain, 1.98 or later. On Windows it must be the MSVC toolchain with the Visual Studio C++ build tools; on a Mac you need macOS 15 or later on Apple silicon.
+Use stable Rust 1.98 or newer. Install Xcode Command Line Tools on Mac, or the MSVC toolchain, Visual Studio C++ build tools and Windows SDK on Windows.
 
 ```sh
-cargo run              # run from source
-cargo build --release  # the binary lands in target/release/
+cargo run --locked --release --features preview
 ```
 
-Set `CANDLEWICK_CONFIG_DIR` to a directory of your own to keep a development run away from your real settings and keys. Tonghuashun authorization is shared across installations for the current OS user.
+Preview has a separate identity and profile. It starts with public markets and no positions. It skips account credentials, Tonghuashun, local agents, login registration and automatic updates. For the standard build use `cargo run --locked --release`. Set `CANDLEWICK_CONFIG_DIR` to choose another profile directory. Preview uses its `preview` subdirectory. The Tonghuashun CLI session belongs to the OS user independently of this setting.
 
-[docs/windows.md](docs/windows.md) covers the Windows side and [docs/release.md](docs/release.md) covers releases.
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
 
-## Project structure
+The [offscreen studio](docs/studio.md) drives the application with fixtures, simulated input, frame capture, layout inspection and timings. Engineering notes in Chinese cover the [workspace](docs/workspace.md), [graphics](docs/design.md), [market feeds](docs/market-data-providers.md), [macOS](docs/macos-tray.md), [Windows](docs/windows.md) and [releases](docs/release.md).
 
-- `src/main.rs`: starts the app; GPUI draws the windows and runs the event loop, a tokio runtime does the network I/O
-- `src/window.rs`: opening, routing and keeping track of the workspaces and the settings window
-- `src/ui/`: the GPUI views: the workspace (`workspace/`, its sidebar and search), the chart (`chart/`), the holdings (`holdings/`) and the settings (`settings/`), with the palette in `theme.rs`; see [docs/workspace.md](docs/workspace.md)
-- `src/api.rs`: what the windows call to read and change settings, keys, quotes and holdings
-- `src/platform/`: the macOS menu bar and the Windows taskbar, and the rest that differs between the two systems
-- `src/market/`: prices and holdings, one implementation per source. How to add one: [docs/market-data-providers.md](docs/market-data-providers.md)
-- `src/portfolio.rs`: what holdings are worth
-- `src/alerts.rs`: price alerts; see [docs/alerts.md](docs/alerts.md)
-- `src/agent/`: AI access, a local market/holdings API and its skill; see [docs/agent-access.md](docs/agent-access.md)
-- `locales/`: every word in English, Chinese and Japanese, one file per surface; see [docs/i18n.md](docs/i18n.md)
-
-Built with Rust and GPUI, through [gpui-fast](https://github.com/longbridge/gpui-fast) and [GPUI Kit](https://github.com/longbridge/gpui-kit).
-
-## License
-
-[GPL-3.0](LICENSE). Candlewick is not affiliated with Binance, Bybit, OKX, DEX Screener, CoinGecko, Longbridge or Tonghuashun. Prices are for reference only and are not financial advice.
+[GPL-3.0](LICENSE) · Candlewick is independent of the listed providers. Quotes and scenarios are for information only.

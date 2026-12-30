@@ -1,18 +1,19 @@
-//! Panels: the order book and trades beside the chart, the hover card over
-//! it, the day's figures below it, and the buy/sell split above the trades
+//! Panels: the order book and trades beside the chart, a fixed reading edge below
+//! the plot, and the buy/sell split above the trades
 //! where there is no book. They read the market, spec and analysis through
 //! [`ChartModel`] and change choices through its commands.
 
-mod hover;
+mod depth;
 mod order_book;
 pub mod profile;
+mod readout;
 mod stats;
 mod trades;
 
-pub use hover::HoverCard;
 pub use order_book::OrderBookPanel;
 pub use profile::ProfilePanel;
-pub use stats::{FlowHeader, StatsGrid};
+pub use readout::Readout;
+pub use stats::FlowHeader;
 pub use trades::TradesPanel;
 
 use crate::{
@@ -43,16 +44,45 @@ pub(crate) fn deepest(ask_totals: &[f64], bid_totals: &[f64]) -> f64 {
     if deepest > 0.0 { deepest } else { 1.0 }
 }
 
+/// Keep both original amounts. Subtracting even an unrounded percentage
+/// from 100 can erase a small but nonempty side altogether.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Split(f64, f64);
+
+impl Split {
+    fn new(a: f64, b: f64) -> Option<Self> {
+        (a >= 0. && b >= 0. && a + b > 0. && (a + b).is_finite()).then_some(Self(a, b))
+    }
+
+    fn percent(self) -> f64 {
+        self.0 / (self.0 + self.1) * 100.
+    }
+
+    pub(super) fn labels(self) -> (String, String) {
+        let share = self.percent();
+        if self.0 > 0. && share < 1. {
+            return ("<1".into(), ">99".into());
+        }
+        if self.1 > 0. && share > 99. {
+            return (">99".into(), "<1".into());
+        }
+        let rounded = share.round() as u8;
+        (rounded.to_string(), (100 - rounded).to_string())
+    }
+}
+
 /// Share of resting size on the bid side across the visible depth, 0–100.
 /// None when the book has no multi-level depth (e.g. a top-of-book quote alone).
-pub fn bid_share(book: &Book) -> Option<f64> {
+pub(super) fn bid_share(book: &Book) -> Option<Split> {
     if !book.has_depth() {
+        return None;
+    }
+    if !depth::ordered(book) {
         return None;
     }
     let bids: f64 = book.bids.iter().map(|level| level.qty).sum();
     let asks: f64 = book.asks.iter().map(|level| level.qty).sum();
-    let total = bids + asks;
-    if total > 0.0 { Some(bids / total * 100.0) } else { None }
+    Split::new(bids, asks)
 }
 
 /// Whether this instrument counts book and trade sizes in whole shares.
@@ -66,9 +96,8 @@ pub(crate) fn format_qty(value: f64, whole: bool) -> String {
 }
 
 /// Share of the day's swaps that bought the token, 0–100.
-pub fn buy_share(onchain: &Onchain) -> Option<f64> {
-    let total = f64::from(onchain.buys + onchain.sells);
-    (total > 0.0).then(|| f64::from(onchain.buys) / total * 100.0)
+pub(super) fn buy_share(onchain: &Onchain) -> Option<Split> {
+    Split::new(onchain.buys.into(), onchain.sells.into())
 }
 
 /// Width of the price column; the size column takes the rest, the trailing
@@ -162,13 +191,23 @@ mod tests {
 
     #[test]
     fn shares_read_percent_of_their_totals() {
-        assert_eq!(bid_share(&book(&[(1.0, 3.0), (0.9, 1.0)], &[(2.0, 1.0)])), Some(80.0));
-        assert_eq!(bid_share(&book(&[], &[(2.0, 1.0), (2.1, 1.0)])), Some(0.0));
+        assert_eq!(
+            bid_share(&book(&[(1.0, 3.0), (0.9, 1.0)], &[(2.0, 1.0)])).map(Split::percent),
+            Some(80.0)
+        );
+        assert_eq!(bid_share(&book(&[], &[(2.0, 1.0), (2.1, 1.0)])).map(Split::percent), Some(0.0));
         assert_eq!(bid_share(&book(&[(1.0, 3.0)], &[(2.0, 1.0)])), None);
         assert_eq!(bid_share(&book(&[], &[(2.0, 1.0)])), None);
         assert_eq!(bid_share(&book(&[], &[])), None);
-        assert_eq!(buy_share(&onchain(7, 3)), Some(70.0));
+        assert_eq!(buy_share(&onchain(7, 3)).map(Split::percent), Some(70.0));
         assert_eq!(buy_share(&onchain(0, 0)), None);
+        let pair = |a, b| Split::new(a, b).unwrap().labels();
+        assert_eq!(pair(0., 1.), ("0".into(), "100".into()));
+        assert_eq!(pair(1., 0.), ("100".into(), "0".into()));
+        assert_eq!(pair(12000., 0.0001), (">99".into(), "<1".into()));
+        assert_eq!(pair(1e28, 0.0001), (">99".into(), "<1".into()));
+        assert_eq!(pair(0.1, 257.), ("<1".into(), ">99".into()));
+        assert_eq!(pair(1., 7.), ("13".into(), "87".into()));
     }
 
     #[test]

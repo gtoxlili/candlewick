@@ -20,18 +20,36 @@ pub(super) fn ramp(x: f64, a: f64, b: f64) -> f64 {
     smoothstep((x - a) / (b - a))
 }
 
-pub(super) fn candle_range(candles: &[Candle], live: Option<Candle>) -> (f64, f64) {
+pub(super) fn candle_range(candles: &[Candle], live: Option<Candle>) -> Option<(f64, f64)> {
     let mut min = f64::INFINITY;
     let mut max = f64::NEG_INFINITY;
     for candle in candles.iter().copied().chain(live) {
         min = min.min(candle.low);
         max = max.max(candle.high);
     }
-    if !min.is_finite() || !max.is_finite() {
-        return (99.0, 101.0);
+    if !min.is_finite() || !max.is_finite() || max < min {
+        return None;
     }
     let range = max - min;
-    if range == 0.0 { (min - 0.2, max + 0.2) } else { (min - range * 0.12, max + range * 0.12) }
+    // The padding scales with the instrument. Leave enough representable
+    // values for a tick grid even if the two prices differ by one ulp.
+    let scale = min.abs().max(max.abs());
+    if range > 0. && range * 0.12 >= scale * 1e-12 {
+        return range.is_finite().then_some((min, max));
+    }
+    // PriceAxis adds the outer margin after (possibly nonlinear)
+    // projection. Only the safe minimum span is needed here.
+    let pad = if range > 0. {
+        scale * 1e-12
+    } else if scale > 0. {
+        scale * 0.002
+    } else {
+        0.01
+    }
+    .max(f64::from_bits(1))
+        / 1.24;
+    let limits = (min - pad, max + pad);
+    (limits.1 - limits.0).is_finite().then_some(limits)
 }
 
 pub(super) fn ease_range(
@@ -40,10 +58,11 @@ pub(super) fn ease_range(
     height: f64,
     dt: f64,
 ) -> (f64, f64) {
-    let range = (current.1 - current.0).max(1e-3);
+    let range = (current.1 - current.0).max(f64::MIN_POSITIVE);
     let gap = ((current.0 - target.0).abs() + (current.1 - target.1).abs()) / range;
     let speed = 0.15 + (1.0 - gap.min(1.0)) * 0.2;
-    let threshold = 0.5 * range / height.max(1.0);
+    let threshold = (0.5 * range / height.max(1.0))
+        .max(current.0.abs().max(current.1.abs()) * 8. * f64::EPSILON);
     let bound = |a: f64, b: f64| {
         let value = lerp(a, b, speed, dt);
         if (value - b).abs() < threshold { b } else { value }
@@ -92,14 +111,14 @@ pub(super) fn grid_interval(range: f64, height: f64, previous: Option<f64>) -> f
             return step;
         }
     }
-    let base = 10f64.powf(range.log10().ceil());
+    let base = 10f64.powf(range.log10().ceil().clamp(-307., 308.));
     let mut best = base;
     for divisors in [[2.0, 2.5, 2.0], [2.0, 2.0, 2.5], [2.5, 2.0, 2.0]] {
         let mut step = base;
         let mut i = 0;
         loop {
             let next = step / divisors[i % 3];
-            if next * height / range < 36.0 {
+            if next / range * height < 36.0 || next <= f64::MIN_POSITIVE {
                 break;
             }
             step = next;
@@ -113,6 +132,7 @@ pub(super) fn grid_interval(range: f64, height: f64, previous: Option<f64>) -> f
 /// Cubic controls for a monotone curve. `slopes` is reusable scratch storage.
 pub(super) fn spline(
     points: &[(f64, f64)],
+    breaks: &[usize],
     slopes: &mut Vec<f64>,
     controls: &mut Vec<[(f64, f64); 3]>,
 ) {
@@ -133,7 +153,21 @@ pub(super) fn spline(
         let b = secant(i);
         *slope = if a * b <= 0.0 { 0.0 } else { (a + b) / 2.0 };
     }
+    // A gap has no derivative. Each run uses its own end slope, even
+    // when the previous run ended at a very different price.
+    for &i in breaks {
+        if i >= 2 {
+            slopes[i - 1] = secant(i - 2);
+        }
+        if i + 1 < points.len() {
+            slopes[i] = secant(i);
+        }
+    }
+    let mut gaps = breaks.iter().copied().peekable();
     for i in 0..points.len() - 1 {
+        if gaps.next_if_eq(&(i + 1)).is_some() {
+            continue;
+        }
         let d = secant(i);
         if d == 0.0 {
             slopes[i] = 0.0;
@@ -176,11 +210,32 @@ mod tests {
 
     #[test]
     fn candle_range_adds_the_specified_margin_and_eases() {
-        let candles = [Candle { time: 0.0, open: 100.0, high: 110.0, low: 90.0, close: 105.0 }];
-        assert_eq!(candle_range(&candles, None), (87.6, 112.4));
-        assert_eq!(candle_range(&[], None), (99.0, 101.0));
-        let flat = [Candle { time: 0.0, open: 100.0, high: 100.0, low: 100.0, close: 100.0 }];
-        assert_eq!(candle_range(&flat, None), (99.8, 100.2));
+        let candles = [Candle {
+            time: 0.0,
+            open: 100.0,
+            high: 110.0,
+            low: 90.0,
+            close: 105.0,
+            turnover: Default::default(),
+            origin: Default::default(),
+        }];
+        let limits = |bars: &[Candle]| {
+            super::super::super::scale::PriceAxis::fitted(candle_range(bars, None).unwrap(), 0.)
+                .limits()
+        };
+        assert_eq!(limits(&candles), (87.6, 112.4));
+        assert_eq!(candle_range(&[], None), None);
+        let flat = [Candle {
+            time: 0.0,
+            open: 100.0,
+            high: 100.0,
+            low: 100.0,
+            close: 100.0,
+            turnover: Default::default(),
+            origin: Default::default(),
+        }];
+        let (lo, hi) = limits(&flat);
+        assert!((lo - 99.8).abs() < 1e-12 && (hi - 100.2).abs() < 1e-12);
         let eased = ease_range((90.0, 110.0), (80.0, 120.0), 400.0, 16.67);
         assert_eq!(eased, (88.5, 111.5));
     }
@@ -195,11 +250,22 @@ mod tests {
     }
 
     #[test]
+    fn an_unobserved_interval_cannot_bend_either_adjacent_curve() {
+        let mut slopes = vec![];
+        let mut controls = vec![];
+        for price in [5., 1e5] {
+            let points = [(0., 2.), (1., 4.), (9., price), (11., price - 4.)];
+            spline(&points, &[2], &mut slopes, &mut controls);
+            assert_eq!(slopes, [2., 2., -2., -2.]);
+        }
+    }
+
+    #[test]
     fn spline_does_not_overshoot_monotone_data() {
         let points = [(0.0, 0.0), (1.0, 1.0), (2.0, 1.01), (3.0, 4.0)];
         let mut slopes = Vec::new();
         let mut controls = Vec::new();
-        spline(&points, &mut slopes, &mut controls);
+        spline(&points, &[], &mut slopes, &mut controls);
         for (i, segment) in controls.iter().enumerate() {
             for n in 0..=100 {
                 let t = f64::from(n) / 100.0;

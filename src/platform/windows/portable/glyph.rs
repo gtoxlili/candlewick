@@ -1,6 +1,6 @@
 //! Small pictures drawn at the notification area, menu and ticker's DPI.
-//! The status set uses the shared SVGs. The app logo and menu arrows use
-//! signed distance fields for a one-pixel edge ramp at any size.
+//! All statuses use the same engraved paths as AppKit. A colored fill can
+//! distinguish the central price candle without changing its footprint.
 
 use super::color::Rgba;
 use crate::bar::Glyph;
@@ -61,73 +61,36 @@ impl Bitmap {
     }
 }
 
-/// Use the same paths as AppKit, rasterized for this monitor's DPI. Only
-/// coverage comes from the SVG. The system palette supplies the ink.
-pub fn indicator(size: u32, glyph: Glyph, ink: Rgba) -> Bitmap {
+/// AppKit and the taskbar read the same template. The notification area
+/// can tint the center separately: the SVG has a stroked frame and filled
+/// candle. Rasterize once with a white fill on a black frame. Because the
+/// result is premultiplied, red is the coverage of the candle alone.
+fn raster(size: u32, svg: &str, ink: Rgba, accent: Rgba) -> Bitmap {
     use resvg::{tiny_skia, usvg};
-
-    let svg = usvg::Tree::from_str(glyph.svg(), &usvg::Options::default()).expect("tray SVG");
-    let scale = size as f32 / svg.size().width();
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &usvg::Resolvers::default())
+        .expect("tray SVG");
+    let scale = size as f32 / tree.size().width();
     let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("tray size");
-    resvg::render(&svg, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     let pixels = pixmap
         .pixels()
         .iter()
         .map(|pixel| {
-            let a = f32::from(pixel.alpha()) / 255.0 * ink.a;
-            [ink.r * a, ink.g * a, ink.b * a, a]
+            let a = f32::from(pixel.red()) / 255. * accent.a;
+            let b = f32::from(pixel.alpha() - pixel.red()) / 255. * ink.a;
+            [ink.r * b + accent.r * a, ink.g * b + accent.g * a, ink.b * b + accent.b * a, a + b]
         })
         .collect();
     Bitmap { size, pixels }
 }
 
-/// The price line of `icons/tray-template.svg`, in its 36-unit square.
-const LINE: [[(f32, f32); 4]; 3] = [
-    [(4.0, 23.5), (5.2, 22.5), (9.0, 17.8), (11.0, 17.5)],
-    [(11.0, 17.5), (13.0, 17.2), (13.3, 23.1), (16.0, 22.0)],
-    [(16.0, 22.0), (18.7, 20.9), (25.2, 12.8), (27.0, 11.0)],
-];
-const LINE_WIDTH: f32 = 2.8;
-const DOT: (f32, f32) = (27.0, 11.0);
-const DOT_RADIUS: f32 = 3.8;
-/// The glyph is wide and short; drawn this much larger around its own center
-/// (`GLYPH_CENTER`), it spans 90% of the square the notification area gives it.
-const ZOOM: f32 = 1.15;
-const GLYPH_CENTER: (f32, f32) = (16.7, 16.05);
-/// A hairline blurs into the taskbar at 16 px; the line never gets thinner.
-const MIN_LINE_PX: f32 = 1.25;
+pub fn indicator(size: u32, glyph: Glyph, ink: Rgba) -> Bitmap {
+    raster(size, glyph.svg(), ink, ink)
+}
 
-/// The tray icon at `size` pixels square: the line in `ink`, its dot in `dot`.
-pub fn tray(size: u32, ink: Rgba, dot: Rgba) -> Bitmap {
-    let scale = size as f32 / 36.0;
-    let place = |(x, y): (f32, f32)| {
-        (((x - GLYPH_CENTER.0) * ZOOM + 18.0) * scale, ((y - GLYPH_CENTER.1) * ZOOM + 18.0) * scale)
-    };
-    let points: Vec<(f32, f32)> = LINE
-        .iter()
-        .enumerate()
-        .flat_map(|(index, curve)| {
-            // Each curve's first point is the previous one's last.
-            let first = if index == 0 { 0 } else { 1 };
-            (first..=12).map(move |step| cubic(curve, step as f32 / 12.0))
-        })
-        .map(place)
-        .collect();
-    let half = (LINE_WIDTH * ZOOM * scale).max(MIN_LINE_PX) / 2.0;
-    let (cx, cy) = place(DOT);
-    let radius = DOT_RADIUS * ZOOM * scale;
-
-    let mut bitmap = Bitmap::new(size);
-    bitmap.paint(ink, |x, y| {
-        let distance = points
-            .windows(2)
-            .map(|segment| segment_distance((x, y), segment[0], segment[1]))
-            .fold(f32::INFINITY, f32::min);
-        half + 0.5 - distance
-    });
-    // The line ends under the dot's center, as in the template.
-    bitmap.paint(dot, |x, y| radius + 0.5 - (x - cx).hypot(y - cy));
-    bitmap
+pub fn tray(size: u32, ink: Rgba, wick: Rgba) -> Bitmap {
+    let mask = Glyph::Quote.svg().replace("fill=\"currentColor\"", "fill=\"white\"");
+    raster(size, &mask, ink, wick)
 }
 
 /// A small triangle pointing up or down, centered, for a dropdown row.
@@ -140,24 +103,6 @@ pub fn trend_mark(size: u32, up: bool, color: Rgba) -> Bitmap {
     let mut bitmap = Bitmap::new(size);
     bitmap.paint(color, |x, y| 0.5 - convex_distance((x, y), &triangle));
     bitmap
-}
-
-fn cubic(curve: &[(f32, f32); 4], t: f32) -> (f32, f32) {
-    let u = 1.0 - t;
-    let [a, b, c, d] = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
-    let [p0, p1, p2, p3] = curve;
-    (a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1)
-}
-
-fn segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let length = dx * dx + dy * dy;
-    let t = if length > 0.0 {
-        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    (p.0 - (a.0 + t * dx)).hypot(p.1 - (a.1 + t * dy))
 }
 
 /// Signed distance to a convex polygon: negative inside. Exact inside and
@@ -212,18 +157,63 @@ mod tests {
         }
     }
 
-    // tray-template.svg's dot (27, 11 of 36) and line start (4, 23.5), moved
-    // by the 1.15 zoom around the glyph's center (16.7, 16.05): (29.8, 12.2)
-    // and (3.4, 26.6). The dot takes its own color, the line the ink.
     #[test]
-    fn dot_and_line_follow_the_template() {
+    fn the_candle_takes_the_trend_color_but_the_cuff_remains_neutral() {
         let icon = tray(36, INK, GREEN);
-        let dot = &icon.straight_bgra()[((12 * 36 + 29) * 4) as usize..][..4];
-        assert_eq!(dot, [88, 209, 48, 255]);
-        assert!(icon.alpha_at(3, 26) > 0.9);
+        let bytes = icon.straight_bgra();
+        let pixel = |x: usize, y: usize| &bytes[(y * 36 + x) * 4..][..4];
+        assert_eq!(pixel(19, 18), [88, 209, 48, 255]);
+        assert_eq!(pixel(5, 18), [255, 255, 255, 255]);
+        assert_eq!(tray(36, INK, INK), indicator(36, Glyph::Quote, INK));
         // Corners stay clear.
         assert_eq!(icon.alpha_at(0, 0), 0.0);
         assert_eq!(icon.alpha_at(35, 35), 0.0);
+    }
+
+    // A contact sheet of the real notification and menu masks. This
+    // exercises resvg at each taskbar DPI without requiring an Explorer.
+    #[test]
+    fn tray_scale_and_palette_proofs() {
+        use super::super::color::{Palette, Tone};
+        let palettes = [
+            (Palette::taskbar(Tone::Light), [244., 247., 250.]),
+            (Palette::taskbar(Tone::Dark), [17., 27., 39.]),
+            (Palette::high_contrast(Rgba::rgb(255, 255, 0), INK), [0., 0., 0.]),
+        ];
+        let mut sheet = resvg::tiny_skia::Pixmap::new(10 * 43, 3 * 5 * 38).unwrap();
+        let stride = sheet.width() as usize;
+        let buf = sheet.data_mut().as_chunks_mut::<4>().0;
+        for (group, (palette, bg)) in palettes.into_iter().enumerate() {
+            let top = group * 5 * 38;
+            for v in &mut buf[top * stride..(top + 5 * 38) * stride] {
+                *v = [bg[0] as u8, bg[1] as u8, bg[2] as u8, 255];
+            }
+            for (row, n) in [16, 18, 20, 24, 32].into_iter().enumerate() {
+                let images = Glyph::ALL.map(|g| indicator(n, g, palette.text));
+                let tinted =
+                    [tray(n, palette.text, palette.green), tray(n, palette.text, palette.red)];
+                for (column, picture) in images.into_iter().chain(tinted).enumerate() {
+                    let width = n as usize;
+                    let x0 = column * 43 + (43 - width) / 2;
+                    let y0 = top + row * 38 + (38 - width) / 2;
+                    for (i, [r, g, b, a]) in picture.pixels.into_iter().enumerate() {
+                        let pixel = &mut buf[(y0 + i / width) * stride + x0 + i % width];
+                        for (j, v) in [r, g, b].into_iter().enumerate() {
+                            assert!(v <= a);
+                            pixel[j] = (bg[j] * (1. - a) + 255. * v + 0.5) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(dir) = std::env::var_os("CANDLEWICK_RENDER_DIR") {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                std::path::Path::new(&dir).join("windows-indicators.png"),
+                sheet.encode_png().unwrap(),
+            )
+            .unwrap();
+        }
     }
 
     // Premultiplied bytes never exceed alpha, or AlphaBlend reads garbage.

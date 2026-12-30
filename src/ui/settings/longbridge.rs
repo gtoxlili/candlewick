@@ -117,7 +117,7 @@ impl LongbridgeSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let app_key = cx.new(|cx| InputState::new(window, cx));
+        let app_key = cx.new(|cx| InputState::new(window, cx).masked(true));
         let app_secret = cx.new(|cx| InputState::new(window, cx).masked(true));
         let access_token = cx.new(|cx| InputState::new(window, cx).masked(true));
         let subscriptions = [&app_key, &app_secret, &access_token]
@@ -154,7 +154,7 @@ impl LongbridgeSection {
 
     /// Replaces the snapshot the section shows, with the status that goes
     /// with it.
-    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn show(
         &mut self,
         view: api::LongbridgeView,
@@ -340,6 +340,7 @@ impl Render for LongbridgeSection {
         let remove = edit.clone();
         let field = parts::CredentialField {
             id: "longbridge",
+            service: source.clone(),
             label: t!("settings.stocks.appKey").into(),
             saved: self.view.app_key.clone().map(Into::into),
             editing: self.editing,

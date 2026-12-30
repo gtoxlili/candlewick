@@ -1,21 +1,20 @@
-//! The search window (⌘K, and «Search Markets…» in the bar's menu): a
-//! floating panel of its own, over whatever is in front, so finding an
-//! instrument needs no workspace open. Every source answers at once; an empty
-//! query lists the holdings and the watchlist, so it doubles as a switcher.
-//! Rows read like the sidebar's: name and price, then where it trades and how
-//! it moved. A result opens in the workspace used last, in a new one, or
-//! joins the watchlist; Escape or clicking elsewhere closes the panel.
+//! System-wide search and temporary market comparisons. Local results
+//! are synchronous, then each source appends its own section. Neither
+//! query changes nor previews subscribe a new symbol to the watchlist.
+
+mod preview;
 
 use std::{collections::HashSet, time::Duration};
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    KeyBinding, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, TestSupportExt as _, Window,
     assets::IconName,
     component::{
-        Icon, IndexPath, Sizable as _,
+        Icon, IndexPath,
         command::{Command, CommandGroup, CommandItem, CommandState},
-        tag::Tag,
+        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
@@ -24,487 +23,878 @@ use gpui_kit::{
 
 use crate::{
     api,
-    app::App,
-    format::{self, Direction},
-    market::{Candidate, Search},
+    app::{App, Topic},
+    format,
+    market::{self, Candidate, Search},
     model::{Instrument, MAX_INSTRUMENTS},
-    ui::{self, chart::header::InstrumentName, theme::Palette},
+    portfolio::Portfolio,
+    ui::{
+        self,
+        chart::{header::InstrumentName, panels::profile::class_name},
+        optics::{self, Reveal},
+        prism::{Gauge, Prism},
+        study,
+        theme::Palette,
+        watch::{self, Row},
+    },
     window::{self, Route},
 };
 
-pub const WIDTH: f32 = 640.;
-pub const HEIGHT: f32 = 460.;
+pub const WIDTH: f32 = 730.;
+pub const HEIGHT: f32 = 492.;
+const DOCK: f32 = 78.;
+const FOOTER: f32 = 35.;
+
+fn pitch(w: &Window, sections: bool) -> f32 {
+    let rem = f32::from(w.rem_size());
+    // Kit reserves space for the query, list insets and (when searching
+    // across sources) the first group heading. Staging displaces exactly
+    // one row without changing the spacing between remaining choices.
+    let available = f32::from(w.viewport_size().height)
+        - FOOTER
+        - (if compact(w) { DOCK } else { 0. })
+        - (if sections { 4.75 } else { 2.75 }) * rem;
+    ui::widgets::row_pitch(available, w.scale_factor(), 46., 50.).0
+}
+
+fn compact(w: &Window) -> bool {
+    let size = w.viewport_size();
+    size.width < px(575.) || size.height < px(410.)
+}
 
 mod actions {
-    gpui_kit::actions!(search_window, [OpenInNewWindow, AddToWatchlist]);
+    gpui_kit::actions!(search_window, [OpenInNewWindow, AddToWatchlist, Stage, Compare]);
 }
 
 #[derive(Clone)]
 enum Entry {
     Holdings,
-    Instrument { instrument: Instrument, liquidity: Option<f64> },
+    Instrument(Candidate),
 }
 
 impl Entry {
     fn route(&self) -> Route {
         match self {
             Self::Holdings => Route::Portfolio,
-            Self::Instrument { instrument, .. } => Route::Instrument(instrument.clone()),
+            Self::Instrument(candidate) => Route::chart(candidate.instrument.clone()),
+        }
+    }
+
+    fn instrument(&self) -> Option<&Instrument> {
+        match self {
+            Self::Instrument(c) => Some(&c.instrument),
+            _ => None,
         }
     }
 }
 
-/// A row as it reads: name and price, then the detail and the move.
-#[derive(Clone)]
-struct Line {
-    name: String,
-    detail: String,
-    source: String,
-    price: Option<String>,
-    change: Option<(String, Direction)>,
-    listed: bool,
+#[derive(Default)]
+struct Basket(Vec<Instrument>);
+
+impl Basket {
+    fn index(&self, item: &Instrument) -> Option<usize> {
+        self.0.iter().position(|v| v.provider == item.provider && v.symbol == item.symbol)
+    }
+    fn toggle(&mut self, item: &Instrument) -> bool {
+        if let Some(i) = self.index(item) {
+            self.0.remove(i);
+        } else if self.0.len() < study::LIMIT {
+            self.0.push(item.clone());
+        } else {
+            return false;
+        }
+        true
+    }
 }
 
 pub struct SearchWindow {
     app: App,
     state: Entity<CommandState>,
     query: String,
-    results: Option<Search>,
+    results: Search,
     generation: u64,
     task: Option<Task<()>>,
     groups: Vec<(SharedString, Vec<Entry>)>,
-    /// The first group is the user's own entries, not a source's results.
-    yours: bool,
     listed: HashSet<String>,
+    funds: Option<Portfolio>,
+    basket: Basket,
+    message: Option<String>,
+    preview: preview::Preview,
     _subscriptions: Vec<Subscription>,
     _observers: Vec<Task<()>>,
+    #[cfg(feature = "test-support")]
+    pub(crate) fixture: Option<Search>,
 }
 
 struct KeysBound;
 impl gpui_kit::Global for KeysBound {}
 
 impl SearchWindow {
-    pub fn new(app: App, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn portfolio(app: &App) -> Option<Portfolio> {
+        let m = app.shared().model();
+        (!m.settings.cover_balances).then(|| m.portfolio())
+    }
+    pub fn new(app: App, w: &mut Window, cx: &mut Context<Self>) -> Self {
         if !cx.has_global::<KeysBound>() {
             cx.set_global(KeysBound);
             cx.bind_keys([
                 KeyBinding::new(primary!("enter"), actions::OpenInNewWindow, Some("SearchWindow")),
                 KeyBinding::new("alt-enter", actions::AddToWatchlist, Some("SearchWindow")),
+                KeyBinding::new(primary!("j"), actions::Stage, Some("SearchWindow")),
+                KeyBinding::new(primary!("shift-enter"), actions::Compare, Some("SearchWindow")),
             ]);
         }
-        let mut observers = ui::setup(&app, window, cx);
-        observers.push(ui::observe(&app, crate::app::Topic::Locale, cx, |this, _| this.regroup()));
-        let state = cx.new(|cx| CommandState::new(window, cx));
-        state.update(cx, |state, cx| state.focus(window, cx));
-        let activation = cx.observe_window_activation(window, |_, window, _| {
-            // A panel: clicking anywhere else puts it away.
-            if !window.is_window_active() {
-                window.remove_window();
+        let mut observers = ui::setup(&app, w, cx);
+        observers.push(ui::observe(&app, Topic::Locale, cx, |this, _| this.regroup()));
+        observers.push(ui::observe(&app, Topic::Quotes, cx, |_, _| {}));
+        observers.push(ui::observe(&app, Topic::Portfolio, cx, |this, _| {
+            this.funds = Self::portfolio(&this.app);
+        }));
+        observers.push(ui::observe_in(&app, Topic::Settings, w, cx, |this, w, cx| {
+            this.funds = Self::portfolio(&this.app);
+            this.search(this.query.clone(), w, cx);
+        }));
+        let state = cx.new(|cx| CommandState::new(w, cx));
+        state.update(cx, |s, cx| s.focus(w, cx));
+        let activation = cx.observe_window_activation(w, |_, w, _| {
+            if !w.is_window_active() {
+                w.remove_window();
             }
         });
         let mut search = Self {
+            funds: Self::portfolio(&app),
             app,
             state,
             query: String::new(),
-            results: None,
+            results: Search::default(),
             generation: 0,
             task: None,
             groups: Vec::new(),
-            yours: false,
             listed: HashSet::new(),
+            basket: Basket::default(),
+            message: None,
+            preview: preview::Preview::new(cx),
             _subscriptions: vec![activation],
             _observers: observers,
+            #[cfg(feature = "test-support")]
+            fixture: None,
         };
         search.regroup();
         search
     }
 
-    /// The panel was asked for again while open: start over.
-    pub fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.update(cx, |state, cx| {
-            state.set_query("", window, cx);
-            state.focus(window, cx);
+    pub fn restart(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.basket.0.clear();
+        self.message = None;
+        self.state.update(cx, |s, cx| {
+            s.set_query("", w, cx);
+            s.focus(w, cx);
         });
+        cx.notify();
     }
 
-    fn search(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn search(&mut self, query: String, w: &mut Window, cx: &mut Context<Self>) {
         self.query = query;
         self.generation = self.generation.wrapping_add(1);
-        self.results = None;
+        self.results = Search::default();
         self.task = None;
+        self.message = None;
         let query = self.query.trim().to_owned();
-        let searching = !query.is_empty();
-        self.state.update(cx, |state, cx| state.set_loading(searching, window, cx));
+        self.state.update(cx, |s, cx| s.set_loading(!query.is_empty(), w, cx));
         self.regroup();
         cx.notify();
-        if !searching {
+        if query.is_empty() {
             return;
         }
         let generation = self.generation;
         let app = self.app.clone();
-        let timer = cx.background_executor().timer(Duration::from_millis(180));
-        self.task = Some(cx.spawn_in(window, async move |search, cx| {
+        let exchange = app.shared().model().settings.exchange;
+        let timer = cx.background_executor().timer(Duration::from_millis(165));
+        #[cfg(feature = "test-support")]
+        let sample = self.fixture.clone();
+        self.task = Some(cx.spawn_in(w, async move |search, cx| {
             timer.await;
-            let io = app.clone();
-            let found =
-                ui::run(&app, async move { api::search_instruments(&io, query).await }).await;
-            let _ = search.update_in(cx, |search, window, cx| {
-                if search.generation != generation {
-                    return;
+            #[cfg(feature = "test-support")]
+            if let Some(found) = sample {
+                let _ =
+                    search.update_in(cx, |this, w, cx| this.accept(generation, found, true, w, cx));
+                return;
+            }
+            let mut sources = ui::discovery::Sources::query(&app, exchange, query);
+            while let Some((found, done)) = sources.next().await {
+                if search
+                    .update_in(cx, |this, w, cx| this.accept(generation, found, done, w, cx))
+                    .is_err()
+                {
+                    break;
                 }
-                search.results = Some(found.unwrap_or_default());
-                search.state.update(cx, |state, cx| state.set_loading(false, window, cx));
-                search.regroup();
-                cx.notify();
-            });
+            }
         }));
     }
 
-    /// The entries in the order the panel lists them: what the user has
-    /// first, then each source's results.
+    fn accept(
+        &mut self,
+        generation: u64,
+        mut found: Search,
+        done: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.generation {
+            return;
+        }
+        self.results.candidates.append(&mut found.candidates);
+        self.results.notes.append(&mut found.notes);
+        if done {
+            self.state.update(cx, |s, cx| s.set_loading(false, w, cx));
+        }
+        self.regroup();
+        cx.notify();
+    }
+
     fn regroup(&mut self) {
-        let model = self.app.shared().model();
-        self.listed = model.settings.watchlist.iter().map(Instrument::id).collect();
+        let m = self.app.shared().model();
+        self.listed = m.settings.watchlist.iter().map(Instrument::id).collect();
         let query = self.query.trim().to_lowercase();
-        let matches = |instrument: &Instrument| {
-            query.is_empty()
-                || [&instrument.base, &instrument.symbol, &instrument.pair_label()]
-                    .into_iter()
-                    .chain(instrument.name.as_ref())
-                    .any(|text| text.to_lowercase().contains(&query))
-        };
-        let mut groups: Vec<(SharedString, Vec<Entry>)> = Vec::new();
         let mut seen = HashSet::new();
-        let mut yours = Vec::new();
+        let mut owned = Vec::new();
+        let mut groups: Vec<(SharedString, Vec<Entry>)> = Vec::new();
         if query.is_empty() || t!("workspace.holdings").to_lowercase().contains(&query) {
-            yours.push(Entry::Holdings);
+            owned.push(Entry::Holdings);
         }
-        for instrument in model.settings.watchlist.iter().filter(|i| matches(i)) {
-            seen.insert(instrument.id());
-            yours.push(Entry::Instrument { instrument: instrument.clone(), liquidity: None });
+        for candidate in ui::discovery::local(&m, &query, !m.settings.cover_balances) {
+            seen.insert(candidate.instrument.id());
+            owned.push(Entry::Instrument(candidate));
         }
-        drop(model);
-        self.yours = !yours.is_empty();
-        if self.yours {
-            groups.push((t!("workspace.yours").into(), yours));
+        drop(m);
+        if !owned.is_empty() {
+            groups.push((t!("workspace.yours").into(), owned));
         }
-        if let Some(results) = &self.results {
-            let mut by_source: Vec<(crate::market::ProviderId, Vec<Entry>)> = Vec::new();
-            for Candidate { instrument, liquidity, .. } in &results.candidates {
-                if !seen.insert(instrument.id()) {
-                    continue;
-                }
-                let entry =
-                    Entry::Instrument { instrument: instrument.clone(), liquidity: *liquidity };
-                match by_source.iter_mut().find(|(source, _)| *source == instrument.provider) {
-                    Some((_, entries)) => entries.push(entry),
-                    None => by_source.push((instrument.provider, vec![entry])),
-                }
+        let mut sources: Vec<(market::ProviderId, Vec<Entry>)> = Vec::new();
+        for c in &self.results.candidates {
+            if !seen.insert(c.instrument.id()) {
+                continue;
             }
-            groups.extend(
-                by_source.into_iter().map(|(source, entries)| (source.name().into(), entries)),
-            );
+            let provider = c.instrument.provider;
+            let item = Entry::Instrument(c.clone());
+            if let Some((_, items)) = sources.iter_mut().find(|(s, _)| *s == provider) {
+                items.push(item)
+            } else {
+                sources.push((provider, vec![item]));
+            }
         }
+        groups.extend(sources.into_iter().map(|(source, items)| (source.name().into(), items)));
         self.groups = groups;
     }
 
-    fn entry(&self, index: IndexPath) -> Option<&Entry> {
-        self.groups.get(index.section)?.1.get(index.row)
+    fn entry(&self, i: IndexPath) -> Option<&Entry> {
+        self.groups.get(i.section)?.1.get(i.row)
+    }
+    fn selected(&self, cx: &gpui_kit::App) -> Option<&Entry> {
+        self.state
+            .read(cx)
+            .selected_index()
+            .and_then(|i| self.entry(i))
+            .or_else(|| self.groups.first()?.1.first())
     }
 
-    fn confirm(&mut self, index: IndexPath, new_window: bool, window: &mut Window) {
-        let Some(entry) = self.entry(index) else { return };
-        let route = entry.route();
-        let _ = if new_window {
-            window::show_new(&self.app, route)
-        } else {
-            window::show(&self.app, route)
-        };
-        window.remove_window();
+    fn confirm(&mut self, entry: &Entry, new: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let result = window::Screen::at(w, cx).show(&self.app, entry.route(), new);
+        self.finish(result, w, cx);
+    }
+    fn finish(&mut self, result: std::io::Result<()>, w: &mut Window, cx: &mut Context<Self>) {
+        match result {
+            Ok(()) => w.remove_window(),
+            Err(e) => {
+                self.message = Some(e.to_string());
+                cx.notify();
+            }
+        }
     }
 
     fn open_in_new_window(
         &mut self,
         _: &actions::OpenInNewWindow,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(index) = self.state.read(cx).selected_index() {
-            self.confirm(index, true, window);
+        if let Some(entry) = self.selected(cx).cloned() {
+            self.confirm(&entry, true, w, cx);
         }
     }
-
     fn add_to_watchlist(
         &mut self,
         _: &actions::AddToWatchlist,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selected =
-            self.state.read(cx).selected_index().and_then(|index| self.entry(index).cloned());
-        let Some(Entry::Instrument { instrument, .. }) = selected else { return };
-        if let Err(error) = api::add_to_watchlist(&self.app, instrument) {
-            log::warn!("cannot add to the watchlist: {error}");
-        }
-        self.regroup();
-        cx.notify();
-    }
-
-    fn line(&self, instrument: &Instrument, liquidity: Option<f64>, yours: bool) -> Line {
-        let name = InstrumentName::of(instrument);
-        let quote = self.app.shared().model().quotes.get(&instrument.id()).copied();
-        let mut source = vec![instrument.provider.name().to_owned()];
-        source.extend(name.venue.clone());
-        source.extend(liquidity.map(|value| {
-            t!("settings.watchlist.liquidity", value = format::compact(value)).to_owned()
-        }));
-        Line {
-            detail: name.detail.trim().trim_start_matches('/').to_owned(),
-            name: name.name,
-            source: source.join(" · "),
-            price: quote
-                .map(|q| format::price(q.last, format::decimals(q.last, instrument.decimals))),
-            change: quote
-                .and_then(|q| format::change_pct(q.last, q.open))
-                .map(|pct| (format::change_signed(pct), format::direction(pct))),
-            listed: !yours && self.listed.contains(&instrument.id()),
+        if let Some(item) = self.selected(cx).and_then(Entry::instrument).cloned() {
+            if self.listed.contains(&item.id()) {
+                return;
+            }
+            self.message = api::add_to_watchlist(&self.app, item).err().map(|e| e.to_string());
+            self.regroup();
+            cx.notify();
         }
     }
 
-    fn item(&self, entry: &Entry, yours: bool, palette: Palette) -> CommandItem {
-        let tone = move |direction: Direction| match direction {
-            Direction::Up => palette.up,
-            Direction::Down => palette.down,
-            Direction::Flat => palette.muted,
-        };
-        match entry {
-            Entry::Holdings => {
-                let portfolio = api::get_portfolio(&self.app);
-                let currency = portfolio.valuation.currency;
-                let total = portfolio.total.map(|total| {
-                    format!("{}{}", currency.symbol(), format::price(total, currency.decimals()))
-                });
-                let change = portfolio.total.zip(portfolio.change).and_then(|(total, change)| {
-                    let pct = format::change_pct(total, total - change)?;
-                    Some((format::change_signed(pct), format::direction(pct)))
-                });
-                CommandItem::new().label(t!("workspace.holdings")).child(move |_, _| {
-                    row(
-                        div()
-                            .size(px(26.))
-                            .flex_shrink_0()
-                            .rounded(px(7.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(palette.glow.alpha(0.14))
-                            .text_color(palette.glow)
-                            .child(Icon::new(IconName::Wallet).size(px(14.)))
-                            .into_any_element(),
-                        t!("workspace.holdings").to_owned(),
-                        String::new(),
-                        t!("workspace.holdingsCaption").to_owned(),
-                        total.clone(),
-                        change.clone().map(|(text, direction)| (text, tone(direction))),
-                        false,
-                        palette,
-                    )
-                })
-            }
-            Entry::Instrument { instrument, liquidity } => {
-                let line = self.line(instrument, *liquidity, yours);
-                let keywords = [instrument.symbol.clone(), instrument.base.clone()];
-                CommandItem::new()
-                    .label(format!("{} {}", line.name, line.detail))
-                    .keywords(keywords)
-                    .child(move |_, _| {
-                        row(
-                            div().w(px(0.)).into_any_element(),
-                            line.name.clone(),
-                            line.detail.clone(),
-                            line.source.clone(),
-                            line.price.clone(),
-                            line.change.clone().map(|(text, direction)| (text, tone(direction))),
-                            line.listed,
-                            palette,
-                        )
-                    })
-            }
+    fn stage(&mut self, _: &actions::Stage, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self.selected(cx).and_then(Entry::instrument).cloned() {
+            let opening = self.basket.0.is_empty();
+            self.message =
+                if self.basket.toggle(&item) { None } else { Some(t!("study.full").to_owned()) };
+            self.state.update(cx, |s, cx| {
+                if opening {
+                    // A preserved index alone does not issue a scroll
+                    // when the results viewport loses a row.
+                    let selected = s.selected_index();
+                    s.set_selected_index(None, w, cx);
+                    s.set_selected_index(selected, w, cx);
+                }
+                s.focus(w, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn compare(&mut self, _: &actions::Compare, w: &mut Window, cx: &mut Context<Self>) {
+        if self.basket.0.len() >= 2 {
+            self.finish(window::Screen::at(w, cx).compare(&self.app, self.basket.0.clone()), w, cx);
         }
     }
 }
 
-/// A two-line row in the sidebar's shape.
-#[allow(clippy::too_many_arguments)]
-fn row(
-    leading: gpui_kit::AnyElement,
+struct Line {
     name: String,
     detail: String,
-    source: String,
+    origin: String,
+    cut: Option<candlewick_prism::Cut>,
     price: Option<String>,
     change: Option<(String, gpui_kit::Hsla)>,
-    listed: bool,
-    palette: Palette,
-) -> gpui_kit::Div {
-    div().w_full().py(px(3.)).flex().items_center().gap_2().child(leading).child(
+    staged: bool,
+    warning: bool,
+}
+
+impl Line {
+    fn render(&self, p: Palette, height: f32) -> impl IntoElement + use<> {
+        let icon = match self.cut {
+            Some(cut) => optics::emblem(cut, p, 26.).into_any_element(),
+            None => div()
+                .size(px(26.))
+                .flex()
+                .justify_center()
+                .items_center()
+                .text_color(p.glow)
+                .child(Icon::new(IconName::Wallet).size(px(18.)))
+                .into_any_element(),
+        };
+        let line = || div().flex().items_baseline().gap(px(6.)).min_w_0();
+        let reading = |value: String, color| {
+            ui::tabular(div().flex_shrink_0().whitespace_nowrap().text_color(color).child(value))
+        };
         div()
-            .flex_1()
-            .min_w_0()
+            .w_full()
+            .h(px(height))
+            .pr(px(5.))
             .flex()
-            .flex_col()
-            .gap(px(1.))
+            .items_center()
+            .gap(px(11.))
+            .child(div().flex_shrink_0().child(icon))
             .child(
                 div()
+                    .min_w_0()
+                    .flex_1()
                     .flex()
-                    .items_baseline()
-                    .gap_2()
+                    .flex_col()
+                    .gap(px(1.))
                     .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(6.))
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
+                        line()
+                            .text_size(px(14.))
                             .child(
-                                div()
-                                    .whitespace_nowrap()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(palette.foreground)
-                                    .child(name),
+                                line()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.foreground)
+                                            .child(self.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(p.muted)
+                                            .text_size(px(12.))
+                                            .child(self.detail.clone()),
+                                    ),
                             )
+                            .children(self.price.clone().map(|value| {
+                                reading(value, if self.warning { p.muted } else { p.foreground })
+                            })),
+                    )
+                    .child(
+                        line()
+                            .text_size(px(11.))
                             .child(
                                 div()
+                                    .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(palette.muted)
-                                    .child(detail),
+                                    .text_color(if self.warning { p.amber } else { p.muted })
+                                    .child(self.origin.clone()),
                             )
-                            .when(listed, |name| {
-                                name.child(
-                                    Tag::secondary().small().child(t!("workspace.watchlist")),
+                            .when(self.staged, |b| {
+                                b.child(
+                                    div()
+                                        .text_color(p.glow)
+                                        .whitespace_nowrap()
+                                        .child(t!("finder.staged")),
                                 )
-                            }),
-                    )
-                    .children(price.map(|price| {
-                        ui::tabular(
-                            div()
-                                .whitespace_nowrap()
-                                .text_size(px(14.))
-                                .text_color(palette.foreground)
-                                .child(price),
-                        )
-                    })),
+                            })
+                            .children(
+                                self.change.clone().map(|(value, color)| reading(value, color)),
+                            ),
+                    ),
             )
-            .child(
+    }
+}
+
+impl SearchWindow {
+    fn item(&self, entry: &Entry, p: Palette, height: f32) -> CommandItem {
+        let (line, keywords) = match entry {
+            Entry::Holdings => {
+                let partial = self.funds.as_ref().is_some_and(|f| f.partial && f.total.is_some());
+                let price = self.funds.as_ref().and_then(|f| {
+                    let unit = f.valuation.currency;
+                    Some(format!("{} {}", unit.code(), format::price(f.total?, unit.decimals())))
+                });
+                let origin = match (partial, price.is_some()) {
+                    _ if self.funds.is_none() => t!("watch.shielded"),
+                    (true, _) => t!("watch.subtotal"),
+                    (_, true) => t!("workspace.holdingsCaption"),
+                    _ => t!("workspace.holdingsEmpty"),
+                };
+                (
+                    Line {
+                        name: t!("workspace.holdings").into(),
+                        detail: String::new(),
+                        origin: origin.into(),
+                        cut: None,
+                        price,
+                        change: None,
+                        staged: false,
+                        warning: partial,
+                    },
+                    Vec::new(),
+                )
+            }
+            Entry::Instrument(c) => {
+                let item = &c.instrument;
+                let name = InstrumentName::of(item);
+                let id = item.id();
+                let quote = {
+                    let m = self.app.shared().model();
+                    m.quotes
+                        .contains_key(&id)
+                        .then(|| Row::read(&m, item, crate::portfolio::now_ms() as u64))
+                };
+                let stale = quote.as_ref().is_some_and(|r| r.stale);
+                let mut origin = vec![item.provider.name().to_owned()];
+                origin.extend(name.venue);
+                if c.manual {
+                    origin.push(t!("finder.manual").into());
+                }
+                if stale {
+                    origin.push(t!("watch.old").into());
+                }
+                if let Some(l) = c.liquidity {
+                    origin.push(
+                        t!("settings.watchlist.liquidity", value = format::compact(l)).to_owned(),
+                    );
+                }
+                let line = Line {
+                    name: name.name,
+                    detail: name.detail.trim().trim_start_matches('/').to_owned(),
+                    origin: origin.join("  ·  "),
+                    cut: Some(quote.as_ref().map_or_else(|| ui::prism::identity(item), |r| r.cut)),
+                    price: quote.as_ref().map(|row| row.price.clone()),
+                    change: quote
+                        .as_ref()
+                        .filter(|r| r.movement(false).is_some())
+                        .map(|r| (r.change(false), r.color(false, p))),
+                    staged: self.basket.index(item).is_some(),
+                    warning: stale || c.manual,
+                };
+                (line, vec![item.symbol.clone(), item.base.clone()])
+            }
+        };
+        CommandItem::new()
+            .label({
+                let mut fields =
+                    vec![line.name.as_str(), line.detail.as_str(), line.origin.as_str()];
+                if let Some(value) = &line.price {
+                    fields.push(value);
+                }
+                if let Some((change, _)) = &line.change {
+                    fields.push(change);
+                }
+                if line.staged {
+                    fields.push(t!("finder.staged"));
+                }
+                fields.retain(|s| !s.is_empty());
+                fields.join("  ")
+            })
+            .keywords(keywords)
+            .child(move |_, _| line.render(p, height))
+    }
+
+    fn choices(
+        &self,
+        p: Palette,
+        narrow: bool,
+        pitch: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let n = self.basket.0.len();
+        let mut row = div()
+            .px(px(if narrow { 7. } else { 13. }))
+            .h(px(pitch))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(p.border)
+            .flex()
+            .items_center()
+            .gap(px(if narrow { 3. } else { 6. }))
+            .text_size(px(if narrow { 11. } else { 12. }));
+        for (i, item) in self.basket.0.iter().cloned().enumerate() {
+            let label = format!("{}   ·   {}", item.pair_label(), item.provider.name());
+            let color = study::color(i, p);
+            row = row.child(
                 div()
+                    .id(("drop-choice", i))
+                    .test_support()
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(format!("{}  {label}", t!("finder.unstage")))
+                    .when(narrow, |s| s.flex_auto())
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .text_size(px(11.))
-                    .text_color(palette.muted)
-                    .child(div().flex_1().min_w_0().truncate().child(source))
-                    .children(change.map(|(text, color)| {
-                        ui::tabular(div().whitespace_nowrap().text_color(color).child(text))
+                    .gap(px(if narrow { 3. } else { 6. }))
+                    .min_w_0()
+                    .rounded(px(7.))
+                    .px(px(if narrow { 5. } else { 9. }))
+                    .h(px(27.))
+                    .bg(color.alpha(0.1))
+                    .hover(move |s| s.bg(color.alpha(0.20)))
+                    .cursor_pointer()
+                    .child(div().size(px(5.)).flex_shrink_0().rounded_full().bg(color))
+                    .child(div().min_w_0().truncate().child(item.short_label()))
+                    .child(div().text_color(p.muted).child("×"))
+                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.basket.toggle(&item);
+                        this.message = None;
+                        this.state.update(cx, |s, cx| s.focus(w, cx));
+                        cx.notify();
                     })),
-            ),
-    )
+            );
+        }
+        let label = if n >= 2 { t!("finder.launch", n = n) } else { t!("finder.pickMore").into() };
+        row.when(!narrow, |b| b.child(div().flex_1())).child(
+            div()
+                .id("launch-comparison")
+                .test_support()
+                .role(gpui_kit::Role::Button)
+                .aria_label(label.clone())
+                .aria_disabled(n < 2)
+                .aria_description(t!("finder.separate"))
+                .aria_keyshortcuts(primary!("shift-enter"))
+                .flex_shrink_0()
+                .flex()
+                .gap(px(11.))
+                .items_center()
+                .h(px(30.))
+                .rounded(px(7.))
+                .px(px(if narrow { 8. } else { 12. }))
+                .whitespace_nowrap()
+                .text_color(p.muted)
+                .when(n >= 2, |b| {
+                    b.bg(p.glow)
+                        .text_color(p.primary_foreground)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.glow.opacity(0.84)))
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.compare(&actions::Compare, w, cx)),
+                        )
+                })
+                .child(label)
+                .when(n >= 2 && !narrow, |b| {
+                    b.child(div().text_size(px(11.)).child(if cfg!(target_os = "macos") {
+                        "⇧⌘↵"
+                    } else {
+                        "Ctrl+Shift+Enter"
+                    }))
+                }),
+        )
+    }
+
+    fn actions(
+        &self,
+        item: &Instrument,
+        p: Palette,
+        docked: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let staged = self.basket.index(item).is_some();
+        let listed = self.listed.contains(&item.id());
+        let can_add = self.listed.len() < MAX_INSTRUMENTS && !listed;
+        let command =
+            |id: &'static str, name: &'static str, shortcut: &'static str, checked: bool| {
+                div()
+                    .id(id)
+                    .test_support()
+                    .role(gpui_kit::Role::Button)
+                    .aria_label(name)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.))
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(9.))
+                    .rounded(px(7.))
+                    .whitespace_nowrap()
+                    .child(div().min_w_0().truncate().child(name))
+                    .when(checked, |s| s.child(Icon::new(IconName::Check).size(px(13.))))
+                    .when(!docked && !checked, |s| {
+                        s.child(div().flex_none().text_size(px(11.)).child(shortcut))
+                    })
+            };
+        div()
+            .when(docked, |s| s.w(px(152.)).px(px(6.)))
+            .when(!docked, |s| s.w_full().px(px(15.)).pb(px(11.)))
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap(px(5.))
+            .child(
+                command(
+                    "stage-item",
+                    if staged { t!("finder.unstage") } else { t!("finder.stage") },
+                    if cfg!(target_os = "macos") { "⌘ J" } else { "Ctrl+J" },
+                    false,
+                )
+                .aria_keyshortcuts(primary!("j"))
+                .aria_description(t!("finder.separate"))
+                .bg(if staged { p.glow.alpha(0.20) } else { p.fill })
+                .text_color(p.glow)
+                .cursor_pointer()
+                .tooltip(|w, cx| Tooltip::new(t!("finder.separate")).build(w, cx))
+                .hover(move |s| s.bg(p.glow.alpha(0.23)))
+                .on_click(cx.listener(|this, _, w, cx| this.stage(&actions::Stage, w, cx))),
+            )
+            .child(
+                command(
+                    "watch-item",
+                    if listed {
+                        t!("workspace.watchlist")
+                    } else if can_add {
+                        t!("workspace.hintAdd")
+                    } else {
+                        t!("finder.full")
+                    },
+                    if !can_add {
+                        ""
+                    } else if cfg!(target_os = "macos") {
+                        "⌥ ↵"
+                    } else {
+                        "Alt+Enter"
+                    },
+                    listed,
+                )
+                .aria_disabled(!can_add)
+                .aria_keyshortcuts("Alt+Enter")
+                .text_color(p.muted)
+                .when(can_add, |b| {
+                    b.bg(p.fill)
+                        .text_color(p.foreground)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.fill_strong))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.add_to_watchlist(&actions::AddToWatchlist, w, cx)
+                        }))
+                }),
+            )
+    }
 }
 
 impl Render for SearchWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::current(&self.app, cx);
-        let weak: WeakEntity<Self> = cx.entity().downgrade();
-        let query_owner = weak.clone();
-        let confirm_owner = weak.clone();
-        let full = self.listed.len() >= MAX_INSTRUMENTS;
-        let searching = !self.query.trim().is_empty();
-        let notes: Vec<String> =
-            self.results.as_ref().map(|results| results.notes.clone()).unwrap_or_default();
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::current(&self.app, cx);
+        let owner = cx.entity().downgrade();
+        let query_owner = owner.clone();
+        let confirm_owner = owner.clone();
+        let pending = self.state.read(cx).is_loading();
         let mut command = Command::new(&self.state)
             .bordered(false)
             .filterable(false)
             .aria_label(t!("workspace.search"))
             .placeholder(t!("workspace.searchPlaceholder"))
-            // `Command` defaults to the nearly opaque `popover` fill, which
-            // would hide the window's translucent glass material.
             .bg(gpui_kit::transparent_black())
             .flex_1()
             .min_h_0()
             .w_full()
             .max_h(px(HEIGHT))
-            .on_query(move |query, window, cx| {
-                let query = query.to_owned();
-                let _ = query_owner.update(cx, |search, cx| search.search(query, window, cx));
+            .on_query(move |query, w, cx| {
+                let _ = query_owner.update(cx, |this, cx| this.search(query.to_owned(), w, cx));
             })
-            .on_confirm(move |index, window, cx| {
-                let _ = confirm_owner.update(cx, |search, _| search.confirm(index, false, window));
+            .on_confirm(move |index, w, cx| {
+                let _ = confirm_owner.update(cx, |this, cx| {
+                    if let Some(entry) = this.entry(index).cloned() {
+                        this.confirm(&entry, false, w, cx);
+                    }
+                });
             })
-            .on_cancel(|window, _| window.remove_window())
+            .on_select(move |_, _, cx| {
+                let _ = owner.update(cx, |_, cx| cx.notify());
+            })
+            .on_cancel(|w, _| w.remove_window())
             .empty(move |_, _, _| {
-                div().py_8().flex().justify_center().text_color(palette.muted).child(if searching {
-                    t!("workspace.noResults")
-                } else {
-                    t!("workspace.searchHint")
-                })
-            })
-            .footer(move |_, _, _| {
-                let hint = |key: &'static str, label: &'static str| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().text_color(palette.foreground).child(key))
-                        .child(label)
-                };
                 div()
+                    .py_8()
                     .flex()
-                    .items_center()
-                    .gap_4()
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .text_size(px(11.))
-                    .text_color(palette.muted)
-                    .child(hint("↵", t!("workspace.hintOpen")))
-                    .child(hint(
-                        if cfg!(target_os = "macos") { "⌘↵" } else { "Ctrl ↵" },
-                        t!("workspace.hintNewWindow"),
-                    ))
-                    .when(!full, |row| {
-                        row.child(hint(
-                            if cfg!(target_os = "macos") { "⌥↵" } else { "Alt ↵" },
-                            t!("workspace.hintAdd"),
-                        ))
-                    })
-                    .children(
-                        notes
-                            .first()
-                            .cloned()
-                            .map(|note| div().flex_1().min_w_0().truncate().child(note)),
-                    )
+                    .justify_center()
+                    .text_color(p.muted)
+                    .child(t!("workspace.noResults"))
             });
-        for (index, (label, entries)) in self.groups.iter().enumerate() {
-            let yours = index == 0 && self.yours;
-            command = command.group(
-                CommandGroup::new()
-                    .label(label.clone())
-                    .items(entries.iter().map(|entry| self.item(entry, yours, palette))),
-            );
+        let sections = !self.query.is_empty() || self.groups.len() > 1;
+        let pitch = pitch(w, sections);
+        // Command supplies 0.375 rem of padding on each side.
+        let height = pitch - 0.75 * f32::from(w.rem_size());
+        for (label, entries) in &self.groups {
+            command = command.group({
+                let group =
+                    CommandGroup::new().items(entries.iter().map(|e| self.item(e, p, height)));
+                if sections { group.label(label.clone()) } else { group }
+            });
         }
+
+        let entry = self.selected(cx).cloned();
+        let instrument = entry.as_ref().and_then(Entry::instrument);
+        let docked = compact(w);
+        let narrow = w.viewport_size().width < px(575.);
+        let actions = instrument.map(|i| self.actions(i, p, docked, cx));
+        let art = self.preview.render(&self.app, self.funds.as_ref(), entry.as_ref(), p, w, cx);
+        let hint = |key: &'static str, text: &'static str| {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .gap(px(6.))
+                .child(div().text_color(p.foreground).child(key))
+                .child(text)
+        };
+        let note = self.message.clone().or_else(|| self.results.notes.first().cloned());
         div()
             .key_context("SearchWindow")
             .on_action(cx.listener(Self::open_in_new_window))
             .on_action(cx.listener(Self::add_to_watchlist))
+            .on_action(cx.listener(Self::stage))
+            .on_action(cx.listener(Self::compare))
             .size_full()
             .flex()
             .flex_col()
-            .pt_1()
             .bg(ui::theme::glass(cx))
-            .text_color(palette.foreground)
-            .child(command)
+            .text_color(p.foreground)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .when(docked, |b| b.flex_col())
+                    .child(
+                        div()
+                            .id("finder-list")
+                            .test_support()
+                            .flex_1()
+                            .relative()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .pt_1()
+                            .child(command)
+                            .when(pending && self.groups.is_empty(), |b| {
+                                b.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(66.))
+                                        .left(px(15.))
+                                        .text_size(px(12.))
+                                        .text_color(p.muted)
+                                        .child(t!("finder.sources")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("finder-preview")
+                            .test_support()
+                            .flex_shrink_0()
+                            .relative()
+                            .overflow_hidden()
+                            .flex()
+                            .when(docked, |b| b.border_t_1().w_full().items_center().h(px(DOCK)))
+                            .when(!docked, |b| b.border_l_1().flex_col().w(px(245.)))
+                            .bg(p.plot.opacity(if p.dark { 0.48 } else { 0.43 }))
+                            .border_color(p.border)
+                            .child(optics::ground(p, (0.48, 0.34)).absolute().inset_0())
+                            .child(art)
+                            .children(actions),
+                    ),
+            )
+            .when(!self.basket.0.is_empty(), |b| b.child(self.choices(p, narrow, pitch, cx)))
+            .child(
+                div()
+                    .h(px(FOOTER))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .flex()
+                    .px_4()
+                    .items_center()
+                    .gap_4()
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .child(hint(
+                        if cfg!(windows) { "Enter" } else { "↵" },
+                        t!("workspace.hintOpen"),
+                    ))
+                    .child(hint(
+                        if cfg!(target_os = "macos") { "⌘ ↵" } else { "Ctrl+Enter" },
+                        t!("workspace.hintNewWindow"),
+                    ))
+                    .child(div().flex_1().min_w_0())
+                    .when_some(note.clone(), |b, text| {
+                        b.child(
+                            div()
+                                .id("source-note")
+                                .min_w_0()
+                                .truncate()
+                                .text_color(p.amber)
+                                .child(text.clone())
+                                .tooltip(move |w, cx| Tooltip::new(text.clone()).build(w, cx)),
+                        )
+                    })
+                    .when(note.is_none() && !narrow, |b| {
+                        b.child(div().min_w_0().truncate().child(if self.basket.0.is_empty() {
+                            t!("workspace.searchHint")
+                        } else {
+                            t!("finder.separate")
+                        }))
+                    }),
+            )
     }
 }

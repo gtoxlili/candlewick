@@ -26,8 +26,8 @@ use tokio::sync::{oneshot, watch};
 
 pub use self::gecko::Access;
 use super::{
-    BoxFuture, Candidate, Candle, ChartMode, ChartSpec, Error, IntervalSpec, LiveEvent, Provider,
-    ProviderId, Search, StatsSpan, Trade,
+    BoxFuture, Candidate, Candle, ChartMode, ChartSpec, Error, IntervalSpec, Provider, ProviderId,
+    Search, StatsSpan, Trade,
 };
 use crate::model::{FeedControl, Instrument, Venue};
 
@@ -194,7 +194,7 @@ impl Provider for DexScreener {
         &self,
         instrument: Instrument,
         stop: oneshot::Receiver<()>,
-        events: tokio::sync::mpsc::UnboundedSender<LiveEvent>,
+        events: crate::market::channel::Sender,
     ) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             let closed = events.clone();

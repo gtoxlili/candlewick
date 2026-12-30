@@ -4,7 +4,7 @@
 
 ## 什么算应用本身
 
-`src`、`Cargo.toml`、`Cargo.lock`、`build.rs`、`Info.plist`、`icons`、`locales`、`assets` 和 `windows`。只改文档不会触发构建。只改工作流会完整构建一遍，但不发布。
+`src`、`Cargo.toml`、`Cargo.lock`、`build.rs`、`Info.plist`、`icons`、`locales` 和 `assets`。`docs/` 或 README 的修改不触发构建。单改工作流、`tests/` 或 `rustfmt.toml` 可以触发 Windows 检查和构建。是否进入发布分支取决于当前版本的标签及其后累计的应用改动。
 
 ## 版本号
 
@@ -30,7 +30,9 @@
 | Windows x64 | `Candlewick_<版本>_x64-setup.exe` | 暂未签名 |
 | 自动更新 | `latest.json`、`Candlewick_<版本>_aarch64.app.tar.gz` | 更新包和 Windows 安装包都用更新密钥签名 |
 
-两个平台都在 GitHub 托管的机器上构建，构建前各跑一遍 clippy（有警告即失败）和单元测试，macOS 上还检查 rustfmt。
+两个平台都在 GitHub 托管的机器上构建。构建前对整个工作区运行 `cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace`，包含独立的绘制 crate。macOS 还检查 `cargo fmt --all --check`、离屏视图和 AppKit 状态项。
+
+本地体验使用 `cargo run --release --locked --features preview`，详见 [README](../README.zh-CN.md)。该构建使用单独的身份和配置，不参与自动更新、登录启动、账户与本机助手接入。发布包使用默认特性，不带 `preview` 或 `test-support`。
 
 全部成功后才创建 Release 和 tag。Release 说明里依次是这次的提交、安装方法和两个安装包的 SHA-256。中途失败不会打 tag，下一次推送会原样重发这个版本，版本号不会跳。
 
@@ -38,7 +40,7 @@
 
 已安装的应用从 `https://github.com/gtoxlili/candlewick/releases/latest/download/latest.json` 读取最新版本。这个文件是每个 Release 的附件，按平台（`macos-aarch64`、`windows-x86_64`）列出更新包的地址、签名和格式（`app` 或 `nsis`）。macOS 的更新包是 `.app.tar.gz`，CI 确认应用已经装订了公证票据之后才打包，并解开检查一遍；Windows 直接用安装包。
 
-`src/update/mod.rs` 只接受更高版本、当前系统与处理器架构对应的包，文件格式也要和该平台一致。清单和安装包都通过 HTTPS 获取。下载时按块验签，通过最终校验后才交给安装器。
+`src/update/mod.rs` 只接受更高版本、当前系统与处理器架构对应的包，文件格式也要和该平台一致。清单和安装包都通过 HTTPS 获取。更新客户端用 [Reqwest 的 no_decompression](https://github.com/seanmonstar/reqwest/releases/tag/v0.13.6) 关闭自动解压，并请求原始内容。按发送的包字节验签，通过最终校验后才交给安装器。
 
 验签公钥是 `src/update/mod.rs` 里的 `PUBLIC_KEY`，私钥和它的密码是 `release` 环境里的 `CARGO_PACKAGER_SIGN_PRIVATE_KEY` 与 `CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD`，打包工具按这两个名字读取。换掉这对密钥，已经安装的版本就再也收不到更新，所以私钥和密码要另外妥善备份。
 

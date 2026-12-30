@@ -139,6 +139,7 @@ impl CoinGeckoSection {
         let remove = edit.clone();
         CredentialField {
             id: "coingecko-key",
+            service: t!("settings.onchain.title").into(),
             label: t!("settings.onchain.field").into(),
             saved: self.view.key.clone().map(Into::into),
             editing: self.editing,

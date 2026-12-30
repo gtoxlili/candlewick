@@ -1,4 +1,14 @@
-//! UTC calendar arithmetic, for the date formats exchange APIs take.
+//! Gregorian date arithmetic and the host system clock.
+
+/// Read time for displayed receipts, chart axes and local calendar labels.
+/// The optional film clock belongs to an isolated visual-test process.
+pub(crate) fn now() -> std::time::Duration {
+    #[cfg(feature = "test-support")]
+    if let Some(at) = crate::test_support::wall_clock() {
+        return at;
+    }
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
+}
 
 /// A wall-clock time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +19,39 @@ pub struct Civil {
     pub hour: u32,
     pub minute: u32,
     pub second: u32,
+}
+
+impl Civil {
+    pub fn same_date(self, other: Self) -> bool {
+        (self.year, self.month, self.day) == (other.year, other.month, other.day)
+    }
+}
+
+/// System time at an instant, with the host's offset at that instant. If
+/// the runtime cannot represent it (e.g. pre-1970 on Windows), preserve
+/// the date in UTC rather than substituting a different instant.
+pub fn local(secs: i64) -> Civil {
+    let mut raw = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: pointers to the platform's time_t and a separate, aligned
+    // tm. Only read it after successful conversion, and never use tm_zone.
+    let tm = unsafe {
+        #[cfg(unix)]
+        let ok = !libc::localtime_r(&secs, raw.as_mut_ptr()).is_null();
+        #[cfg(windows)]
+        let ok = libc::localtime_s(raw.as_mut_ptr(), &secs) == 0;
+        if !ok {
+            return civil(secs);
+        }
+        raw.assume_init()
+    };
+    Civil {
+        year: i64::from(tm.tm_year) + 1900,
+        month: tm.tm_mon as u32 + 1,
+        day: tm.tm_mday as u32,
+        hour: tm.tm_hour as u32,
+        minute: tm.tm_min as u32,
+        second: tm.tm_sec as u32,
+    }
 }
 
 /// UTC wall-clock time at `epoch` (seconds).

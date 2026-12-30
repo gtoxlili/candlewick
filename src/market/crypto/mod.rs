@@ -117,11 +117,53 @@ pub struct Tick<'a> {
     pub last: f64,
     /// The price 24 hours ago.
     pub open: f64,
+    pub range: Option<crate::model::PriceRange>,
+    /// Event time (or ticker close time for REST), not the last trade.
+    pub source_time: Option<f64>,
+}
+
+impl<'a> Tick<'a> {
+    pub(super) fn spot(
+        symbol: Cow<'a, str>,
+        last: &str,
+        open: &str,
+        low: &str,
+        high: &str,
+        time: Option<u64>,
+    ) -> Self {
+        let last = num(last);
+        Self {
+            symbol,
+            last,
+            open: num(open),
+            range: crate::model::PriceRange::new(num(low), last, num(high)),
+            source_time: ticker_time(time),
+        }
+    }
+}
+
+/// The three spot feeds send epoch milliseconds. Discard a placeholder,
+/// seconds from a changed protocol or a value the system clock cannot format.
+pub(super) fn ticker_time(ms: Option<u64>) -> Option<f64> {
+    ms.filter(|v| (946_684_800_000..4_102_444_800_000).contains(v)).map(|v| v as f64)
 }
 
 impl<E: Exchange> Provider for E {
     fn id(&self) -> ProviderId {
         E::ID
+    }
+
+    fn usdt_pair(&self, asset: &str) -> Option<Instrument> {
+        (asset != "USDT" && valid_asset(asset)).then(|| Instrument {
+            provider: E::ID,
+            symbol: E::symbol(asset, "USDT"),
+            base: asset.to_owned(),
+            quote: "USDT".to_owned(),
+            name: None,
+            decimals: None,
+            pinned: false,
+            venue: None,
+        })
     }
 
     fn instrument_meta(&self, instrument: &Instrument) -> super::InstrumentMeta {
@@ -130,16 +172,7 @@ impl<E: Exchange> Provider for E {
             if crate::currency::is_dollar_quote(quote) || matches!(quote, "CNY" | "HKD" | "JPY") {
                 None
             } else {
-                Some(Instrument {
-                    provider: E::ID,
-                    symbol: E::symbol(quote, "USDT"),
-                    base: quote.to_owned(),
-                    quote: "USDT".to_owned(),
-                    name: None,
-                    decimals: None,
-                    pinned: false,
-                    venue: None,
-                })
+                self.usdt_pair(quote)
             };
         super::InstrumentMeta {
             asset_class: super::AssetClass::Crypto,
@@ -257,7 +290,7 @@ impl<E: Exchange> Provider for E {
         &self,
         instrument: Instrument,
         stop: oneshot::Receiver<()>,
-        events: tokio::sync::mpsc::UnboundedSender<LiveEvent>,
+        events: crate::market::channel::Sender,
     ) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             let closed = events.clone();
@@ -296,13 +329,34 @@ pub fn num(text: &str) -> f64 {
 
 /// `["openTime ms", "open", "high", "low", "close", …]`, as Bybit and OKX list
 /// candles.
-pub fn candle(row: &[String]) -> Option<Candle> {
+pub fn candle(row: &[String], quote_index: Option<usize>) -> Option<Candle> {
     let [time, open, high, low, close] = [0, 1, 2, 3, 4].map(|i| row.get(i).map(|f| num(f)));
-    Some(Candle { time: time? / 1000.0, open: open?, high: high?, low: low?, close: close? })
+    let turnover = super::Turnover::spot(
+        row.get(5).map(|s| num(s)),
+        quote_index.and_then(|i| row.get(i)).map(|s| num(s)),
+        None,
+    );
+    Some(Candle {
+        time: time? / 1000.0,
+        open: open?,
+        high: high?,
+        low: low?,
+        close: close?,
+        turnover,
+        origin: Default::default(),
+    })
 }
 
 /// Day statistics from the last price and the one 24 hours before.
-pub fn stats(last: f64, open: f64, high: f64, low: f64, volume: f64, turnover: f64) -> Stats {
+pub fn stats(
+    last: f64,
+    open: f64,
+    high: f64,
+    low: f64,
+    volume: f64,
+    turnover: f64,
+    source_time: Option<f64>,
+) -> Stats {
     let change_pct = crate::portfolio::pct(last, open);
     let change = change_pct.map(|_| last - open);
     Stats {
@@ -311,16 +365,17 @@ pub fn stats(last: f64, open: f64, high: f64, low: f64, volume: f64, turnover: f
         low: Some(low),
         volume: Some(volume),
         turnover: Some(turnover),
-        source_time: None,
+        source_time,
         change,
         change_pct,
+        intraday: false,
         onchain: None,
     }
 }
 
 /// The book grouped by `steps`, for the chart.
 pub fn book_event(ladder: &Ladder, steps: &[Units]) -> LiveEvent {
-    LiveEvent::Book { books: ladder.books(steps) }
+    LiveEvent::Book { books: ladder.books(steps).into() }
 }
 
 /// The steps the chart groups `instrument`'s book by.

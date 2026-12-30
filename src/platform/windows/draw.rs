@@ -60,7 +60,7 @@ type FormatKey = (u32, i32, Locale);
 
 /// Sizes in device-independent pixels (1/96 inch). Two rows at the taskbar
 /// clock's size and line pitch; the symbol and one-line text a step larger.
-const PADDING: f32 = 8.0;
+pub(super) const PADDING: f32 = 8.0;
 const ROW_SIZE: f32 = 12.0;
 const ROW_PITCH: f32 = 16.0;
 const LINE_SIZE: f32 = 14.0;
@@ -185,6 +185,12 @@ impl Painter {
         // What goes where: (text, x, baseline, color).
         let mut runs: Vec<(Text, f32, f32, Rgba)> = Vec::new();
         let mut x = PADDING * scale;
+        if let Some(wicks) = &ticker.wicks {
+            x += wicks.width() * scale;
+            if !ticker.price.is_empty() {
+                x += ICON_GAP * scale;
+            }
+        }
         let icon_size = (ICON_SIZE * scale).round();
         let icon_rect = ticker.glyph().map(|glyph| {
             let top = ((height - icon_size) / 2.).round();
@@ -224,7 +230,7 @@ impl Painter {
                 }
             }
             x = right;
-        } else {
+        } else if !ticker.price.is_empty() {
             let price = self.text(&ticker.price, head_size, DWRITE_FONT_WEIGHT_REGULAR)?;
             let width = price.width;
             runs.push((price, x, head_baseline, palette.text));
@@ -270,6 +276,11 @@ impl Painter {
             let icon = icon_rect
                 .map(|(glyph, _)| self.icon(glyph, icon_size as u32, palette.text))
                 .transpose()?;
+            let strip_brush = ticker
+                .wicks
+                .as_ref()
+                .map(|_| self.target.CreateSolidColorBrush(&color(palette.text), None))
+                .transpose()?;
             self.target.BeginDraw();
             // Nearly transparent, not transparent: a layered window takes
             // clicks only where its alpha isn't zero.
@@ -289,6 +300,21 @@ impl Painter {
                     radiusY: radius,
                 };
                 self.target.FillRoundedRectangle(&rounded, brush);
+            }
+            if let (Some(wicks), Some(brush)) = (&ticker.wicks, strip_brush) {
+                let top = ((height - bar::wicks::HEIGHT * scale) * 0.5).round();
+                wicks.paint(|s| {
+                    let ink = bar::hue(s.direction, frame.scheme)
+                        .map_or(palette.text, |hue| palette.text.mix(palette.hue(hue), 0.76));
+                    brush.SetColor(&color(ink.alpha(ink.a * s.opacity)));
+                    let rect = D2D_RECT_F {
+                        left: ((PADDING + s.x) * scale).round(),
+                        top: top + (s.y * scale).round(),
+                        right: ((PADDING + s.x + s.w) * scale).round(),
+                        bottom: top + ((s.y + s.h) * scale).round(),
+                    };
+                    self.target.FillRectangle(&rect, &brush);
+                });
             }
             if let (Some(icon), Some((_, rect))) = (icon, icon_rect) {
                 self.target.DrawBitmap(
@@ -402,7 +428,7 @@ fn font(dwrite: &IDWriteFactory) -> Result<(HSTRING, f32)> {
     unsafe {
         dwrite.GetSystemFontCollection(&mut collection, false)?;
         let collection = collection.ok_or_else(|| Error::from(E_FAIL))?;
-        for name in ["Segoe UI Variable Text", "Segoe UI"] {
+        for name in crate::ui::theme::WINDOWS_FONTS {
             let name = HSTRING::from(name);
             let (mut index, mut exists) = (0u32, BOOL(0));
             collection.FindFamilyName(&name, &mut index, &mut exists)?;
@@ -431,6 +457,8 @@ fn color(rgba: Rgba) -> D2D1_COLOR_F {
 pub struct Surface {
     pub dc: HDC,
     bitmap: HBITMAP,
+    #[cfg(all(test, feature = "test-support"))]
+    pixels: *mut u8,
     previous: HGDIOBJ,
     pub width: i32,
     pub height: i32,
@@ -444,7 +472,7 @@ impl Surface {
             if dc.is_invalid() {
                 return Err(Error::from_thread());
             }
-            let (bitmap, _) = match dib(width, height, dc) {
+            let (bitmap, _pixels) = match dib(width, height, dc) {
                 Ok(dib) => dib,
                 Err(e) => {
                     let _ = DeleteDC(dc);
@@ -452,7 +480,15 @@ impl Surface {
                 }
             };
             let previous = SelectObject(dc, bitmap.into());
-            Ok(Self { dc, bitmap, previous, width, height })
+            Ok(Self {
+                dc,
+                bitmap,
+                previous,
+                width,
+                height,
+                #[cfg(all(test, feature = "test-support"))]
+                pixels: _pixels,
+            })
         }
     }
 }
@@ -538,3 +574,5 @@ pub fn icon(glyph: &Bitmap) -> Result<HICON> {
 pub fn menu_bitmap(glyph: &Bitmap) -> Result<HBITMAP> {
     bitmap_from(&glyph.premultiplied_bgra(), glyph.size)
 }
+#[cfg(all(test, feature = "test-support"))]
+mod tests;

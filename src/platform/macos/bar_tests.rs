@@ -26,10 +26,13 @@ pub(crate) fn verify_closed_menu_refresh(app: &App) {
             (0..menu.numberOfItems())
                 .any(|i| menu.itemAtIndex(i).unwrap().title().to_string() == t!("tray.checkUpdate"))
         );
-        let item = ui.as_ref().unwrap().status_item.as_ref().unwrap();
+        let item = &ui.as_ref().unwrap().status_item;
         assert!(item.menu(mtm).is_none(), "exercise the closed dropdown");
         item.button(mtm).unwrap()
     });
+    // Fixtures that deliver real-time ticks have a live connection.
+    shared.model().feeds.entry(crate::market::ProviderId::Binance).or_default().status =
+        crate::model::Status::Live;
     let mut previous_width = None;
     for (price, expected) in [(84_001.0, "BTC 84,001"), (84_002.0, "BTC 84,002")] {
         shared.model().quotes.insert(
@@ -80,6 +83,7 @@ pub(crate) fn verify_closed_menu_refresh(app: &App) {
     assert_eq!(button.title().to_string(), "ETH 3,001");
     assert!(button.image().unwrap().isTemplate());
 
+    verify_candles(app, &button);
     shared.model().settings.watchlist.clear();
     bar::request_render(app);
     assert!(button.title().is_empty());
@@ -87,7 +91,7 @@ pub(crate) fn verify_closed_menu_refresh(app: &App) {
     assert!(icon.isTemplate(), "the status icon follows the system appearance");
     UI.with_borrow(|ui| {
         let ui = ui.as_ref().unwrap();
-        assert!(ui.status_item.as_ref().unwrap().menu(mtm).is_none());
+        assert!(ui.status_item.menu(mtm).is_none());
         assert_eq!(
             ui.menu.as_ref().unwrap().itemAtIndex(0).unwrap().title().to_string(),
             t!("tray.emptyWatchlist")
@@ -110,8 +114,7 @@ fn verify_holdings_menu(app: &App) {
 
     let mtm = MainThreadMarker::new().unwrap();
     let shared = app.shared();
-    let button = UI
-        .with_borrow(|ui| ui.as_ref().unwrap().status_item.as_ref().unwrap().button(mtm).unwrap());
+    let button = UI.with_borrow(|ui| ui.as_ref().unwrap().status_item.button(mtm).unwrap());
     let holdings = |btc: f64| {
         let prices: HashMap<String, Price> =
             [("BTC".to_owned(), Price { last: btc, open: 80_000.0 })].into();
@@ -207,6 +210,18 @@ fn verify_holdings_menu(app: &App) {
     assert_eq!(button.image().unwrap().size().width, width);
 
     verify_indicator_images(app);
+    shared.model().settings.cover_balances = true;
+    bar::request_render(app);
+    assert_eq!(button.title().to_string(), "••••");
+    assert!(!button.accessibilityLabel().unwrap().to_string().contains("85,500"));
+    UI.with_borrow(|ui| {
+        let ui = ui.as_ref().unwrap();
+        assert!(!titles(ui.menu.as_ref().unwrap())[0].contains("85,500"));
+        let rows = titles(ui.submenu.as_ref().unwrap());
+        assert!(!rows.iter().any(|r| r.contains("BTC") || r.contains("USDT")));
+    });
+    shared.model().settings.cover_balances = false;
+    bar::request_render(app);
 
     // The same subtotal is still readable in compact mode. Its status stays
     // in the menu and in the button's accessible label.
@@ -262,53 +277,154 @@ fn verify_holdings_menu(app: &App) {
 /// image doesn't run it, and wouldn't catch a missing dark-mode glyph.
 fn verify_indicator_images(app: &App) {
     use crate::bar::Glyph;
-    use objc2_app_kit::{
-        NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBitmapImageFileType,
-        NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext,
-    };
-    use objc2_foundation::{NSPoint, NSRect};
-
-    let dir = std::env::var_os("CANDLEWICK_RENDER_DIR").map(std::path::PathBuf::from);
     let mut sample = bar::view(app).ticker.unwrap();
-    sample.price = "¥128,640".into();
+    sample.price = "CN¥128,640".into();
     sample.change = Some(("−1.83%".into(), crate::format::Direction::Down));
-    // SAFETY: immutable system appearance names.
-    let themes = unsafe { [("light", NSAppearanceNameAqua), ("dark", NSAppearanceNameDarkAqua)] };
-    for (theme, name) in themes {
-        let appearance = NSAppearance::appearanceNamed(name).unwrap();
+    for (theme, appearance) in appearances() {
         let mut images = std::collections::HashSet::new();
         for glyph in Glyph::ALL {
             sample.indicator.glyph = glyph;
             let image = ticker::image(&sample, ColorScheme::GreenUp);
-            let size = image.size();
-            // SAFETY: null planes ask AppKit to allocate a 2x RGBA bitmap.
-            let rep = unsafe {
-                NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
-                    NSBitmapImageRep::alloc(), std::ptr::null_mut(), (2. * size.width) as isize,
-                    (2. * size.height) as isize, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
-                ).unwrap()
-            };
-            rep.setSize(size);
-            let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep).unwrap();
-            NSGraphicsContext::saveGraphicsState_class();
-            NSGraphicsContext::setCurrentContext(Some(&context));
-            appearance.performAsCurrentDrawingAppearance(&block2::StackBlock::new(|| {
-                image.drawInRect(NSRect::new(NSPoint::new(0., 0.), size));
-            }));
-            NSGraphicsContext::restoreGraphicsState_class();
-            // SAFETY: the properties dictionary is empty.
-            let png = unsafe {
-                rep.representationUsingType_properties(
-                    NSBitmapImageFileType::PNG,
-                    &NSDictionary::new(),
-                )
-                .unwrap()
-            }
-            .to_vec();
-            if let Some(dir) = &dir {
-                std::fs::write(dir.join(format!("tray-{glyph:?}-{theme}.png")), &png).unwrap();
-            }
+            let png = render(&image, &appearance, 2, &format!("{glyph:?}-{theme}"));
             assert!(images.insert(png), "{theme}: {glyph:?} should have its own silhouette");
         }
     }
+}
+
+fn appearances() -> [(&'static str, Retained<objc2_app_kit::NSAppearance>); 2] {
+    use objc2_app_kit::{NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua};
+    // SAFETY: immutable system appearance names.
+    let themes = unsafe { [("light", NSAppearanceNameAqua), ("dark", NSAppearanceNameDarkAqua)] };
+    themes.map(|(name, key)| (name, NSAppearance::appearanceNamed(key).unwrap()))
+}
+
+fn render(
+    image: &objc2_app_kit::NSImage,
+    appearance: &objc2_app_kit::NSAppearance,
+    scale: usize,
+    name: &str,
+) -> Vec<u8> {
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSGraphicsContext,
+    };
+    use objc2_foundation::{NSPoint, NSRect};
+    let size = image.size();
+    // SAFETY: null planes ask AppKit to allocate an RGBA bitmap.
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), std::ptr::null_mut(), (scale as f64 * size.width) as isize,
+            (scale as f64 * size.height) as isize, 8, 4, true, false, NSDeviceRGBColorSpace, 0, 0,
+        ).unwrap()
+    };
+    rep.setSize(size);
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep).unwrap();
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    appearance.performAsCurrentDrawingAppearance(&block2::StackBlock::new(|| {
+        image.drawInRect(NSRect::new(NSPoint::new(0., 0.), size));
+    }));
+    NSGraphicsContext::restoreGraphicsState_class();
+    // SAFETY: the properties dictionary is empty.
+    let png = unsafe {
+        rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+            .unwrap()
+    }
+    .to_vec();
+    if let Some(dir) = std::env::var_os("CANDLEWICK_RENDER_DIR").map(std::path::PathBuf::from) {
+        std::fs::write(dir.join(format!("tray-{name}.png")), &png).unwrap();
+    }
+    png
+}
+
+fn verify_candles(app: &App, button: &NSStatusBarButton) {
+    use crate::model::{Quote, WatchScale};
+    let previous = app.shared().model().settings.clone();
+    for count in [7, 30] {
+        let ids = {
+            let mut m = app.shared().model();
+            for i in m.settings.watchlist.len()..count {
+                let mut item = m.settings.watchlist[0].clone();
+                item.symbol = format!("C{i}USDT");
+                item.base = format!("C{i}");
+                m.settings.watchlist.push(item);
+            }
+            m.settings.watch_scale = Some(WatchScale::One);
+            m.settings.color_scheme = ColorScheme::GreenUp;
+            m.settings.show_change = true;
+            app.shared().publish_instruments(&mut m);
+            let ids = m.settings.watchlist.iter().map(Instrument::id).collect::<Vec<_>>();
+            for id in &ids {
+                m.quotes.insert(id.clone(), Quote { last: 100., open: 102., ..Default::default() });
+            }
+            let at = count * 1_000;
+            m.mark_look(at as u64);
+            for (i, id) in ids.iter().enumerate() {
+                if i == 5 {
+                    continue;
+                }
+                if i == 6 {
+                    m.quotes.remove(id);
+                    continue;
+                }
+                let d = i as f64 * 1.8;
+                let close = if i == 3 { 100. } else { 100. + d.cos() * 0.72 };
+                let low = if i == 3 { 98. } else { close - 0.38 };
+                for (j, price) in [low, close + 0.26, close].into_iter().enumerate() {
+                    let mut q = m.quotes[id];
+                    q.last = price;
+                    q.time.received = (at + 1 + j) as f64;
+                    m.tape.record(id, q);
+                    m.quotes.insert(id.clone(), q);
+                }
+            }
+            ids
+        };
+        bar::request_render(app);
+        assert!(button.toolTip().unwrap().to_string().contains("−2.00%"));
+        for (tag, stacked, pin) in
+            [("double", true, true), ("lead", false, true), ("solo", false, false)]
+        {
+            {
+                let mut m = app.shared().model();
+                m.settings.show_change = stacked;
+                m.settings.watchlist[1].pinned = pin;
+            }
+            bar::request_render(app);
+            let image = button.image().unwrap();
+            assert!(!image.isTemplate());
+            button.layoutSubtreeIfNeeded();
+            let rect = button.cell().unwrap().imageRectForBounds(button.bounds());
+            let width =
+                f64::from(bar::preview(&app.shared().model()).unwrap().wicks.unwrap().width());
+            let point = |x| rect.origin.x + x * rect.size.width / image.size().width;
+            assert!(rect.size.width > 0., "{tag} {count} {rect:?}");
+            assert!(watch_at(button, point(-0.5)).is_none());
+            for (i, id) in ids.iter().enumerate() {
+                let at = point((i as f64 + 0.5) * width / count as f64);
+                assert_eq!(watch_at(button, at).as_ref(), Some(id));
+            }
+            assert!(watch_at(button, point(width + 0.5)).is_none());
+            let mut variants = std::collections::HashSet::new();
+            for (theme, appearance) in appearances() {
+                for scale in 1..=2 {
+                    let frame = render(
+                        &image,
+                        &appearance,
+                        scale,
+                        &format!("candles-{count}-{tag}-{theme}-{scale}"),
+                    );
+                    assert!(variants.insert(frame), "{tag} {count} {theme} {scale}");
+                }
+            }
+            if !stacked {
+                app.shared().model().settings.color_scheme = ColorScheme::RedUp;
+                bar::request_render(app);
+                let recolored = button.image().unwrap();
+                assert_ne!(Retained::as_ptr(&image), Retained::as_ptr(&recolored));
+                app.shared().model().settings.color_scheme = ColorScheme::GreenUp;
+                bar::request_render(app);
+            }
+        }
+    }
+    app.shared().model().settings = previous;
 }

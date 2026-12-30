@@ -12,7 +12,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::{
     sync::oneshot,
     time::{Instant, MissedTickBehavior, interval, sleep},
@@ -33,7 +32,7 @@ const REMEMBERED: usize = 1200;
 pub(super) async fn run(
     instrument: Instrument,
     mut stop: oneshot::Receiver<()>,
-    events: UnboundedSender<LiveEvent>,
+    events: crate::market::channel::Sender,
 ) {
     let Some((chain, address)) = parse(&instrument.symbol) else {
         send(&events, LiveEvent::State { state: FeedState::Offline });
@@ -101,7 +100,7 @@ pub(super) async fn run(
                         } else {
                             pace.trades
                         };
-                        if !fresh.is_empty() && !send(&events, LiveEvent::Trades { trades: fresh }) {
+                        if !fresh.is_empty() && !send(&events, LiveEvent::Trades { trades: fresh.into() }) {
                             return;
                         }
                         feed.range.expire(now);
@@ -165,7 +164,7 @@ impl Feed {
         Some(stats)
     }
 
-    fn send_stats(&self, events: &UnboundedSender<LiveEvent>) -> bool {
+    fn send_stats(&self, events: &crate::market::channel::Sender) -> bool {
         self.stats().is_none_or(|stats| send(events, LiveEvent::Stats { stats }))
     }
 
@@ -239,7 +238,7 @@ fn now_secs() -> f64 {
 }
 
 /// False once the window is gone.
-fn send(events: &UnboundedSender<LiveEvent>, event: LiveEvent) -> bool {
+fn send(events: &crate::market::channel::Sender, event: LiveEvent) -> bool {
     events.send(event).is_ok()
 }
 
@@ -256,6 +255,8 @@ mod tests {
             high,
             low,
             close: 0.0,
+            turnover: Default::default(),
+            origin: Default::default(),
         };
         let mut range = Range::default();
         // The oldest hour began 25 hours ago but ran into the window; the one before didn't.
@@ -271,8 +272,14 @@ mod tests {
 
     #[test]
     fn each_trade_is_sent_once() {
-        let trade =
-            |id| Trade { id, price: 1.0, qty: 1.0, time: 0.0, sell: false, extended: false };
+        let trade = |id| Trade {
+            id,
+            price: 1.0,
+            qty: 1.0,
+            time: 0.0,
+            direction: crate::market::TradeDirection::from_sell(false),
+            extended: false,
+        };
         let mut feed = Feed::default();
         assert_eq!(feed.fresh(vec![trade(1), trade(2)]).len(), 2);
         assert_eq!(feed.fresh(vec![trade(2), trade(3)]).len(), 1);

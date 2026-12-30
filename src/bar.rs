@@ -6,6 +6,8 @@
 //! into one pass on the thread that owns the bar.
 
 mod indicator;
+pub(crate) mod wicks;
+use wicks::Wicks;
 
 pub use indicator::{Glyph, Indicator};
 
@@ -18,7 +20,7 @@ use crate::{
     i18n::{self, Locale},
     model::{ColorScheme, Instrument, Model, Session},
     platform,
-    portfolio::{Portfolio, Totals},
+    portfolio::Portfolio,
     update, window,
 };
 
@@ -181,6 +183,7 @@ pub struct Ticker {
     /// The change; set once there is a quote, if the change is shown.
     pub change: Option<(String, Direction)>,
     pub two_rows: bool,
+    pub wicks: Option<Wicks>,
 }
 
 impl Ticker {
@@ -193,7 +196,11 @@ impl Ticker {
     }
 
     pub fn spoken(&self) -> String {
-        let mut text = format!("{} {}", self.name, self.price);
+        let mut text = if self.price.is_empty() {
+            String::new()
+        } else {
+            format!("{} {}", self.name, self.price)
+        };
         if let Some((change, _)) = &self.change {
             text.push(' ');
             text.push_str(change);
@@ -201,6 +208,12 @@ impl Ticker {
         if let Some(note) = &self.indicator.note {
             text.push_str(" · ");
             text.push_str(note);
+        }
+        if let Some(wicks) = &self.wicks {
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            text.push_str(&wicks.spoken);
         }
         text
     }
@@ -232,6 +245,8 @@ pub fn hue(direction: Direction, scheme: ColorScheme) -> Option<Hue> {
 pub enum Action {
     /// The chart of the instrument with this id.
     Chart(String),
+    Market,
+    Alerts,
     Holdings,
     /// Find any instrument, in or out of the watchlist.
     Search,
@@ -246,6 +261,8 @@ pub fn perform(app: &App, action: Action) {
     let result = match action {
         Action::Chart(id) => window::show_instrument(app, &id),
         Action::Holdings => window::show(app, window::Route::Portfolio),
+        Action::Market => window::show(app, window::Route::Market),
+        Action::Alerts => window::show(app, window::Route::Alerts),
         Action::Search => window::search(app),
         Action::Settings => window::open_settings(app),
         Action::CheckUpdate => window::open_settings(app).map(|()| update::check_now(app)),
@@ -294,15 +311,15 @@ pub fn view(app: &App) -> View {
     shared.render_pending.store(false, Ordering::Release);
     let update = update::ready(app);
     let model = shared.model();
-    let portfolio = model.has_holdings().then(|| {
-        let portfolio = model.portfolio();
-        let indicator = Indicator::portfolio(&model, &portfolio);
-        (portfolio, indicator)
-    });
+    let portfolio = public_portfolio(&model);
     let (rows, caption) = rows(&model);
     View {
         watchlist: model.settings.watchlist.clone(),
-        holdings: portfolio.as_ref().map(|(p, indicator)| holdings(p, indicator)),
+        holdings: if model.settings.cover_balances && model.has_holdings() {
+            Some(covered_holdings())
+        } else {
+            portfolio.as_ref().map(|(p, indicator)| holdings(p, indicator))
+        },
         rows,
         ticker: ticker(&model, portfolio.as_ref()),
         caption,
@@ -312,14 +329,72 @@ pub fn view(app: &App) -> View {
     }
 }
 
-/// Show the portfolio when selected and available, else the pinned entry.
+// Apply cover before assembling a menu, tooltip or VoiceOver string.
+// This path doesn't even need to aggregate before drawing a covered bar.
+fn public_portfolio(model: &Model) -> Option<(Portfolio, Indicator)> {
+    (!model.settings.cover_balances && model.has_holdings()).then(|| {
+        let funds = model.portfolio();
+        let indicator = Indicator::portfolio(model, &funds);
+        (funds, indicator)
+    })
+}
+
+fn covered_holdings() -> Holdings {
+    Holdings {
+        total: Row {
+            glyph: Some(Glyph::Portfolio),
+            ..Row::new(t!("workspace.holdings"), "", "••••".into())
+        },
+        day: None,
+        accounts: Vec::new(),
+        assets: Vec::new(),
+        positions: Vec::new(),
+        caption: t!("watch.shielded").to_owned(),
+    }
+}
+
+pub fn preview(model: &Model) -> Option<Ticker> {
+    let portfolio = if model.settings.holdings_in_bar { public_portfolio(model) } else { None };
+    ticker(model, portfolio.as_ref())
+}
+
 fn ticker(model: &Model, portfolio: Option<&(Portfolio, Indicator)>) -> Option<Ticker> {
+    let wicks = Wicks::read(model);
+    if let Some(mut ticker) = numbers(model, portfolio) {
+        ticker.wicks = wicks;
+        return Some(ticker);
+    }
+    Some(Ticker {
+        wicks: Some(wicks?),
+        indicator: Indicator { glyph: Glyph::Quote, note: None },
+        name: String::new(),
+        portfolio: false,
+        show_symbol: false,
+        price: String::new(),
+        change: None,
+        two_rows: false,
+    })
+}
+
+/// Show the portfolio when selected and available, else the pinned entry.
+fn numbers(model: &Model, portfolio: Option<&(Portfolio, Indicator)>) -> Option<Ticker> {
     let settings = &model.settings;
+    if settings.holdings_in_bar && settings.cover_balances && model.has_holdings() {
+        return Some(Ticker {
+            wicks: None,
+            name: t!("watch.shielded").to_owned(),
+            indicator: Indicator { glyph: Glyph::Portfolio, note: None },
+            show_symbol: settings.show_symbol,
+            portfolio: true,
+            price: "••••".into(),
+            change: None,
+            two_rows: false,
+        });
+    }
     if let Some((portfolio, indicator)) = portfolio.filter(|_| settings.holdings_in_bar) {
         let valuation = &portfolio.valuation;
-        let totals =
-            portfolio.total.zip(portfolio.change).map(|(total, change)| Totals { total, change });
         return Some(Ticker {
+            wicks: None,
             name: t!("common.holdings.total").into(),
             portfolio: true,
             indicator: indicator.clone(),
@@ -340,9 +415,10 @@ fn ticker(model: &Model, portfolio: Option<&(Portfolio, Indicator)>) -> Option<T
                     )
                 },
             ),
-            change: totals
+            change: portfolio
+                .movement()
+                .pct
                 .filter(|_| settings.show_change)
-                .and_then(Totals::change_pct)
                 .map(|pct| (format::change_signed(pct), format::direction(pct))),
             two_rows: settings.show_change,
         });
@@ -350,9 +426,10 @@ fn ticker(model: &Model, portfolio: Option<&(Portfolio, Indicator)>) -> Option<T
     let pinned = settings.pinned()?;
     let quote = model.quotes.get(&pinned.id());
     Some(Ticker {
+        wicks: None,
         name: pinned.short_label(),
         portfolio: false,
-        indicator: Indicator::quote(model, pinned.provider, quote.is_some()),
+        indicator: Indicator::quote(model, pinned, quote.is_some()),
         show_symbol: settings.show_symbol,
         price: quote.map_or_else(
             || "—".to_owned(),
@@ -381,28 +458,32 @@ fn signed(amount: f64, decimals: usize) -> (String, Direction) {
 
 fn holdings(portfolio: &Portfolio, indicator: &Indicator) -> Holdings {
     let decimals = portfolio.valuation.currency.decimals();
-    let totals =
-        portfolio.total.zip(portfolio.change).map(|(total, change)| Totals { total, change });
+    let movement = portfolio.movement();
     let mut total = Row::new(
-        t!("common.holdings.total"),
+        if portfolio.partial && portfolio.total.is_some() {
+            t!("watch.subtotal")
+        } else {
+            t!("common.holdings.total")
+        },
         format!(" {}", portfolio.valuation.currency.code()),
         portfolio.total.map_or_else(|| "—".to_owned(), |total| format::price(total, decimals)),
     )
-    .with_change(totals.and_then(Totals::change_pct));
+    .with_change(movement.pct);
     total.glyph = Some(indicator.glyph);
-    let day = portfolio.change.map(|change| Row {
+    let day = movement.known.map(|change| Row {
         value: signed(change, decimals),
-        ..Row::new(t!("common.holdings.dayPnl"), "", String::new())
+        ..Row::new(
+            if movement.complete { t!("common.holdings.dayPnl") } else { t!("capital.knownMove") },
+            "",
+            String::new(),
+        )
     });
     let accounts = if portfolio.accounts.len() > 1 {
         portfolio
             .accounts
             .iter()
             .map(|account| {
-                let pct = account
-                    .total
-                    .zip(account.change)
-                    .and_then(|(total, change)| crate::portfolio::pct(total, total - change));
+                let pct = account.movement().pct;
                 Row::new(
                     account.exchange.name(),
                     "",
@@ -478,7 +559,7 @@ pub(crate) fn caption(model: &Model) -> String {
         .symbols()
         .into_keys()
         .map(|provider| {
-            let status = model.feeds.get(&provider).map(|feed| feed.status).unwrap_or_default();
+            let status = model.feeds.get(&provider).map(|feed| feed.summary()).unwrap_or_default();
             status.caption(provider.name())
         })
         .find(|caption| !caption.is_empty())
@@ -495,7 +576,7 @@ fn rows(model: &Model) -> (Vec<Row>, String) {
         .iter()
         .map(|instrument| {
             let quote = model.quotes.get(&instrument.id());
-            let indicator = Indicator::quote(model, instrument.provider, quote.is_some());
+            let indicator = Indicator::quote(model, instrument, quote.is_some());
             let glyph = (instrument.pinned || indicator.note.is_some()).then_some(indicator.glyph);
             if let Some(note) = indicator.note
                 && (instrument.pinned || caption.is_none())
@@ -511,7 +592,7 @@ fn rows(model: &Model) -> (Vec<Row>, String) {
                     detail,
                     quote.map_or_else(
                         || "—".to_owned(),
-                        |q| format::price(q.last, format::decimals(q.last, instrument.decimals)),
+                        |q| format::quote(q.last, instrument.decimals),
                     ),
                 )
             }
@@ -545,6 +626,41 @@ mod tests {
             assert!(ticker.spoken().contains(note));
         }
         ticker
+    }
+
+    #[test]
+    fn covered_bar_never_formats_the_balance_or_enumerates_the_assets() {
+        let settings = Settings {
+            holdings_in_bar: true,
+            cover_balances: true,
+            show_change: true,
+            ..Default::default()
+        };
+        let (shared, _) =
+            Shared::new(settings, Default::default(), Default::default(), Default::default());
+        let mut m = shared.model();
+        let exchange = ProviderId::Binance;
+        let mut account = Account::new(exchange);
+        account.holdings = Some(portfolio::value(
+            exchange,
+            &[Balance::new(Wallet::Spot, "USDT", 1234567.)],
+            &[],
+            &Default::default(),
+        ));
+        m.accounts.insert(exchange, account);
+        assert!(public_portfolio(&m).is_none());
+        let ticker = preview(&m).unwrap();
+        assert!(ticker.change.is_none());
+        assert!(!ticker.spoken().contains(|c: char| c.is_ascii_digit()));
+        let protected = covered_holdings();
+        assert!(
+            protected.assets.is_empty()
+                && protected.positions.is_empty()
+                && protected.accounts.is_empty()
+                && protected.day.is_none()
+        );
+        m.settings.cover_balances = false;
+        assert_eq!(preview(&m).unwrap().price, "$1,234,567");
     }
 
     #[test]
@@ -635,6 +751,11 @@ mod tests {
         model.feeds.get_mut(&provider).unwrap().status = Status::Paused;
         check(&model, Glyph::Paused);
         model.feeds.insert(provider, Feed { status: Status::Live, ..Default::default() });
+        check(&model, Glyph::Quote);
+        let resumed = std::time::Instant::now();
+        model.feeds.get_mut(&provider).unwrap().live_since = Some(resumed);
+        check(&model, Glyph::Delayed);
+        model.quotes.get_mut("binance:BTCUSDT").unwrap().time.recorded_at = Some(resumed);
         check(&model, Glyph::Quote);
     }
 

@@ -6,19 +6,21 @@
 
 use crate::app::App;
 
-use std::{cell::RefCell, error::Error, io::Cursor, sync::Arc};
+use std::{cell::RefCell, error::Error, sync::Arc};
 
-use objc2::{AnyThread, MainThreadMarker, rc::Retained};
+use muda::{ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use objc2::{
+    AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
+};
 use objc2_app_kit::{
     NSAccessibility, NSApplication, NSApplicationActivationPolicy,
-    NSAttributedStringNSStringDrawing, NSColor, NSFont, NSFontAttributeName, NSFontWeightRegular,
-    NSForegroundColorAttributeName, NSMenu, NSMenuItem, NSMutableParagraphStyle,
-    NSParagraphStyleAttributeName, NSStatusItem, NSTextAlignment, NSTextTab,
+    NSAttributedStringNSStringDrawing, NSColor, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSFont, NSFontAttributeName, NSFontWeightRegular, NSForegroundColorAttributeName, NSMenu,
+    NSMenuItem, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStatusBar,
+    NSStatusBarButton, NSStatusItem, NSTextAlignment, NSTextTab, NSVariableStatusItemLength,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSMutableAttributedString, NSRange, NSString};
-use tray_icon::{
-    Icon, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{ContextMenu, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
+use objc2_foundation::{
+    NSArray, NSDictionary, NSMutableAttributedString, NSObject, NSRange, NSString, ns_string,
 };
 
 use super::ticker;
@@ -33,6 +35,8 @@ const ID_HOLDINGS: &str = "holdings";
 const ID_HOLDINGS_ROW: &str = "holdings-row";
 const ID_SETTINGS: &str = "settings";
 const ID_SEARCH: &str = "search";
+const ID_MARKET: &str = "market";
+const ID_ALERTS: &str = "alerts";
 const ID_EMPTY: &str = "empty";
 const ID_UPDATE: &str = "update";
 const ID_CHECK_UPDATE: &str = "check-update";
@@ -41,14 +45,88 @@ const INSTRUMENT_PREFIX: &str = "instrument:";
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn template_icon() -> Result<Icon> {
-    let decoder =
-        png::Decoder::new(Cursor::new(include_bytes!("../../../icons/tray-template.png")));
-    let mut reader = decoder.read_info()?;
-    let mut rgba = vec![0; reader.output_buffer_size().ok_or("invalid tray icon dimensions")?];
-    let frame = reader.next_frame(&mut rgba)?;
-    rgba.truncate(frame.buffer_size());
-    Ok(Icon::from_rgba(rgba, frame.width, frame.height)?)
+define_class!(
+    // SAFETY: NSObject has no subclass invariants. The button and its
+    // target live on the main thread for the lifetime of the status item.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CandlewickBarTarget"]
+    struct BarTarget;
+
+    impl BarTarget {
+        #[unsafe(method(pressed:))]
+        fn pressed(&self, button: &NSStatusBarButton) {
+            pressed(button,MainThreadMarker::from(self));
+        }
+    }
+);
+
+/// A primary press without Control uses the button's own screen. Keyboard,
+/// assistive-technology and secondary presses use AppKit's native menu.
+fn primary_anchor(
+    button: &NSStatusBarButton,
+    mtm: MainThreadMarker,
+) -> Option<crate::window::BarAnchor> {
+    let event = NSApplication::sharedApplication(mtm).currentEvent()?;
+    if event.r#type() != NSEventType::LeftMouseDown
+        || event.modifierFlags().contains(NSEventModifierFlags::Control)
+    {
+        return None;
+    }
+    let window = event.window(mtm).or_else(|| button.window())?;
+    let screen = window.screen()?;
+    let frame = window.frame();
+    let origin = screen.frame().origin;
+    let display =
+        screen.deviceDescription().objectForKey(ns_string!("NSScreenNumber")).map(|number| {
+            // SAFETY: AppKit documents NSScreenNumber as NSNumber.
+            let id: u32 = unsafe { msg_send![&*number, unsignedIntValue] };
+            gpui_kit::DisplayId::new(u64::from(id))
+        });
+    let center = gpui_kit::point(
+        gpui_kit::px((frame.origin.x - origin.x + frame.size.width * 0.5) as f32),
+        gpui_kit::px(0.),
+    );
+    let x = button.convertPoint_fromView(event.locationInWindow(), None).x;
+    let watch = watch_at(button, x);
+    Some(crate::window::BarAnchor { display, center, watch })
+}
+
+/// Use the cell's image rectangle, including any padding and scaling
+/// applied by the current macOS appearance. Text opens the pinned item.
+fn watch_at(button: &NSStatusBarButton, x: f64) -> Option<String> {
+    let wicks = UI.with_borrow(|ui| ui.as_ref()?.ticker.as_ref()?.as_ref()?.wicks.clone())?;
+    let rect = button.cell()?.imageRectForBounds(button.bounds());
+    if rect.size.width <= 0. {
+        return None;
+    }
+    let scale = button.image()?.size().width / rect.size.width;
+    wicks.hit(((x - rect.origin.x) * scale) as f32)
+}
+
+fn pressed(button: &NSStatusBarButton, mtm: MainThreadMarker) {
+    let Some(app) = APP.with_borrow(Clone::clone) else { return };
+    if let Some(anchor) = primary_anchor(button, mtm)
+        && crate::window::glance(&app, anchor).is_ok()
+    {
+        return;
+    }
+    bar::menu_opening(&app);
+    // AppKit runs a nested event loop here. Hold the current menu and
+    // its actions, but no RefCell borrow, while prices keep arriving.
+    let menu = UI.with_borrow(|ui| {
+        let ui = ui.as_ref()?;
+        Some((ui.status_item.clone(), ui.menu.clone()?, ui.actions.clone()?))
+    });
+    if let Some((item, menu, _actions)) = menu {
+        if item.menu(mtm).is_some() {
+            return;
+        }
+        item.setMenu(Some(&menu));
+        // SAFETY: the sender is optional and the button belongs to item.
+        unsafe { button.performClick(None) };
+        item.setMenu(None);
+    }
 }
 
 thread_local! {
@@ -64,24 +142,16 @@ pub fn install_event_handlers() {
             on_menu_event(&app, event);
         }
     })));
-    TrayIconEvent::set_event_handler(Some(|event| {
-        if let TrayIconEvent::Click { button_state: MouseButtonState::Down, .. } = event {
-            let app = APP.with_borrow(Clone::clone);
-            if let Some(app) = app {
-                bar::menu_opening(&app);
-            }
-        }
-    }));
 }
 
 struct Ui {
-    tray: TrayIcon,
-    icon: Icon,
-    /// The menu exists even when tray-icon detaches it from the status item.
+    _target: Retained<BarTarget>,
+    // Keep the actions as well as the NSMenu alive.
+    actions: Option<Menu>,
     menu: Option<Retained<NSMenu>>,
     /// The holdings submenu, while the layout has one.
     submenu: Option<Retained<NSMenu>>,
-    status_item: Option<Retained<NSStatusItem>>,
+    status_item: Retained<NSStatusItem>,
     fonts: Fonts,
     /// What the current menu was built for; a change rebuilds it. `None`
     /// until the first build, so even an empty list gets a menu.
@@ -181,20 +251,25 @@ fn become_accessory(mtm: MainThreadMarker) -> Result<()> {
 pub fn create(app: &App) -> Result<()> {
     let mtm = MainThreadMarker::new().expect("tray is created on the main thread");
     become_accessory(mtm)?;
-    let icon = template_icon()?;
-    let tray = TrayIconBuilder::new()
-        .with_icon_templated(icon.clone())
-        .with_tooltip("Candlewick")
-        .with_menu_on_left_click(true)
-        .build()?;
+    let status_item =
+        NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+    let button = status_item.button(mtm).ok_or("missing menu bar button")?;
+    // SAFETY: NSObject init on our own main-thread target. NSControl's
+    // target is weak; Ui owns it until we remove the status item.
+    let target: Retained<BarTarget> = unsafe { msg_send![BarTarget::alloc(mtm), init] };
+    // SAFETY: pressed: is an action on BarTarget taking this exact button.
+    unsafe {
+        button.setTarget(Some(&target));
+        button.setAction(Some(sel!(pressed:)));
+    }
+    button.sendActionOn(NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown);
 
     let menu_font_size = NSFont::menuFontOfSize(0.0).pointSize();
     // SAFETY: reading an immutable AppKit constant.
     let regular = unsafe { NSFontWeightRegular };
-    let status_item = tray.ns_status_item();
     UI.set(Some(Ui {
-        tray,
-        icon,
+        _target: target,
+        actions: None,
         menu: None,
         submenu: None,
         status_item,
@@ -229,7 +304,9 @@ pub fn schedule_render(app: &App) -> bool {
 /// Removes the status item on the main thread.
 pub fn shutdown() {
     APP.set(None);
-    UI.set(None);
+    if let Some(ui) = UI.take() {
+        NSStatusBar::systemStatusBar().removeStatusItem(&ui.status_item);
+    }
 }
 
 fn render(app: &App) {
@@ -256,7 +333,7 @@ impl Ui {
             log::debug!("menu rebuilt for {} instruments", layout.watchlist.len());
             let menu = build_menu(&layout, view.holdings.as_ref())?;
             // SAFETY: muda returns its live NSMenu on macOS. Retain it on
-            // the main thread before transferring the menu to tray-icon.
+            // the main thread alongside its Rust actions.
             self.menu = unsafe { Retained::retain(menu.ns_menu().cast::<NSMenu>()) };
             self.submenu = match &view.holdings {
                 Some(holdings) => {
@@ -269,7 +346,7 @@ impl Ui {
                 }
                 None => None,
             };
-            self.tray.set_menu(Some(Box::new(menu)));
+            self.actions = Some(menu);
             self.layout = Some(layout);
             self.columns = Table::new();
             self.sub_columns = Table::new();
@@ -314,7 +391,7 @@ impl Ui {
                 continue;
             }
             if let Some(item) = menu.itemAtIndex(layout.row(index)) {
-                log::trace!("row {index}: {row:?}");
+                log::trace!("refreshing menu row {index}");
                 item.setImage(row.glyph.map(ticker::template).as_deref());
                 item.setAttributedTitle(Some(&styled_row(
                     row,
@@ -371,13 +448,13 @@ impl Ui {
 
         let count = layout.watchlist.len();
         if count > 0 && self.caption.as_ref() != Some(&view.caption) {
-            log::debug!("caption: {:?}", view.caption);
             set_caption(&menu, layout.row(count), &view.caption, &self.fonts.caption);
             self.caption = Some(view.caption);
         }
 
         // The drawn block also carries the trend colors.
-        let redraw = scheme_changed && view.ticker.as_ref().is_some_and(|t| t.two_rows);
+        let redraw =
+            scheme_changed && view.ticker.as_ref().is_some_and(|t| t.two_rows || t.wicks.is_some());
         if redraw || self.ticker.as_ref() != Some(&view.ticker) {
             self.show(view.ticker.as_ref(), mtm)?;
             self.ticker = Some(view.ticker);
@@ -386,31 +463,29 @@ impl Ui {
     }
 
     fn show(&self, ticker: Option<&Ticker>, mtm: MainThreadMarker) -> Result<()> {
-        let Some(button) = self.status_item.as_ref().and_then(|item| item.button(mtm)) else {
+        let Some(button) = self.status_item.button(mtm) else {
             return Ok(());
         };
-        log::trace!("ticker: {ticker:?}");
         match ticker {
             None => {
-                self.tray.set_title(Some(""));
-                self.tray.set_icon_templated(Some(self.icon.clone()))?;
+                button.setTitle(ns_string!(""));
+                button.setImage(Some(&ticker::template(bar::Glyph::Quote)));
             }
             Some(ticker) if ticker.two_rows => {
                 button.setImage(Some(&ticker::image(ticker, self.scheme)));
-                // After the image: the title setter fits the click target to
-                // the button, whose width the image just changed.
-                self.tray.set_title(Some(""));
+                button.setTitle(ns_string!(""));
             }
             Some(ticker) => {
-                button.setImage(ticker.glyph().map(ticker::template).as_deref());
+                button.setImage(ticker::leading(ticker, self.scheme).as_deref());
                 let line = match ticker.symbol() {
                     Some(symbol) => format!("{symbol} {}", ticker.price),
                     None => ticker.price.clone(),
                 };
-                self.tray.set_attributed_title(Some(&attributed(&line, &self.fonts.ticker)));
+                button.setAttributedTitle(&attributed(&line, &self.fonts.ticker));
             }
         }
-        let label = NSString::from_str(&ticker.map_or_else(|| "Candlewick".into(), Ticker::spoken));
+        let label =
+            NSString::from_str(&ticker.map_or_else(|| crate::app::NAME.into(), Ticker::spoken));
         button.setAccessibilityLabel(Some(&label));
         button.setToolTip(Some(&label));
         Ok(())
@@ -599,7 +674,10 @@ fn build_menu(layout: &Layout, holdings: Option<&Holdings>) -> Result<Menu> {
         menu.append(&MenuItem::with_id("status", "", false, None))?;
     }
     menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&MenuItem::with_id(ID_MARKET, t!("watch.market"), true, None))?;
+    menu.append(&MenuItem::with_id(ID_ALERTS, t!("watch.alarm"), true, None))?;
     menu.append(&MenuItem::with_id(ID_SEARCH, t!("tray.search"), true, None))?;
+    menu.append(&PredefinedMenuItem::separator())?;
     if let Some(version) = update {
         let title = t!("tray.update", version = version);
         menu.append(&MenuItem::with_id(ID_UPDATE, title, true, None))?;
@@ -629,6 +707,8 @@ fn on_menu_event(app: &App, event: MenuEvent) {
     let action = match event.id().as_ref() {
         ID_HOLDINGS | ID_HOLDINGS_ROW => Action::Holdings,
         ID_SETTINGS => Action::Settings,
+        ID_MARKET => Action::Market,
+        ID_ALERTS => Action::Alerts,
         ID_SEARCH | ID_EMPTY => Action::Search,
         ID_UPDATE => Action::Update,
         ID_CHECK_UPDATE => Action::CheckUpdate,

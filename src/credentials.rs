@@ -81,7 +81,7 @@ impl fmt::Debug for LongbridgeKeys {
 pub fn load(path: &Path) -> Credentials {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            log::warn!("credentials file unreadable: {e}");
+            log::warn!("credentials file unreadable at line {}, column {}", e.line(), e.column());
             Credentials::default()
         }),
         Err(e) => {
@@ -94,6 +94,9 @@ pub fn load(path: &Path) -> Credentials {
 }
 
 pub fn save(path: &Path, credentials: &Credentials) -> io::Result<()> {
+    crate::model::preserve_unreadable(path, |data| {
+        serde_json::from_slice::<Credentials>(data).is_ok()
+    })?;
     write_private(path, &serde_json::to_vec_pretty(credentials)?)
 }
 
@@ -115,6 +118,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     options.mode(0o600);
     let mut file = options.open(&tmp)?;
     file.write_all(bytes)?;
+    file.sync_all()?;
     drop(file);
     fs::rename(&tmp, path)
 }

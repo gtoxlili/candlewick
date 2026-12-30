@@ -25,7 +25,7 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
     let mut live = false;
     loop {
         let wanted = market::wanted(&control.borrow_and_update(), ID);
-        let (symbols, paused) = &wanted;
+        let market::Demand { symbols, paused, .. } = &wanted;
         if symbols.is_empty() || *paused != 0 {
             let status = if symbols.is_empty() { Status::Idle } else { Status::Paused };
             market::set_status(&app, ID, status);
@@ -39,26 +39,28 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
         if !live {
             market::set_status(&app, ID, Status::Connecting);
         }
-        let started = std::time::Instant::now();
-        let (pairs, failure) = refresh(symbols).await;
+        let origin = market::Origin::begin(ID, wanted.epoch);
+        let (pairs, failure) = tokio::select! {
+            found = refresh(symbols) => found,
+            changed = market::changed(&mut control, ID, &wanted) => {
+                if changed.is_err() { return; }
+                failures = 0;
+                continue;
+            }
+        };
+        live = true;
         let delay = match failure {
             None => {
-                live = true;
                 failures = 0;
-                market::set_status(&app, ID, Status::Live);
                 POLL
             }
             Some(e) => {
                 log::warn!("dexscreener quotes failed: {e}");
-                live = false;
                 failures += 1;
-                let delay =
-                    Duration::from_secs((1u64 << (failures - 1).min(6)).min(MAX_BACKOFF_SECS));
-                market::set_status(&app, ID, Status::Retrying { retry_in_secs: delay.as_secs() });
-                delay
+                Duration::from_secs((1u64 << (failures - 1).min(6)).min(MAX_BACKOFF_SECS))
             }
         };
-        apply(&app, started, &pairs);
+        apply(&app, origin, &pairs, symbols, delay);
         tokio::select! {
             () = sleep(delay) => {}
             changed = market::changed(&mut control, ID, &wanted) => {
@@ -73,7 +75,7 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
 }
 
 /// One round over every chain's pools. Return the successful quotes even if a
-/// chain failed so they can still be displayed while the feed is stale.
+/// chain failed. Only the missing pools are marked as stale.
 async fn refresh(symbols: &[String]) -> (Vec<screener::Pair>, Option<market::Error>) {
     let mut by_chain: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for symbol in symbols {
@@ -92,14 +94,29 @@ async fn refresh(symbols: &[String]) -> (Vec<screener::Pair>, Option<market::Err
     (found, failure)
 }
 
-fn apply(app: &App, started: std::time::Instant, pairs: &[screener::Pair]) {
-    let quotes = pairs.iter().filter_map(|pair| {
-        let (last, open) = (pair.price()?, pair.open()?);
-        let id = market::instrument_id(ID, &pair.symbol());
-        let quote = Quote { last, open, session: None, ..Default::default() };
-        Some((id, quote, None))
-    });
-    if market::record_live_quotes(app, ID, started, quotes) {
+fn apply(
+    app: &App,
+    origin: market::Origin,
+    pairs: &[screener::Pair],
+    symbols: &[String],
+    delay: Duration,
+) {
+    let mut pending: std::collections::HashSet<_> = symbols.iter().map(String::as_str).collect();
+    let quotes: Vec<_> = pairs
+        .iter()
+        .filter_map(|pair| {
+            let last = pair.price()?;
+            let symbol = pair.symbol();
+            if !pending.remove(symbol.as_str()) {
+                return None;
+            }
+            let quote = Quote { last, open: pair.open().unwrap_or_default(), ..Default::default() };
+            Some((market::instrument_id(ID, &symbol), quote, None))
+        })
+        .collect();
+    let missed =
+        pending.into_iter().map(|s| (market::instrument_id(ID, s), delay.as_secs())).collect();
+    if market::record_poll(app, origin, quotes, missed) {
         market::quotes_changed(app);
     }
 }

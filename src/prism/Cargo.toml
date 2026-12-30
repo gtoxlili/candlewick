@@ -1,0 +1,17 @@
+[package]
+name = "candlewick-prism"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+# The icon cutter is a build-time example only.
+[dependencies]
+# The two extra raster lanes are shared by all dense interval views.
+rayon-core = "1.13.0"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }

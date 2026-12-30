@@ -61,8 +61,12 @@ impl Indicator {
         Self { glyph, note: Some(note.into()) }
     }
 
-    pub fn quote(model: &Model, provider: ProviderId, priced: bool) -> Self {
-        let status = feed_status(model, provider);
+    pub fn quote(model: &Model, item: &crate::model::Instrument, priced: bool) -> Self {
+        let provider = item.provider;
+        let status = match feed_status(model, provider) {
+            Status::Live => model.feeds[&provider].status_for(&item.id()),
+            other => other,
+        };
         match status {
             Status::Paused => Self::status(Glyph::Paused, t!("status.paused")),
             Status::NoCredentials if priced => {
@@ -71,7 +75,7 @@ impl Indicator {
             Status::NoCredentials => {
                 Self::status(Glyph::Offline, t!("tray.disconnected", source = provider.name()))
             }
-            Status::Retrying { .. } => Self::status(
+            Status::Retrying { .. } | Status::Partial { .. } => Self::status(
                 if priced { Glyph::Delayed } else { Glyph::Offline },
                 status.caption(provider.name()),
             ),
@@ -79,7 +83,7 @@ impl Indicator {
                 Self::status(Glyph::Loading, status.caption(provider.name()))
             }
             _ if !priced => Self::status(Glyph::Loading, t!("holdings.manual.noQuote")),
-            _ if model.stale(provider) => {
+            _ if model.current_quote(item, &item.id()).is_none() => {
                 Self::status(Glyph::Delayed, t!("tray.lastPrice", source = provider.name()))
             }
             _ => Self::live(Glyph::Quote),
@@ -101,6 +105,18 @@ impl Indicator {
             return Self::status(Glyph::Failed, error);
         }
 
+        if let Some((account, notice)) = portfolio
+            .accounts
+            .iter()
+            .find_map(|a| crate::portfolio::Receipt::issues(&a.receipts).map(|n| (a, n)))
+        {
+            let excluded =
+                portfolio.partial || account.receipts.iter().any(|r| r.received.is_none());
+            return Self::status(
+                if excluded { Glyph::Partial } else { Glyph::Delayed },
+                format!("{}  ·  {notice}", account.exchange.name()),
+            );
+        }
         let manual = &portfolio.manual_holdings;
         let provider = |h: &crate::manual::Value| h.holding.input.instrument.provider;
         // An omitted holding and a cached price have different consequences:
@@ -124,7 +140,33 @@ impl Indicator {
             {
                 return Self::status(Glyph::Failed, error);
             }
-            return Self::quote(model, provider(h), h.price.is_some());
+            let source = &h.holding.input.instrument;
+            let quote = Self::quote(model, source, h.price.is_some());
+            if quote.glyph != Glyph::Quote {
+                return quote;
+            }
+            // A conversion leg may have expired independently.
+            return Self::status(
+                Glyph::Delayed,
+                t!(
+                    "tray.lastPrice",
+                    source = h.metadata.usd_conversion.as_ref().unwrap_or(source).provider.name()
+                ),
+            );
+        }
+        if portfolio.total.is_none() && !portfolio.assets.is_empty() {
+            return Self::status(Glyph::Partial, t!("capital.unvalued"));
+        }
+        if let Some(account) = portfolio.accounts.iter().find(|view| !view.cached_assets.is_empty())
+        {
+            return Self::status(
+                Glyph::Delayed,
+                format!(
+                    "{}  ·  {}",
+                    account.exchange.name(),
+                    t!("capital.cachedParts", count = account.cached_assets.len())
+                ),
+            );
         }
         if portfolio.total.is_none() {
             return Self::status(Glyph::Loading, t!("common.holdings.reading"));

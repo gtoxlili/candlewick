@@ -1,18 +1,22 @@
 //! Chart state and the requests that update it.
 
-use std::{
-    cell::Cell,
-    collections::BTreeSet,
-    rc::Rc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+mod activity;
+mod completion;
+mod journal;
+
+use std::{cell::Cell, collections::BTreeSet, rc::Rc, time::Duration};
 
 use gpui_kit::{Context, Task};
 
 use super::{
+    Bookmark,
     analysis::Analysis,
+    bookmark::Placement,
     geometry::Frame,
-    market::{Action, LoadToken, Market, OlderPage, PAGE, VisibleStats},
+    market::{
+        Action, LoadToken, Market, OlderPage, PAGE, VisibleStats,
+        recovery::{Fault, Reason},
+    },
     viewport::{Viewport, ViewportEvent},
 };
 use crate::{
@@ -22,7 +26,7 @@ use crate::{
     model::Instrument,
     ui::{
         self,
-        prefs::{ChartPrefs, IndicatorChoice, Mode, SideTab, UiPrefs},
+        prefs::{ChartPrefs, IndicatorChoice, Mode, SideTab},
     },
 };
 
@@ -31,85 +35,175 @@ pub struct ChartModel {
     app: App,
     /// What the window asked to show; `instrument` is its newest record.
     target: Option<Instrument>,
-    /// The registered unit cost of the instrument, if the user holds it.
-    cost: Option<f64>,
+    holding: api::ChartPosition,
+    pub(super) volume: super::volume::Lane,
+    pub(super) logarithmic: bool,
+    pub(super) datum: Option<super::datum::Datum>,
     instrument_id: Option<String>,
     instrument: Option<Instrument>,
     spec: Option<ChartSpec>,
     market: Option<Market>,
     visible: Option<VisibleStats>,
+    pub(super) inspect_decline: bool,
     last_direction: i8,
-    overview_days: u32,
+    pub(super) bookmark: Option<Bookmark>,
+    /// Initially centre once, never chase changes to the newest candle.
+    focus_pending: bool,
+    /// Inclusive bar start times located from a study or a bookmark.
+    pub(super) located: Option<(f64, f64)>,
+    #[cfg(feature = "test-support")]
+    pub(crate) sample_time: Option<f64>,
+    overview_days: Option<u32>,
     overview_mode: Mode,
+    equal_dates: bool,
     viewport: Viewport,
     analysis: Analysis,
-    analysis_revision: Option<(u32, u64)>,
-    prefs: UiPrefs,
+    analysis_revision: Option<(u32, u64, u64)>,
+    prefs: ChartPrefs,
+    journal: Option<gpui_kit::Entity<journal::Journal>>,
+    binding: Option<journal::Binding>,
     /// The canvas writes the geometry it painted; the overlay reads the same slot.
     pub frame: Rc<Cell<Option<Frame>>>,
     generation: u64,
     market_epoch: u64,
     refreshing: BTreeSet<u32>,
-    stream: Option<api::Stream>,
+    activity: activity::Activity,
+    completion: Option<completion::Completion>,
+    access: Option<crate::model::SourceAccess>,
     tasks: Vec<Task<()>>,
     observers: Vec<Task<()>>,
-    persist_task: Option<Task<()>>,
-    prefs_dirty: bool,
-    /// Instruments whose drawings changed here since the last save. Several
-    /// charts share `ui.json`; each writes only what it changed.
-    drawings_dirty: BTreeSet<String>,
-    older_backoff: Duration,
-    older_retry_at: Option<std::time::Instant>,
 }
 
 impl ChartModel {
-    pub fn new(app: App, instrument: Instrument, cx: &mut Context<Self>) -> Self {
-        let prefs = UiPrefs::load(&crate::app::config_dir().join("ui.json"));
-        let mut model = Self::empty(app, prefs);
+    pub fn new(
+        app: App,
+        instrument: Instrument,
+        bookmark: Option<Bookmark>,
+        w: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let book = journal::Journal::shared(cx);
+        let mut model = Self::empty(app, book.read(cx).view());
+        model.journal = Some(book);
         model.target = Some(instrument);
+        model.bookmark = bookmark;
+        model.focus_pending = bookmark.is_some();
         model.observers.push(ui::observe(&model.app, Topic::Settings, cx, |model, cx| {
             model.sync_instrument(cx)
         }));
-        model.observers.push(ui::observe(&model.app, Topic::Portfolio, cx, |model, cx| {
-            let cost = model.instrument.as_ref().and_then(|i| api::cost_basis(&model.app, i));
-            if cost != model.cost {
-                model.cost = cost;
-                cx.notify();
-            }
-        }));
+        model.observe_position(cx);
+        model.observe_activity(w, cx);
         model.sync_instrument(cx);
         model
     }
 
+    pub(crate) fn observe_position(&mut self, cx: &mut Context<Self>) {
+        self.observers.push(ui::on_change(&self.app, Topic::Portfolio, cx, |model, cx| {
+            let holding = api::ChartPosition::read(&model.app, model.instrument());
+            if holding != model.holding {
+                model.holding = holding;
+                cx.notify();
+            }
+        }));
+    }
+
+    /// Portfolio events invalidate the cached valuation. A stream of
+    /// trades, level updates or mouse movements does not.
+    pub fn position(&self) -> Option<(&crate::portfolio::Asset, crate::currency::Currency)> {
+        self.holding.asset.as_ref().map(|(a, c)| (a, *c))
+    }
+
     pub fn cost_basis(&self) -> Option<f64> {
-        self.cost
+        self.holding.unit_cost
     }
 
     /// Shows `instrument` instead, keeping the window's own choices.
-    pub fn show(&mut self, instrument: Instrument, cx: &mut Context<Self>) {
+    pub fn show(
+        &mut self,
+        instrument: Instrument,
+        bookmark: Option<Bookmark>,
+        cx: &mut Context<Self>,
+    ) {
         self.target = Some(instrument);
+        self.bookmark = bookmark;
+        self.focus_pending = bookmark.is_some();
+        self.located = None;
         self.sync_instrument(cx);
+        if bookmark.is_some() {
+            self.revisit(cx);
+        }
+        cx.notify();
     }
 
-    fn empty(app: App, prefs: UiPrefs) -> Self {
+    pub(super) fn dismiss_bookmark(&mut self, cx: &mut Context<Self>) {
+        self.bookmark = None;
+        self.focus_pending = false;
+        self.located = None;
+        cx.notify();
+    }
+
+    pub(super) fn revisit(&mut self, cx: &mut Context<Self>) {
+        let Some(mark) = self.bookmark else {
+            return;
+        };
+        self.focus_pending = true;
+        if let (Some(spec), Some(market)) = (&self.spec, &self.market)
+            && let Some(secs) = mark.preferred(spec)
+            && secs != market.interval()
+        {
+            self.switch_interval(secs, false, cx);
+        }
+        self.frame_bookmark();
+        self.viewport_changed(cx);
+    }
+
+    fn frame_bookmark(&mut self) {
+        if !self.focus_pending {
+            return;
+        }
+        let Some(mark) = self.bookmark else { return };
+        let Placement::Bars { times: [a, b], .. } = mark.placement(self) else { return };
+        let secs = self.market.as_ref().unwrap().interval();
+        let dates = super::dates::Dates::new(
+            self.analysis.candles(),
+            f64::from(secs),
+            f64::from(self.equal_dates()),
+        );
+        self.viewport.locate(a, b, dates);
+        self.located = Some((a, b));
+        self.overview_days = None;
+        self.focus_pending = false;
+    }
+
+    fn empty(app: App, prefs: ChartPrefs) -> Self {
         let mut analysis = Analysis::new();
-        for choice in &prefs.chart.indicators {
+        for choice in &prefs.indicators {
             analysis.set_indicator(&choice.id, Some(choice.on), Some(choice.period));
         }
-        let _ = analysis.take_persist();
+        let _ = analysis.take_changes();
         Self {
             app,
             target: None,
-            cost: None,
+            holding: api::ChartPosition::default(),
+            volume: Default::default(),
+            logarithmic: false,
+            datum: None,
             instrument_id: None,
             instrument: None,
             spec: None,
             market: None,
             visible: None,
+            inspect_decline: false,
             last_direction: 0,
-            overview_days: 90,
+            bookmark: None,
+            focus_pending: false,
+            located: None,
+            #[cfg(feature = "test-support")]
+            sample_time: None,
+            overview_days: Some(90),
             overview_mode: Mode::Line,
-            viewport: Viewport::new(now(), 60.0, prefs.chart.bars),
+            equal_dates: true,
+            viewport: Viewport::new(now(), 60.0, prefs.bars),
             analysis,
             analysis_revision: None,
             prefs,
@@ -117,36 +211,35 @@ impl ChartModel {
             generation: 0,
             market_epoch: 0,
             refreshing: BTreeSet::new(),
-            stream: None,
+            activity: Default::default(),
+            completion: None,
+            access: None,
             tasks: Vec::new(),
             observers: Vec::new(),
-            persist_task: None,
-            prefs_dirty: false,
-            drawings_dirty: BTreeSet::new(),
-            older_backoff: Duration::ZERO,
-            older_retry_at: None,
+            journal: None,
+            binding: None,
         }
     }
 
     /// Construct a chart with prepared data and no observers, stream, or network requests.
-    #[cfg(any(test, all(target_os = "macos", feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_market(
         app: App,
         instrument: Option<Instrument>,
         spec: ChartSpec,
         market: Market,
     ) -> Self {
-        let mut model = Self::empty(app, UiPrefs::default());
+        let mut model = Self::empty(app, ChartPrefs::default());
         let secs = market.interval();
         model.target = instrument.clone();
         model.instrument_id = instrument.as_ref().map(Instrument::id);
+        model.holding = api::ChartPosition::read(&model.app, instrument.as_ref());
         model.instrument = instrument;
         model.spec = Some(spec);
         model.market = Some(market);
         model.viewport.select_interval(f64::from(secs));
         if model.presentation() != Presentation::Trading {
             model.analysis = Analysis::new();
-            model.viewport.show_span(f64::from(model.overview_days) * 86_400.);
         }
         model.update_history_bounds();
         model.sync_analysis_candles();
@@ -161,10 +254,31 @@ impl ChartModel {
         self.generation
     }
     /// The page to ask for next, when a test drives the history itself.
-    #[cfg(any(test, all(target_os = "macos", feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn begin_older(&mut self) -> Option<OlderPage> {
         self.begin_older_at(std::time::Instant::now())
     }
+    pub(in crate::ui) fn access(&self) -> Option<crate::model::SourceAccess> {
+        self.access
+    }
+
+    pub(super) fn disconnected(&self) -> bool {
+        self.access.is_some_and(|access| !access.enabled)
+    }
+
+    /// The independent resident ticker may already have a valid quote
+    /// before this chart receives its first snapshot, or while its own
+    /// connection is down. It is a header reading only. Never put it
+    /// into a candle, an order book, or the alert comparator.
+    pub(super) fn resident_quote(&self) -> Option<crate::model::Quote> {
+        if self.market.as_ref()?.stats().is_some() || self.app.shared().control.borrow().paused != 0
+        {
+            return None;
+        }
+        let id = self.instrument_id.as_deref()?;
+        self.app.shared().model().current_quote(self.instrument()?, id)
+    }
+
     pub fn instrument(&self) -> Option<&Instrument> {
         self.instrument.as_ref()
     }
@@ -174,6 +288,26 @@ impl ChartModel {
     pub fn market(&self) -> Option<&Market> {
         self.market.as_ref()
     }
+    /// Observations whose plotted centres are in the current frame.
+    /// The newest published NAV is final even though it occupies the
+    /// mutable slot of a provider series.
+    pub fn visible_observations(&self, finished_only: bool) -> &[Candle] {
+        let candles = self.analysis.candles();
+        let Some(frame) = self.frame.get() else {
+            return &[];
+        };
+        let center = |c: &Candle| c.time + frame.candle_width * 0.5;
+        let from = candles.partition_point(|c| center(c) < frame.left);
+        let mut end = candles.partition_point(|c| center(c) <= frame.right);
+        if finished_only
+            && self.presentation() != Presentation::NetAssetValue
+            && let Some(m) = &self.market
+        {
+            end = end.min(m.current().candles().len());
+        }
+        &candles[from.min(end)..end]
+    }
+
     pub fn visible_stats(&self) -> Option<VisibleStats> {
         self.visible
     }
@@ -201,7 +335,21 @@ impl ChartModel {
             cx.notify();
         }
     }
-    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    #[cfg(feature = "test-support")]
+    pub(in crate::ui) fn test_bookmark(
+        &mut self,
+        mark: Bookmark,
+        cx: &mut Context<Self>,
+    ) -> Option<(f64, f64)> {
+        let prefs = (self.prefs.interval, self.prefs.bars);
+        self.bookmark = Some(mark);
+        self.located = None;
+        self.revisit(cx);
+        assert_eq!(prefs, (self.prefs.interval, self.prefs.bars));
+        self.located
+    }
+
+    #[cfg(feature = "test-support")]
     pub fn market_mut(&mut self) -> Option<&mut Market> {
         self.market.as_mut()
     }
@@ -209,11 +357,22 @@ impl ChartModel {
     pub fn parts_mut(&mut self) -> (Option<&mut Market>, &mut Viewport, &mut Analysis) {
         (self.market.as_mut(), &mut self.viewport, &mut self.analysis)
     }
+    #[cfg(any(test, feature = "test-support"))]
     pub fn viewport(&self) -> &Viewport {
         &self.viewport
     }
+    /// A manual gesture supersedes delayed positioning from another view.
     pub fn viewport_mut(&mut self) -> &mut Viewport {
+        self.focus_pending = false;
         &mut self.viewport
+    }
+    /// Bind a gesture to the same projection the user is looking at.
+    pub(super) fn timeline(&mut self) -> (&mut Viewport, super::dates::Dates<'_>) {
+        self.focus_pending = false;
+        let dates = self.frame.get().map_or_else(Default::default, |frame| {
+            super::dates::Dates::new(self.analysis.candles(), frame.candle_width, frame.spacing)
+        });
+        (&mut self.viewport, dates)
     }
     pub fn analysis(&self) -> &Analysis {
         &self.analysis
@@ -222,23 +381,42 @@ impl ChartModel {
         &mut self.analysis
     }
     pub fn side_tab(&self) -> SideTab {
-        self.prefs.chart.tab
+        self.prefs.tab
     }
     pub fn book_step(&self) -> usize {
-        self.prefs.chart.book_step
+        self.prefs.book_step
     }
     pub fn presentation(&self) -> Presentation {
         self.spec.as_ref().map_or(Presentation::Trading, |spec| spec.presentation)
     }
-    pub fn overview_days(&self) -> u32 {
+    pub fn equal_dates(&self) -> bool {
+        self.presentation() != Presentation::Trading && self.equal_dates
+    }
+    pub fn switch_dates(&mut self, cx: &mut Context<Self>) {
+        if self.presentation() != Presentation::Trading {
+            self.equal_dates = !self.equal_dates;
+            cx.notify();
+        }
+    }
+    fn fit_overview(&mut self) {
+        if self.presentation() != Presentation::Trading
+            && let Some(days) = self.overview_days
+        {
+            self.viewport.show_span(super::dates::span(self.analysis.candles(), days));
+        }
+    }
+
+    pub fn overview_days(&self) -> Option<u32> {
         self.overview_days
     }
     pub fn select_overview_range(&mut self, days: u32, cx: &mut Context<Self>) {
-        if ![30, 90, 365].contains(&days) || self.presentation() == Presentation::Trading {
+        if ![30, 90, 180, 365].contains(&days) || self.presentation() == Presentation::Trading {
             return;
         }
-        self.overview_days = days;
-        self.viewport.show_span(f64::from(days) * 86_400.);
+        self.located = None;
+        self.focus_pending = false;
+        self.overview_days = Some(days);
+        self.fit_overview();
         self.viewport_changed(cx);
         cx.notify();
     }
@@ -248,7 +426,21 @@ impl ChartModel {
 
     /// A published series ends at its last observation, including after weekends.
     pub fn chart_now(&self, clock: f64) -> f64 {
+        #[cfg(feature = "test-support")]
+        let clock = self.sample_time.unwrap_or(clock);
         if self.presentation() == Presentation::Trading {
+            if let Some(market) = &self.market
+                && let Some(recent) = market.current().live()
+            {
+                // When a session ends, stop the plot with the newest bar
+                // instead of panning through hours of empty wall time.
+                let width = f64::from(market.interval());
+                if clock > recent.time + width * 2.
+                    && self.spec.as_ref().is_some_and(|s| !s.source.is_exchange() && !s.onchain)
+                {
+                    return recent.time + width;
+                }
+            }
             return clock;
         }
         self.market
@@ -273,7 +465,7 @@ impl ChartModel {
         let Some(market) = &self.market else {
             return Mode::Candle;
         };
-        self.prefs.chart.modes.get(&market.interval()).copied().unwrap_or(
+        self.prefs.modes.get(&market.interval()).copied().unwrap_or(
             match market.current().interval().mode {
                 ChartMode::Line => Mode::Line,
                 ChartMode::Candle => Mode::Candle,
@@ -282,6 +474,10 @@ impl ChartModel {
     }
 
     pub fn select_interval(&mut self, secs: u32, cx: &mut Context<Self>) {
+        self.focus_pending = false;
+        self.switch_interval(secs, true, cx);
+    }
+    fn switch_interval(&mut self, secs: u32, remember: bool, cx: &mut Context<Self>) {
         let Some(interval) =
             self.spec.as_ref().and_then(|s| s.intervals.iter().copied().find(|i| i.secs == secs))
         else {
@@ -294,18 +490,23 @@ impl ChartModel {
             return;
         }
         let load = market.select_interval(interval);
+        self.located = None;
         self.viewport.select_interval(f64::from(secs));
+        self.analysis.cancel_drag();
         self.frame.set(None);
         self.analysis.pointer_leave();
         self.visible = None;
-        self.prefs.chart.interval = secs;
+        self.inspect_decline = false;
         self.update_history_bounds();
         self.sync_analysis_candles();
-        if load {
+        if load && self.activity.active.is_some() {
             self.load_history(cx);
         }
         self.viewport_changed(cx);
-        self.schedule_save(cx);
+        self.complete_volume(cx);
+        if remember {
+            self.prefer(cx, |p| p.interval = secs);
+        }
     }
 
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
@@ -318,19 +519,19 @@ impl ChartModel {
             return;
         }
         if let Some(market) = &self.market {
-            self.prefs.chart.modes.insert(market.interval(), mode);
-            self.schedule_save(cx);
+            let interval = market.interval();
+            self.prefer(cx, |p| {
+                p.modes.insert(interval, mode);
+            });
             cx.notify();
         }
     }
     pub fn set_side_tab(&mut self, tab: SideTab, cx: &mut Context<Self>) {
-        self.prefs.chart.tab = tab;
-        self.schedule_save(cx);
+        self.prefer(cx, |p| p.tab = tab);
         cx.notify();
     }
     pub fn set_book_step(&mut self, step: usize, cx: &mut Context<Self>) {
-        self.prefs.chart.book_step = step;
-        self.schedule_save(cx);
+        self.prefer(cx, |p| p.book_step = step);
         cx.notify();
     }
     pub fn open_link(&self) {
@@ -339,34 +540,47 @@ impl ChartModel {
         }
     }
 
+    pub(super) fn locate(&mut self, first: f64, last: f64, cx: &mut Context<Self>) {
+        self.center_ruler(first, last, cx);
+        self.located = Some((first, last));
+    }
+
+    pub(super) fn center_ruler(&mut self, first: f64, last: f64, cx: &mut Context<Self>) {
+        self.focus_pending = false;
+        let (vp, dates) = self.timeline();
+        vp.locate(first, last, dates);
+        self.overview_days = None;
+        self.viewport_changed(cx);
+    }
+
     /// Call after changing the viewport. Starts paging and saves zoom when requested.
     pub fn viewport_changed(&mut self, cx: &mut Context<Self>) {
         for event in self.viewport.take_events() {
             match event {
                 ViewportEvent::Older => self.load_older(cx),
                 ViewportEvent::Zoom(bars) if self.presentation() == Presentation::Trading => {
-                    self.prefs.chart.bars = bars;
-                    self.schedule_save(cx);
+                    self.prefer(cx, |p| p.bars = bars);
                 }
-                ViewportEvent::Live(_) | ViewportEvent::Zoom(_) => {}
+                ViewportEvent::Live(false) | ViewportEvent::Zoom(_) => self.overview_days = None,
+                ViewportEvent::Live(true) => {}
             }
         }
         cx.notify();
     }
     /// Call after changing analysis state to persist drawings and indicator choices.
     pub fn analysis_changed(&mut self, cx: &mut Context<Self>) {
-        if self.analysis.take_persist() {
-            if let Some(id) = &self.instrument_id {
-                self.prefs.chart.drawings.insert(id.clone(), self.analysis.drawings.clone());
-                self.drawings_dirty.insert(id.clone());
-            }
-            self.prefs.chart.indicators = self
+        let (drawing, indicators) = self.analysis.take_changes();
+        if drawing {
+            self.publish_drawings(cx);
+        }
+        if indicators {
+            let indicators = self
                 .analysis
                 .indicators
                 .iter()
                 .map(|i| IndicatorChoice { id: i.id.clone(), period: i.period, on: i.on })
-                .collect();
-            self.schedule_save(cx);
+                .collect::<Vec<_>>();
+            self.prefer(cx, |prefs| prefs.indicators.clone_from(&indicators));
         }
         if self.analysis.take_changed() {
             cx.notify();
@@ -374,10 +588,6 @@ impl ChartModel {
     }
 
     fn sync_instrument(&mut self, cx: &mut Context<Self>) {
-        // Another chart may have saved drawings since this one loaded.
-        self.save_prefs();
-        let stored = UiPrefs::load(&crate::app::config_dir().join("ui.json"));
-        self.prefs.chart.drawings = stored.chart.drawings;
         let instrument =
             self.target.as_ref().map(|target| api::current_instrument(&self.app, target));
         let id = instrument.as_ref().map(Instrument::id);
@@ -385,12 +595,16 @@ impl ChartModel {
         // A settings change can add a provider key, which changes what the
         // provider offers this instrument: intervals, a book. Only the same
         // offer keeps the loaded chart.
-        self.cost = instrument.as_ref().and_then(|i| api::cost_basis(&self.app, i));
-        if id == self.instrument_id && spec == self.spec {
+        self.holding = api::ChartPosition::read(&self.app, instrument.as_ref());
+        let access = instrument
+            .as_ref()
+            .map(|item| self.app.shared().control.borrow().access(item.provider));
+        if id == self.instrument_id && spec == self.spec && access == self.access {
             self.instrument = instrument;
             return;
         }
-        self.stream = None;
+        self.access = access;
+        self.activity.active = None;
         self.tasks.clear();
         self.generation = self.generation.wrapping_add(1);
         self.market_epoch = self.market_epoch.wrapping_add(1);
@@ -399,43 +613,43 @@ impl ChartModel {
         self.instrument = instrument;
         self.spec = spec;
         self.market = None;
+        self.completion = None;
+        self.volume.update(&[], self.generation, 0, None);
+        self.datum = None;
+        self.logarithmic = false;
         self.analysis_revision = None;
-        self.viewport = Viewport::new(now(), 60.0, self.prefs.chart.bars);
+        self.viewport = Viewport::new(now(), 60.0, self.prefs.bars);
         self.visible = None;
         self.last_direction = 0;
-        self.overview_days = 90;
+        self.located = None;
+        self.overview_days = Some(90);
         self.overview_mode = Mode::Line;
         self.frame.set(None);
-        self.older_backoff = Duration::ZERO;
-        self.older_retry_at = None;
         self.analysis = Analysis::new();
         if self.presentation() == Presentation::Trading {
-            for choice in &self.prefs.chart.indicators {
+            for choice in &self.prefs.indicators {
                 self.analysis.set_indicator(&choice.id, Some(choice.on), Some(choice.period));
             }
-            self.analysis.set_instrument(
-                id.clone(),
-                id.as_ref()
-                    .and_then(|id| self.prefs.chart.drawings.get(id))
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+            self.bind_drawings(cx);
+        } else {
+            self.binding = None;
         }
-        let _ = self.analysis.take_persist();
-        let interval = self
-            .spec
-            .as_ref()
-            .and_then(|spec| pick_interval(&spec.intervals, self.prefs.chart.interval));
-        if let Some(interval) = interval {
-            self.market = Some(Market::new(interval));
-            self.viewport = Viewport::new(now(), f64::from(interval.secs), self.prefs.chart.bars);
+        let _ = self.analysis.take_changes();
+        let interval = self.spec.as_ref().and_then(|spec| {
+            let wanted = self
+                .bookmark
+                .filter(|_| self.focus_pending)
+                .and_then(|m| m.preferred(spec))
+                .unwrap_or(self.prefs.interval);
+            pick_interval(&spec.intervals, wanted)
+        });
+        if let Some((interval, spec)) = interval.zip(self.spec.as_ref()) {
+            self.market = Some(Market::new(interval).for_source(spec.source));
+            self.viewport = Viewport::new(now(), f64::from(interval.secs), self.prefs.bars);
             if self.presentation() != Presentation::Trading {
-                self.viewport.show_span(f64::from(self.overview_days) * 86_400.);
+                self.fit_overview();
             }
-            self.load_history(cx);
-            self.load_trades(cx);
-            self.connect(cx);
-            self.start_refresh_timer(cx);
+            self.reconcile(cx);
         }
         cx.notify();
     }
@@ -448,15 +662,16 @@ impl ChartModel {
         let Some(instrument) = self.instrument.clone() else {
             return;
         };
-        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
-        self.stream = Some(api::chart_stream(&self.app, instrument, send));
+        let mut stream = api::chart_stream(&self.app, instrument);
+        self.completion = Some(completion::Completion::new(stream.completed()));
         let generation = self.generation;
         let task = cx.spawn(async move |weak, cx| {
-            while let Some(event) = recv.recv().await {
+            let mut batch = Vec::new();
+            while stream.batch(&mut batch).await {
                 if weak
                     .update(cx, |model, cx| {
-                        if model.generation == generation {
-                            model.apply_event(event, cx);
+                        if model.accepts(generation) {
+                            model.apply_batch(batch.drain(..), cx);
                         }
                     })
                     .is_err()
@@ -465,8 +680,7 @@ impl ChartModel {
                 }
             }
             let _ = weak.update(cx, |model, cx| {
-                if model.generation == generation {
-                    model.stream = None;
+                if model.accepts(generation) {
                     model.apply_event(LiveEvent::State { state: FeedState::Offline }, cx);
                     model.retry_connect(cx);
                 }
@@ -480,7 +694,7 @@ impl ChartModel {
         let task = cx.spawn(async move |weak, cx| {
             timer.await;
             let _ = weak.update(cx, |model, cx| {
-                if model.generation == generation {
+                if model.accepts(generation) {
                     model.connect(cx);
                 }
             });
@@ -488,35 +702,47 @@ impl ChartModel {
         self.keep(task);
     }
     pub(crate) fn apply_event(&mut self, event: LiveEvent, cx: &mut Context<Self>) {
-        let Some(market) = &mut self.market else {
-            return;
-        };
-        let revision = market.revision();
-        if let LiveEvent::Stats { stats } = &event
-            && let Some(previous) = market.stats()
-            && stats.last != previous.last
-        {
-            self.last_direction = if stats.last > previous.last { 1 } else { -1 };
-        }
-        let action = market.apply(event);
-        let changed = market.revision() != revision;
-        match action {
-            Action::None => {}
-            Action::LoadHistory => self.load_history(cx),
-            Action::Reload => {
-                self.market_epoch = self.market_epoch.wrapping_add(1);
-                self.refreshing.clear();
-                let token = self.market.as_mut().unwrap().reset();
-                self.request_history(token, None, PAGE, false, cx);
-                self.load_trades(cx);
+        self.apply_batch([event.into()], cx);
+    }
+
+    /// Preserve all transitions and every print, while reading the final
+    /// candle and invalidating the view only once per available batch.
+    fn apply_batch(
+        &mut self,
+        events: impl IntoIterator<Item = crate::market::channel::Delivery>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(before) = self.market.as_ref().map(Market::revision) else { return };
+        for event in events {
+            let market = self.market.as_mut().unwrap();
+            let previous = market.stats();
+            let action = market.apply(event);
+            if let Some((previous, current)) = previous.zip(market.stats())
+                && current.last != previous.last
+            {
+                self.last_direction = if current.last > previous.last { 1 } else { -1 };
+            }
+            match action {
+                Action::None => {}
+                Action::LoadHistory if market.current().fault().is_none() => self.load_history(cx),
+                Action::LoadHistory => {}
+                Action::Reload => {
+                    self.market_epoch = self.market_epoch.wrapping_add(1);
+                    self.refreshing.clear();
+                    let token = market.reset();
+                    self.request_history(token, None, PAGE, false, cx);
+                    self.load_trades(cx);
+                }
             }
         }
+        let changed = self.market.as_ref().unwrap().revision() != before;
         let refresh: Vec<_> = self.market.as_ref().unwrap().refresh_needed().collect();
         for interval in refresh {
             self.refresh(interval, cx);
         }
         if changed {
             self.sync_analysis_candles();
+            self.complete_volume(cx);
             cx.notify();
         }
     }
@@ -524,17 +750,33 @@ impl ChartModel {
         let Some(market) = &mut self.market else {
             return;
         };
+        if let Some(fault) = market.current().fault()
+            && !fault.remaining(cx.background_executor().now()).is_zero()
+        {
+            let interval = market.interval();
+            self.retry_history(interval, fault, cx);
+            return;
+        }
         let token = market.begin_history();
         self.request_history(token, None, PAGE, false, cx);
+        cx.notify();
     }
     fn begin_older_at(&mut self, now: std::time::Instant) -> Option<OlderPage> {
-        if self.older_retry_at.is_some_and(|at| now < at) {
+        let series = self.market.as_ref()?.current();
+        if series
+            .older_fault()
+            .or(series.fault().filter(|f| f.limited()))
+            .is_some_and(|f| !f.remaining(now).is_zero())
+        {
             return None;
         }
         self.market.as_mut().and_then(Market::begin_older)
     }
     fn load_older(&mut self, cx: &mut Context<Self>) {
-        let Some(page) = self.begin_older_at(std::time::Instant::now()) else {
+        if self.activity.active.is_none() {
+            return;
+        }
+        let Some(page) = self.begin_older_at(cx.background_executor().now()) else {
             return;
         };
         self.request_history(page.load, Some(page.before), page.limit, true, cx);
@@ -554,10 +796,7 @@ impl ChartModel {
         };
         let revision = market.revision();
         if older {
-            if market.finish_older(token, candles) {
-                self.older_backoff = Duration::ZERO;
-                self.older_retry_at = None;
-            }
+            market.finish_older(token, candles);
         } else {
             market.finish_history(token, candles);
         }
@@ -565,6 +804,7 @@ impl ChartModel {
         if changed {
             self.update_history_bounds();
             self.sync_analysis_candles();
+            self.frame_bookmark();
         }
         changed
     }
@@ -580,51 +820,67 @@ impl ChartModel {
             return;
         };
         let generation = self.generation;
+        // A reconnect can replace the request before the ordinary retry
+        // fires. Respect the server's wait even in the new generation.
+        let delay = self
+            .market
+            .as_ref()
+            .and_then(|m| m.series(token.interval))
+            .and_then(|s| s.fault())
+            .filter(|f| f.limited())
+            .map_or(Duration::ZERO, |f| f.remaining(cx.background_executor().now()));
         let request = ui::run(&self.app, async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             api::chart_history(instrument, token.interval, end, limit).await
         });
         let task = cx.spawn(async move |weak, cx| {
             let result = request.await;
             let _ = weak.update(cx, |model, cx| {
-                if model.generation != generation {
+                if !model.accepts(generation) {
                     return;
                 }
                 match result {
                     Ok(Ok(candles)) => {
                         if model.accept_history(generation, token, candles, older) {
+                            model.complete_volume(cx);
                             model.viewport_changed(cx);
                         }
                     }
-                    _ => {
+                    failed => {
                         let Some(market) = &mut model.market else {
                             return;
                         };
+                        let reason = Reason::from_failure(
+                            failed.as_ref().ok().and_then(|r| r.as_ref().err()),
+                        );
+                        let now = cx.background_executor().now();
                         if older {
-                            market.fail_older(token);
-                            model.older_backoff = (model.older_backoff * 2)
-                                .max(Duration::from_secs(2))
-                                .min(Duration::from_secs(60));
-                            model.older_retry_at =
-                                Some(std::time::Instant::now() + model.older_backoff);
-                        } else {
-                            market.fail_history(token);
-                            model.retry_history(token.interval, cx);
+                            market.fail_older(token, reason, now);
+                        } else if let Some(fault) = market.fail_history(token, reason, now) {
+                            model.retry_history(token.interval, fault, cx);
                         }
+                        cx.notify();
                     }
                 }
             });
         });
         self.keep(task);
     }
-    fn retry_history(&mut self, interval: u32, cx: &mut Context<Self>) {
+    fn retry_history(&mut self, interval: u32, fault: Fault, cx: &mut Context<Self>) {
         let generation = self.generation;
-        let timer = cx.background_executor().timer(Duration::from_secs(5));
+        let delay = fault.remaining(cx.background_executor().now());
+        let timer = cx.background_executor().timer(delay.min(Duration::from_secs(86_400)));
         let task = cx.spawn(async move |weak, cx| {
             timer.await;
             let _ = weak.update(cx, |model, cx| {
-                if model.generation == generation
+                if model.accepts(generation)
                     && model.market.as_ref().is_some_and(|m| {
-                        m.interval() == interval && !m.current().ready() && !m.current().loading()
+                        m.interval() == interval
+                            && !m.current().ready()
+                            && !m.current().loading()
+                            && m.current().fault().is_some_and(|f| f.at == fault.at)
                     })
                 {
                     model.load_history(cx);
@@ -632,6 +888,33 @@ impl ChartModel {
             });
         });
         self.keep(task);
+    }
+    pub(super) fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.activity.active.is_none() {
+            return;
+        }
+        let Some(market) = &mut self.market else {
+            return;
+        };
+        let series = market.current();
+        if series.loading() || self.refreshing.contains(&market.interval()) {
+            return;
+        }
+        let current = series.fault();
+        let older = series.older_fault();
+        if current
+            .or(older)
+            .is_none_or(|f| f.limited() && !f.remaining(cx.background_executor().now()).is_zero())
+        {
+            return;
+        }
+        if current.is_some() {
+            let token = market.begin_history();
+            self.request_history(token, None, PAGE, false, cx);
+        } else if let Some(page) = market.begin_older() {
+            self.request_history(page.load, Some(page.before), page.limit, true, cx);
+        }
+        cx.notify();
     }
     fn load_trades(&mut self, cx: &mut Context<Self>) {
         if !self.spec.as_ref().is_some_and(|spec| spec.trades) {
@@ -645,7 +928,7 @@ impl ChartModel {
         let task = cx.spawn(async move |weak, cx| {
             if let Ok(Ok(trades)) = request.await {
                 let _ = weak.update(cx, |model, cx| {
-                    if model.generation == generation
+                    if model.accepts(generation)
                         && let Some(market) = &mut model.market
                     {
                         market.push_trades(&trades);
@@ -660,8 +943,10 @@ impl ChartModel {
         let Some(instrument) = self.instrument.clone() else {
             return;
         };
-        if !self.market.as_ref().and_then(|m| m.series(interval)).is_some_and(|s| s.ready())
-            || !self.refreshing.insert(interval)
+        if !self.market.as_ref().and_then(|m| m.series(interval)).is_some_and(|s| {
+            s.ready()
+                && s.fault().is_none_or(|f| f.remaining(cx.background_executor().now()).is_zero())
+        }) || !self.refreshing.insert(interval)
         {
             return;
         }
@@ -675,17 +960,24 @@ impl ChartModel {
         let task = cx.spawn(async move |weak, cx| {
             let result = request.await;
             let _ = weak.update(cx, |model, cx| {
-                if model.generation != generation || model.market_epoch != epoch {
+                if !model.accepts(generation) || model.market_epoch != epoch {
                     return;
                 }
                 model.refreshing.remove(&interval);
-                if let Ok(Ok(candles)) = result
-                    && let Some(market) = &mut model.market
-                {
-                    let revision = market.revision();
-                    market.merge_latest(interval, &candles);
-                    if revision != market.revision() {
+                let Some(market) = &mut model.market else {
+                    return;
+                };
+                match result {
+                    Ok(Ok(candles)) => {
+                        market.merge_latest(interval, &candles);
                         model.sync_analysis_candles();
+                        model.viewport_changed(cx);
+                    }
+                    failed => {
+                        let reason = Reason::from_failure(
+                            failed.as_ref().ok().and_then(|r| r.as_ref().err()),
+                        );
+                        market.fail_refresh(interval, reason, cx.background_executor().now());
                         cx.notify();
                     }
                 }
@@ -701,7 +993,8 @@ impl ChartModel {
                 cx.background_executor().timer(Duration::from_secs(u64::from(refresh_secs))).await;
                 if weak
                     .update(cx, |model, cx| {
-                        if model.generation == generation {
+                        if model.accepts(generation) {
+                            model.complete_volume(cx);
                             let intervals: Vec<_> = model
                                 .market
                                 .as_ref()
@@ -734,56 +1027,36 @@ impl ChartModel {
     fn sync_analysis_candles(&mut self) {
         let Some(market) = &self.market else { return };
         let series = market.current();
-        let revision = (market.interval(), series.revision());
+        let revision = (market.interval(), series.history_revision(), series.revision());
         if self.analysis_revision == Some(revision) {
             return;
         }
-        let mut candles = series.candles().to_vec();
+        if self
+            .analysis_revision
+            .is_some_and(|(secs, history, _)| (secs, history) == (revision.0, revision.1))
+            && let Some(live) = series.live()
+            && self.analysis.replace_last(live)
+        {
+            self.analysis_revision = Some(revision);
+            return;
+        }
+        self.volume.update(
+            series.candles(),
+            self.generation,
+            market.interval(),
+            self.spec.as_ref(),
+        );
+        let mut candles = Vec::with_capacity(series.candles().len() + 1);
+        candles.extend_from_slice(series.candles());
         if let Some(live) = series.live() {
             candles.push(live);
         }
         self.analysis.set_candles(candles);
         self.analysis_revision = Some(revision);
+        self.fit_overview();
     }
-    fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        self.prefs_dirty = true;
-        let timer = cx.background_executor().timer(Duration::from_millis(500));
-        self.persist_task = Some(cx.spawn(async move |weak, cx| {
-            timer.await;
-            let _ = weak.update(cx, |model, _| model.save_prefs());
-        }));
-    }
+}
 
-    fn save_prefs(&mut self) {
-        if !self.prefs_dirty {
-            return;
-        }
-        let path = crate::app::config_dir().join("ui.json");
-        // Merge into what is on disk: the window's choices are the latest,
-        // the drawings are only those this chart changed.
-        let mut stored = UiPrefs::load(&path);
-        let drawings = std::mem::take(&mut stored.chart.drawings);
-        stored.chart = ChartPrefs { drawings, ..self.prefs.chart.clone() };
-        for id in &self.drawings_dirty {
-            match self.prefs.chart.drawings.get(id) {
-                Some(drawings) => stored.chart.drawings.insert(id.clone(), drawings.clone()),
-                None => stored.chart.drawings.remove(id),
-            };
-        }
-        match stored.save(&path) {
-            Ok(()) => {
-                self.prefs_dirty = false;
-                self.drawings_dirty.clear();
-            }
-            Err(error) => log::warn!("saving UI preferences: {error}"),
-        }
-    }
-}
-impl Drop for ChartModel {
-    fn drop(&mut self) {
-        self.save_prefs();
-    }
-}
 fn pick_interval(intervals: &[IntervalSpec], desired: u32) -> Option<IntervalSpec> {
     intervals
         .iter()
@@ -793,7 +1066,7 @@ fn pick_interval(intervals: &[IntervalSpec], desired: u32) -> Option<IntervalSpe
         .or_else(|| intervals.first().copied())
 }
 fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+    crate::calendar::now().as_secs_f64()
 }
 
 #[cfg(test)]
@@ -842,7 +1115,15 @@ mod tests {
             let new_token = next_market.begin_history();
             assert_eq!(old_token, new_token);
             model.market = Some(next_market);
-            let candle = |time| Candle { time, open: 1.0, high: 1.0, low: 1.0, close: 1.0 };
+            let candle = |time| Candle {
+                time,
+                open: 1.0,
+                high: 1.0,
+                low: 1.0,
+                close: 1.0,
+                turnover: Default::default(),
+                origin: Default::default(),
+            };
             assert!(!model.accept_history(generation, old_token, vec![candle(60.0)], false));
             assert!(!model.market.as_ref().unwrap().current().ready());
             assert!(model.accept_history(

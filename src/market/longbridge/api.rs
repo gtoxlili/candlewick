@@ -135,7 +135,7 @@ async fn get<T: DeserializeOwned>(
     match envelope {
         Envelope { code: 0, data: Some(data), .. } => Ok(data),
         Envelope { code, message, .. } => {
-            log::warn!("longbridge {path}: {code} {message}");
+            log::warn!("longbridge {path}: {code}");
             let source = ProviderId::Longbridge.name();
             Err(Error::Message(if message.is_empty() {
                 t!("error.sourceCode", source = source, code = code)

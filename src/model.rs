@@ -98,6 +98,9 @@ impl Instrument {
     /// otherwise; a pool's token; US tickers as they are, other stocks by
     /// name.
     pub fn short_label(&self) -> String {
+        if self.base.is_empty() {
+            return self.symbol.clone();
+        }
         if self.provider.is_exchange() {
             return if is_usd_like(&self.quote) { self.base.clone() } else { self.pair_label() };
         }
@@ -113,6 +116,9 @@ impl Instrument {
     /// `BTC/USDT`; a pool's token and chain: `$WIF · Solana`; a stock's
     /// name and code: `苹果 AAPL`, `腾讯控股 700`.
     pub fn pair_label(&self) -> String {
+        if self.base.is_empty() {
+            return self.symbol.clone();
+        }
         if self.provider.is_exchange() {
             return format!("{}/{}", self.base, self.quote);
         }
@@ -131,6 +137,9 @@ impl Instrument {
     /// The dropdown row's name and the dimmed part after it: `BTC` `/USDT`,
     /// `$WIF` ` Solana`, `AAPL` ` 苹果`, `腾讯控股` ` 700`.
     pub fn row_label(&self) -> (String, String) {
+        if self.base.is_empty() {
+            return (self.symbol.clone(), String::new());
+        }
         if self.provider.is_exchange() {
             return (self.base.clone(), format!("/{}", self.quote));
         }
@@ -156,9 +165,57 @@ pub enum ColorScheme {
     RedUp,
 }
 
+/// Fixed symmetric range for the optional per-watchlist strip. A change
+/// to the range never changes the underlying reference price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WatchScale {
+    Tenth,
+    Half,
+    One,
+    Five,
+}
+
+impl WatchScale {
+    pub const CHOICES: [Option<Self>; 5] =
+        [None, Some(Self::Tenth), Some(Self::Half), Some(Self::One), Some(Self::Five)];
+
+    pub fn limit(self) -> f64 {
+        match self {
+            Self::Tenth => 0.1,
+            Self::Half => 0.5,
+            Self::One => 1.,
+            Self::Five => 5.,
+        }
+    }
+
+    pub fn label(self) -> String {
+        format!("±{}%", self.limit())
+    }
+}
+
 /// Decimals of a tick size past this are taken as unknown; exchanges quote no
 /// finer than 10^-13.
 const MAX_DECIMALS: u8 = 18;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub fn dark(self, system: bool) -> bool {
+        match self {
+            Self::System => system,
+            Self::Light => false,
+            Self::Dark => true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -171,12 +228,21 @@ pub struct Settings {
     /// Use the official CLI’s current Tonghuashun session.
     pub ths_enabled: bool,
     pub watchlist: Vec<Instrument>,
+    /// Inactive pairs and their previous positions in the shared list.
+    /// Never part of subscriptions, the agent's watchlist or the ticker.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) saved_pairs: BTreeMap<ProviderId, Vec<(usize, Instrument)>>,
     pub show_symbol: bool,
     pub show_change: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_scale: Option<WatchScale>,
     /// The bar shows the total holdings instead of a pinned entry (which is
     /// then unpinned: the bar shows one thing).
     pub holdings_in_bar: bool,
     pub color_scheme: ColorScheme,
+    pub appearance: Appearance,
+    /// Cover balances on surfaces the user opens while working elsewhere.
+    pub cover_balances: bool,
     /// Check for, download and apply updates on its own (`update.rs`).
     pub auto_update: bool,
     /// AI agents may read data and maintain manual holdings (`agent`).
@@ -191,6 +257,7 @@ impl Default for Settings {
             currency: crate::currency::Currency::default(),
             exchange: ProviderId::Binance,
             ths_enabled: false,
+            saved_pairs: BTreeMap::new(),
             watchlist: vec![
                 Instrument::preset("BTC", true),
                 Instrument::preset("ETH", false),
@@ -198,8 +265,11 @@ impl Default for Settings {
             ],
             show_symbol: true,
             show_change: false,
+            watch_scale: None,
             holdings_in_bar: false,
             color_scheme: ColorScheme::GreenUp,
+            appearance: Appearance::System,
+            cover_balances: false,
             auto_update: true,
             agent_access: false,
             language: Language::System,
@@ -208,9 +278,64 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Normalizes and checks settings coming from the settings window. Pairs
-    /// of another exchange than the one picked are dropped: picking another
-    /// one takes them off the watchlist.
+    /// Offer three different market clocks on first launch, without any
+    /// account, holding or synthetic quotes. Keep this distinct from field
+    /// defaults: an omitted watch_scale in a saved profile means "off".
+    pub(crate) fn first_run() -> Self {
+        let mut settings = Self { watch_scale: Some(WatchScale::One), ..Self::default() };
+        let source = ProviderId::Eastmoney.provider();
+        for (symbol, name) in [("118.AU9999", "Au99.99"), ("150.110022", "易方达消费行业股票")]
+        {
+            let mut item = source.bare(symbol).expect("public watchlist instrument");
+            item.name = Some(name.into());
+            settings.watchlist.push(item);
+        }
+        settings
+    }
+
+    /// Stage a change in the preferences copy. The validated save is atomic,
+    /// including the capacity check after shared symbols have been added.
+    pub fn switch_exchange(&mut self, next: ProviderId) {
+        if self.exchange == next {
+            return;
+        }
+        let previous = self.exchange;
+        let mut retained = Vec::new();
+        let mut shared = Vec::new();
+        for (index, item) in self.watchlist.drain(..).enumerate() {
+            if item.provider == previous {
+                retained.push((index, item));
+            } else {
+                shared.push(item);
+            }
+        }
+        if retained.is_empty() {
+            self.saved_pairs.remove(&previous);
+        } else {
+            self.saved_pairs.insert(previous, retained);
+        }
+        let has_pin = self.holdings_in_bar || shared.iter().any(|item| item.pinned);
+        for (index, mut pair) in self.saved_pairs.remove(&next).unwrap_or_default() {
+            if pair.provider != next {
+                continue;
+            }
+            pair.pinned &= !has_pin;
+            shared.insert(index.min(shared.len()), pair);
+        }
+        self.watchlist = shared;
+        self.exchange = next;
+    }
+
+    pub fn pair_count(&self, exchange: ProviderId) -> usize {
+        if self.exchange == exchange {
+            self.watchlist.iter().filter(|item| item.provider == exchange).count()
+        } else {
+            self.saved_pairs.get(&exchange).map_or(0, Vec::len)
+        }
+    }
+
+    /// The active watchlist contains only one exchange's pairs. The
+    /// settings view parks the others via switch_exchange before saving.
     pub fn validated(mut self) -> Result<Self, String> {
         if !self.exchange.is_exchange() {
             return Err(t!("error.unsupportedExchange", name = self.exchange.name()));
@@ -265,7 +390,7 @@ impl Settings {
     }
 }
 
-/// Reads settings; a missing or corrupt file yields defaults.
+/// Only a missing configuration starts a new watchlist.
 pub fn load(path: &Path) -> Settings {
     match fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
@@ -275,17 +400,33 @@ pub fn load(path: &Path) -> Settings {
                 Settings::default()
             }
         },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Settings::first_run(),
         Err(e) => {
-            if e.kind() != io::ErrorKind::NotFound {
-                log::warn!("cannot read settings: {e}");
-            }
+            log::warn!("cannot read settings: {e}");
             Settings::default()
         }
     }
 }
 
+pub(crate) fn preserve_unreadable(
+    path: &Path,
+    valid: impl FnOnce(&[u8]) -> bool,
+) -> io::Result<()> {
+    match fs::read(path) {
+        Ok(data) if valid(&data) => Ok(()),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, t!("error.originalProtected"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Writes through a temp file so a crash never leaves half a JSON document.
 pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
+    // A corrupt file loads into a usable default window. That window may
+    // not replace the only copy of the user's settings on the next edit.
+    preserve_unreadable(path, |data| {
+        serde_json::from_slice::<Settings>(data).ok().and_then(|old| old.validated().ok()).is_some()
+    })?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -299,9 +440,31 @@ pub struct Quote {
     pub last: f64,
     /// Reference price (24h ago, previous close or previous NAV); zero when unknown.
     pub open: f64,
+    /// The range delivered together with this specific price and session.
+    /// Its endpoints are not local observations or a guessed opening candle.
+    pub range: Option<PriceRange>,
     /// Set outside the regular session (US stocks).
     pub session: Option<Session>,
     pub time: QuoteTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PriceRange {
+    pub low: f64,
+    pub high: f64,
+}
+
+impl PriceRange {
+    pub fn new(low: f64, last: f64, high: f64) -> Option<Self> {
+        (0. < low && low <= last && last <= high && high.is_finite()).then_some(Self { low, high })
+    }
+    pub fn from_stats(stats: crate::market::Stats) -> Option<Self> {
+        Self::new(stats.low?, stats.last, stats.high?)
+    }
+    pub fn fraction(self, price: f64) -> Option<f64> {
+        (self.high > self.low && (self.low..=self.high).contains(&price))
+            .then(|| (price - self.low) / (self.high - self.low))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -330,6 +493,11 @@ pub enum Status {
     #[default]
     Connecting,
     Live,
+    /// Only some polled symbols failed. Their last prices are not current.
+    Partial {
+        count: usize,
+        retry_in_secs: u64,
+    },
     /// The connection failed; the next attempt is this far off.
     Retrying {
         retry_in_secs: u64,
@@ -346,9 +514,13 @@ impl Status {
             Self::Idle | Self::Live => String::new(),
             Self::Paused => t!("status.paused").to_owned(),
             Self::Connecting => t!("status.connecting", source = source),
+            Self::Partial { count, retry_in_secs } => {
+                t!("status.partial", source = source, count = count, seconds = retry_in_secs)
+            }
             Self::Retrying { retry_in_secs } => {
                 t!("status.retrying", source = source, seconds = retry_in_secs)
             }
+            Self::NoCredentials if crate::app::PREVIEW => t!("status.preview", source = source),
             Self::NoCredentials => t!("status.noCredentials", source = source),
         }
     }
@@ -362,6 +534,9 @@ pub struct FeedControl {
     /// Bit set of reasons the machine is not being looked at (see `platform::Pause`).
     pub paused: u8,
     pub credentials: Credentials,
+    account_epoch: BTreeMap<ProviderId, u64>,
+    ths_enabled: bool,
+    connection_epoch: u64,
     /// The holdings window is open: holdings refresh often.
     pub holdings_open: bool,
     /// Manual records also need portfolio display exchange rates.
@@ -371,8 +546,59 @@ pub struct FeedControl {
     pub holdings_wanted: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AccountEpoch {
+    pub identity: u64,
+    connection: u64,
+}
+
+/// Closed history and quote streams share the same source boundary.
+/// Link interruptions do not revoke a completed reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceAccess {
+    pub enabled: bool,
+    revision: u64,
+}
+
+impl FeedControl {
+    pub(crate) fn access(&self, provider: ProviderId) -> SourceAccess {
+        SourceAccess {
+            enabled: self.enabled(provider),
+            revision: self.chart_epoch(provider).identity,
+        }
+    }
+
+    pub(crate) fn enabled(&self, provider: ProviderId) -> bool {
+        match provider {
+            ProviderId::Ths => self.ths_enabled,
+            ProviderId::Longbridge => self.credentials.longbridge.is_some(),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn chart_epoch(&self, provider: ProviderId) -> AccountEpoch {
+        let mut epoch = self.account_epoch(provider);
+        // Public exchange sockets are independent of private wallets.
+        if provider.is_exchange() {
+            epoch.identity = 0;
+        }
+        epoch
+    }
+
+    pub(crate) fn account_epoch(&self, provider: ProviderId) -> AccountEpoch {
+        AccountEpoch {
+            identity: self.account_epoch.get(&provider).copied().unwrap_or_default(),
+            connection: self.connection_epoch,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct QuoteTime {
+    pub(crate) intraday: bool,
+    /// Source valuation date of the previous published NAV. Never infer
+    /// this from the weekday or the current date.
+    pub(crate) previous_nav: Option<f64>,
     pub received: f64,
     pub source: Option<f64>,
     pub(crate) recorded_at: Option<std::time::Instant>,
@@ -399,28 +625,43 @@ pub struct Model {
     pub exchange_rates: crate::currency::ExchangeRates,
     /// By instrument id.
     pub quotes: HashMap<String, Quote>,
+    pub(crate) tape: crate::tape::Tape,
+    pub(crate) valuations: crate::valuation::Journal,
     pub feeds: Feeds,
     /// Holdings of each exchange with an API key.
     pub accounts: BTreeMap<ProviderId, portfolio::Account>,
     pub manual: crate::manual::Store,
     pub(crate) alerts: crate::alerts::Store,
-    /// Quotes recorded before the last resume cannot set an alert direction.
-    pub(crate) alert_quotes_since: Option<std::time::Instant>,
+    /// The last resume invalidates cached readings and in-flight requests.
+    pub(crate) resumed_at: Option<std::time::Instant>,
 }
 
 impl Model {
+    fn invalidate_source(&mut self, provider: ProviderId, enabled: bool) {
+        // Preserve the last known price for display, but it is no longer
+        // eligible for an alert, a fresh mark or a new reference price.
+        if let Some(feed) = self.feeds.get_mut(&provider) {
+            feed.stale = true;
+            feed.failed.clear();
+            feed.status = if enabled { Status::Connecting } else { Status::NoCredentials };
+        }
+        self.tape.interrupt(&self.settings.watchlist, Some(provider));
+    }
+
     pub fn portfolio(&self) -> portfolio::Portfolio {
-        let prices = crate::manual::Prices {
-            quotes: &self.quotes,
-            feeds: &self.feeds,
-            rates: &self.exchange_rates,
-        };
+        self.portfolio_in(self.settings.currency)
+    }
+
+    /// A workspace can temporarily inspect another unit without changing
+    /// the menu, the agent API or the saved preference. Always start in USD.
+    pub fn portfolio_in(&self, currency: crate::currency::Currency) -> portfolio::Portfolio {
+        let prices = self.manual_prices();
         portfolio::Portfolio::of(
             &self.accounts,
             self.manual.entries.iter().map(|entry| entry.valued(&prices)),
             self.manual.error.as_deref(),
         )
-        .converted(self.exchange_rates.valuation(self.settings.currency))
+        .converted(self.exchange_rates.valuation(currency))
     }
 
     pub fn symbols(&self) -> BTreeMap<ProviderId, Vec<String>> {
@@ -449,13 +690,17 @@ impl Model {
     pub fn quote_predates_feed(&self, id: &str, provider: ProviderId) -> bool {
         let since = self.feeds.get(&provider).and_then(|feed| feed.live_since);
         self.quotes.get(id).is_some_and(|quote| {
-            quote.time.recorded_at < since || quote.time.recorded_at < self.alert_quotes_since
+            quote.time.recorded_at < since || quote.time.recorded_at < self.resumed_at
         })
     }
 
-    /// Whether prices from `provider` may be old.
-    pub fn stale(&self, provider: ProviderId) -> bool {
-        self.feeds.get(&provider).is_some_and(|feed| feed.stale)
+    pub fn manual_prices(&self) -> crate::manual::Prices<'_> {
+        crate::manual::Prices {
+            quotes: &self.quotes,
+            feeds: &self.feeds,
+            rates: &self.exchange_rates,
+            resumed: self.resumed_at,
+        }
     }
 }
 
@@ -465,13 +710,17 @@ pub struct Shared {
     pub render_pending: AtomicBool,
     pub settings_path: PathBuf,
     credentials: Mutex<Credentials>,
-    pub credentials_path: PathBuf,
+    credentials_path: PathBuf,
 }
 
 impl Shared {
     pub(crate) fn set_paused(&self, bit: u8, paused: bool) {
         // Serialize a pause with alert evaluation on the feed thread.
         let mut model = self.model();
+        if paused {
+            let Model { tape, settings, .. } = &mut *model;
+            tape.interrupt(&settings.watchlist, None);
+        }
         self.control.send_if_modified(|control| {
             let before = control.paused;
             if paused {
@@ -479,8 +728,16 @@ impl Shared {
             } else {
                 control.paused &= !bit;
             }
+            if before == 0 && control.paused != 0 {
+                // A quick sleep and wake can be coalesced into a single watch
+                // update. Invalidate in-flight replies even in that case.
+                control.connection_epoch = control.connection_epoch.wrapping_add(1);
+                for h in model.accounts.values_mut().filter_map(|a| a.holdings.as_mut()) {
+                    h.interrupt();
+                }
+            }
             if before != 0 && control.paused == 0 {
-                model.alert_quotes_since = Some(std::time::Instant::now());
+                model.resumed_at = Some(std::time::Instant::now());
             }
             control.paused != before
         });
@@ -500,6 +757,8 @@ impl Shared {
 
     /// Publish subscriptions while still holding the lock that protects their sources.
     pub(crate) fn publish_instruments(&self, model: &mut MutexGuard<'_, Model>) {
+        let Model { tape, settings, .. } = &mut **model;
+        tape.follow(settings);
         let kept: HashSet<_> = model
             .quotes
             .keys()
@@ -508,9 +767,27 @@ impl Shared {
             .collect();
         model.quotes.retain(|id, _| kept.contains(id));
         let symbols = model.symbols();
+        for (source, feed) in &mut model.feeds {
+            if !feed.failed.is_empty() {
+                feed.failed.retain(|id, _| {
+                    symbols.get(source).is_some_and(|list| {
+                        list.iter().any(|s| crate::market::instrument_id(*source, s) == *id)
+                    })
+                });
+            }
+        }
         let manual_holdings = !model.manual.entries.is_empty();
         self.control.send_if_modified(|control| {
-            let changed = control.symbols != symbols || control.manual_holdings != manual_holdings;
+            let source_changed = control.ths_enabled != model.settings.ths_enabled;
+            if source_changed {
+                control.ths_enabled = model.settings.ths_enabled;
+                model.invalidate_source(ProviderId::Ths, control.ths_enabled);
+                let epoch = control.account_epoch.entry(ProviderId::Ths).or_default();
+                *epoch = epoch.wrapping_add(1);
+            }
+            let changed = source_changed
+                || control.symbols != symbols
+                || control.manual_holdings != manual_holdings;
             control.symbols = symbols;
             control.manual_holdings = manual_holdings;
             changed
@@ -540,20 +817,27 @@ impl Shared {
         };
         let (control, rx) = watch::channel(FeedControl {
             symbols: feed_symbols(&settings, &manual, &alerts),
+            ths_enabled: settings.ths_enabled,
             credentials: credentials.clone(),
             manual_holdings: !manual.entries.is_empty(),
             ..FeedControl::default()
         });
         let shared = Self {
             model: Mutex::new(Model {
+                tape: crate::tape::Tape::new(&settings),
+                valuations: Default::default(),
                 settings,
                 exchange_rates,
                 quotes: HashMap::new(),
                 feeds: Feeds::new(),
-                accounts: BTreeMap::new(),
+                accounts: credentials
+                    .exchanges
+                    .keys()
+                    .map(|&p| (p, portfolio::Account::new(p)))
+                    .collect(),
                 manual,
                 alerts,
-                alert_quotes_since: None,
+                resumed_at: None,
             }),
             control,
             render_pending: AtomicBool::new(false),
@@ -562,6 +846,51 @@ impl Shared {
             credentials_path,
         };
         (shared, rx)
+    }
+
+    /// Save a candidate before publishing it. The lock also serializes a
+    /// background token renewal with a UI edit to a different source.
+    pub(crate) fn edit_credentials(&self, edit: impl FnOnce(&mut Credentials)) -> io::Result<bool> {
+        let mut stored = self.credentials();
+        let mut next = stored.clone();
+        edit(&mut next);
+        if *stored == next {
+            return Ok(false);
+        }
+        crate::credentials::save(&self.credentials_path, &next)?;
+        let mut m = self.model();
+        // Clear the old equity in the same critical section that changes
+        // its generation. A slow reply cannot repopulate a removed account.
+        self.control.send_modify(|control| {
+            for provider in ProviderId::EXCHANGES {
+                let new = next.exchanges.get(&provider);
+                if stored.exchanges.get(&provider) != new {
+                    m.valuations.clear();
+                    let epoch = control.account_epoch.entry(provider).or_default();
+                    *epoch = epoch.wrapping_add(1);
+                    if new.is_some() {
+                        m.accounts.insert(provider, portfolio::Account::new(provider));
+                    } else {
+                        m.accounts.remove(&provider);
+                    }
+                }
+            }
+            for (provider, changed) in [
+                (ProviderId::Longbridge, stored.longbridge != next.longbridge),
+                (ProviderId::DexScreener, stored.coingecko != next.coingecko),
+            ] {
+                if changed {
+                    if provider == ProviderId::Longbridge {
+                        m.invalidate_source(provider, next.longbridge.is_some());
+                    }
+                    let epoch = control.account_epoch.entry(provider).or_default();
+                    *epoch = epoch.wrapping_add(1);
+                }
+            }
+            control.credentials = next.clone();
+        });
+        *stored = next;
+        Ok(true)
     }
 
     pub fn credentials(&self) -> MutexGuard<'_, Credentials> {
@@ -577,6 +906,53 @@ impl Shared {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reported_ranges_must_contain_the_last_price_and_may_exclude_the_reference() {
+        for (low, last, high) in [
+            (0., 100., 110.),
+            (99., 98., 110.),
+            (99., 111., 110.),
+            (f64::NAN, 100., 110.),
+            (99., f64::NAN, 110.),
+            (99., 100., f64::INFINITY),
+        ] {
+            assert_eq!(PriceRange::new(low, last, high), None);
+        }
+        assert_eq!(PriceRange::new(100., 100., 100.).unwrap().fraction(100.), None);
+        let span = PriceRange::new(98., 100., 106.).unwrap();
+        assert_eq!(span.fraction(100.), Some(0.25));
+        assert_eq!(span.fraction(91.), None);
+    }
+
+    #[test]
+    fn settings_and_keys_reject_unreadable_originals_without_changing_live_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let keys = dir.path().join("credentials.json");
+        let broken = b"{incomplete";
+        std::fs::write(&settings, broken).unwrap();
+        std::fs::write(&keys, broken).unwrap();
+        assert!(save(&settings, &Settings::default()).is_err());
+        assert_eq!(std::fs::read(&settings).unwrap(), broken);
+        let (shared, observer) =
+            Shared::new(Settings::default(), settings, Credentials::default(), keys.clone());
+        let insert = |next: &mut Credentials| {
+            next.exchanges.insert(
+                ProviderId::Okx,
+                crate::credentials::ApiKey {
+                    key: "unused".into(),
+                    secret: "fixture".into(),
+                    passphrase: None,
+                },
+            );
+        };
+        assert!(shared.edit_credentials(insert).is_err());
+        assert!(shared.credentials().exchanges.is_empty());
+        assert!(shared.model().accounts.is_empty());
+        assert!(!observer.has_changed().unwrap());
+        assert_eq!(std::fs::read(&keys).unwrap(), broken);
+    }
+
     // contract: UI and HTTP writers publish the subscriptions belonging to
     // their state before the next instrument mutation can proceed.
     #[test]
@@ -585,8 +961,7 @@ mod tests {
             sync::{Arc, mpsc},
             time::Duration,
         };
-        let dir =
-            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let (shared, _receiver) = Shared::new(
             Settings::default(),
             dir.path().join("settings.json"),
@@ -680,6 +1055,30 @@ mod tests {
         let mut stocks = settings.clone();
         stocks.exchange = ProviderId::Longbridge;
         assert!(stocks.validated().is_err());
+    }
+
+    #[test]
+    fn inactive_pairs_round_trip_in_place_without_subscribing_or_stealing_a_pin() {
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        let mut gold = ProviderId::Eastmoney.provider().bare("118.AU9999").unwrap();
+        gold.name = Some("黄金".into());
+        settings.watchlist.insert(1, gold.clone());
+        let original = settings.clone().validated().unwrap();
+        settings.switch_exchange(ProviderId::Okx);
+        let mut next = settings.validated().unwrap();
+        assert_eq!(next.pair_count(ProviderId::Binance), 3);
+        assert!(!next.symbols().contains_key(&ProviderId::Binance));
+        assert_eq!(next.watchlist.len(), 1);
+        let bytes = serde_json::to_vec(&next).unwrap();
+        next = serde_json::from_slice(&bytes).unwrap();
+        next.switch_exchange(ProviderId::Binance);
+        assert_eq!(next.clone().validated().unwrap(), original);
+        next.switch_exchange(ProviderId::Bybit);
+        next.watchlist[0].pinned = true;
+        next.switch_exchange(ProviderId::Binance);
+        let next = next.validated().unwrap();
+        assert_eq!(next.pinned().unwrap().id(), gold.id());
+        assert_eq!(next.watchlist.len(), original.watchlist.len());
     }
 
     // The bar shows one thing: the total holdings take the pinned entry's place.

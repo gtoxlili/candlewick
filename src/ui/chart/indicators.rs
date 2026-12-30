@@ -63,69 +63,81 @@ pub struct IndicatorSeries {
     /// Bollinger Bands only.
     pub upper: Option<Vec<f64>>,
     pub lower: Option<Vec<f64>>,
+    /// Rolling state just BEFORE the last candle. Repeated updates use
+    /// exactly the same operations as a full rebuild, with no drift.
+    prefix: Accumulator,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct Accumulator {
+    sum: f64,
+    squares: f64,
+}
+
+impl IndicatorSeries {
+    pub fn replace_last(&mut self, candles: &[Candle]) {
+        debug_assert_eq!(self.values.len(), candles.len());
+        if let Some(i) = candles.len().checked_sub(1) {
+            self.write(i, candles, self.prefix);
+        }
+    }
+
+    fn write(&mut self, i: usize, candles: &[Candle], mut rolling: Accumulator) -> Accumulator {
+        let period = IndicatorSpec::clamped_period(self.spec.period);
+        let n = period as f64;
+        let close = candles[i].close;
+        if self.spec.kind == IndicatorKind::Exponential && i >= period {
+            let weight = 2. / (n + 1.);
+            self.values[i] = close * weight + self.values[i - 1] * (1. - weight);
+            return rolling;
+        }
+        rolling.sum += close;
+        rolling.squares += close * close;
+        if i >= period {
+            let gone = candles[i - period].close;
+            rolling.sum -= gone;
+            rolling.squares -= gone * gone;
+        }
+        if i + 1 >= period {
+            let mean = rolling.sum / n;
+            self.values[i] = mean;
+            if let (Some(upper), Some(lower)) = (&mut self.upper, &mut self.lower) {
+                let mut variance = rolling.squares / n - mean * mean;
+                // For a very tight range on a large price, E[x²] − E[x]²
+                // loses significant digits. Only that window needs a
+                // centred second pass, bounded by MAX_PERIOD.
+                if variance <= mean * mean * 1e-7 || !variance.is_finite() {
+                    let window = &candles[i + 1 - period..=i];
+                    variance = window.iter().map(|c| (c.close - mean).powi(2)).sum::<f64>() / n;
+                }
+                let dev = variance.sqrt() * BOLL_MULT;
+                upper[i] = mean + dev;
+                lower[i] = mean - dev;
+            }
+        }
+        rolling
+    }
 }
 
 /// `candles` oldest first, the forming one last.
 pub fn compute(spec: &IndicatorSpec, candles: &[Candle]) -> IndicatorSeries {
     let n = candles.len();
-    let period = IndicatorSpec::clamped_period(spec.period);
-    let mut values = vec![f64::NAN; n];
-    match spec.kind {
-        IndicatorKind::Simple => {
-            let mut sum = 0.0;
-            for i in 0..n {
-                sum += candles[i].close;
-                if i >= period {
-                    sum -= candles[i - period].close;
-                }
-                if i >= period - 1 {
-                    values[i] = sum / period as f64;
-                }
-            }
-            IndicatorSeries { spec: spec.clone(), values, upper: None, lower: None }
+    let band = || (spec.kind == IndicatorKind::Bollinger).then(|| vec![f64::NAN; n]);
+    let mut series = IndicatorSeries {
+        spec: spec.clone(),
+        values: vec![f64::NAN; n],
+        upper: band(),
+        lower: band(),
+        prefix: Accumulator::default(),
+    };
+    let mut prefix = Accumulator::default();
+    for i in 0..n {
+        if i + 1 == n {
+            series.prefix = prefix;
         }
-        IndicatorKind::Exponential => {
-            let k = 2.0 / (period as f64 + 1.0);
-            let mut sum = 0.0;
-            for i in 0..n {
-                let close = candles[i].close;
-                if i < period {
-                    sum += close;
-                    if i == period - 1 {
-                        values[i] = sum / period as f64;
-                    }
-                } else {
-                    values[i] = close * k + values[i - 1] * (1.0 - k);
-                }
-            }
-            IndicatorSeries { spec: spec.clone(), values, upper: None, lower: None }
-        }
-        IndicatorKind::Bollinger => {
-            let mut upper = vec![f64::NAN; n];
-            let mut lower = vec![f64::NAN; n];
-            let mut sum = 0.0;
-            let mut squares = 0.0;
-            for i in 0..n {
-                let close = candles[i].close;
-                sum += close;
-                squares += close * close;
-                if i >= period {
-                    let gone = candles[i - period].close;
-                    sum -= gone;
-                    squares -= gone * gone;
-                }
-                if i >= period - 1 {
-                    let mean = sum / period as f64;
-                    let variance = (squares / period as f64 - mean * mean).max(0.0);
-                    let dev = variance.sqrt() * BOLL_MULT;
-                    values[i] = mean;
-                    upper[i] = mean + dev;
-                    lower[i] = mean - dev;
-                }
-            }
-            IndicatorSeries { spec: spec.clone(), values, upper: Some(upper), lower: Some(lower) }
-        }
+        prefix = series.write(i, candles, prefix);
     }
+    series
 }
 
 #[cfg(test)]
@@ -145,6 +157,8 @@ mod tests {
                 high: close + 0.5,
                 low: close - 0.5,
                 close: *close,
+                turnover: Default::default(),
+                origin: Default::default(),
             })
             .collect()
     }
@@ -271,6 +285,41 @@ mod tests {
         assert_values(&short.values, &expected.values);
         let long = compute(&spec(IndicatorKind::Simple, 999), &candles());
         assert_values(&long.values, &[f64::NAN; 12]);
+    }
+
+    #[test]
+    fn live_replacements_are_identical_to_a_fresh_series_including_warmup() {
+        for kind in [IndicatorKind::Simple, IndicatorKind::Exponential, IndicatorKind::Bollinger] {
+            for period in [2, 5, 11, 12, 13] {
+                let mut bars = candles();
+                let spec = spec(kind, period);
+                let mut series = compute(&spec, &bars);
+                for i in 0..200 {
+                    bars.last_mut().unwrap().close = 43. + (i % 19) as f64 * 0.19;
+                    series.replace_last(&bars);
+                    let check = compute(&spec, &bars);
+                    assert_values(&series.values, &check.values);
+                    if let Some(v) = &series.lower {
+                        assert_values(v, check.lower.as_ref().unwrap());
+                        assert_values(
+                            series.upper.as_ref().unwrap(),
+                            check.upper.as_ref().unwrap(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_real_range_survives_a_large_quote() {
+        let mut bars = candles();
+        for (i, bar) in bars.iter_mut().enumerate() {
+            bar.close = 1_000_000_000. + if i % 2 == 0 { 0.125 } else { -0.125 };
+        }
+        let series = compute(&spec(IndicatorKind::Bollinger, 4), &bars);
+        assert_eq!(series.upper.as_ref().unwrap()[11], 1_000_000_000.25);
+        assert_eq!(series.lower.as_ref().unwrap()[11], 999_999_999.75);
     }
 
     #[test]

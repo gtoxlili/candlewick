@@ -57,6 +57,8 @@ pub enum Error {
     NoQuote,
     #[error("{}", t!("alerts.equalPrice"))]
     EqualPrice,
+    #[error("{}", t!("alerts.changedSide"))]
+    ChangedSide,
     #[error("{}", t!("alerts.limit", max = MAX_ALERTS))]
     Limit,
     #[error("{}", t!("alerts.notFound"))]
@@ -135,6 +137,11 @@ impl Store {
         self.entries.iter().find(|alert| alert.instrument.id() == id).map(|alert| &alert.instrument)
     }
 
+    pub(crate) fn all(&self) -> Result<&[Alert], Error> {
+        self.available()?;
+        Ok(&self.entries)
+    }
+
     fn available(&self) -> Result<(), Error> {
         match &self.error {
             Some(error) => Err(Error::Unavailable(error.clone())),
@@ -200,7 +207,7 @@ impl Store {
 }
 
 impl Alert {
-    fn reached(&self, price: f64) -> bool {
+    pub(crate) fn reached(&self, price: f64) -> bool {
         match self.direction {
             Direction::Above => price >= self.target,
             Direction::Below => price <= self.target,
@@ -226,16 +233,14 @@ pub(crate) fn baseline(
     instrument: &Instrument,
     live: Option<f64>,
 ) -> Option<f64> {
-    if shared.control.borrow().paused != 0 {
+    let control = shared.control.borrow();
+    if control.paused != 0 || !control.enabled(instrument.provider) {
         return None;
     }
-    let feed = model.feeds.get(&instrument.provider).filter(|feed| feed.accepts_alerts());
-    let quote = model.quotes.get(&instrument.id()).filter(|quote| {
-        feed.is_some_and(|feed| quote.time.recorded_at >= feed.live_since)
-            && quote.time.recorded_at >= model.alert_quotes_since
-            && valid_price(quote.last)
-    });
-    quote.map(|quote| quote.last).or(live.filter(|price| valid_price(*price)))
+    model
+        .current_quote(instrument, &instrument.id())
+        .map(|quote| quote.last)
+        .or(live.filter(|price| valid_price(*price)))
 }
 
 fn direction(
@@ -260,20 +265,32 @@ fn direction(
 
 pub(crate) fn list(shared: &Shared, instrument_id: Option<&str>) -> Result<Vec<Alert>, Error> {
     let model = shared.model();
-    model.alerts.available()?;
     Ok(model
         .alerts
-        .entries
+        .all()?
         .iter()
         .filter(|alert| instrument_id.is_none_or(|id| alert.instrument.id() == id))
         .cloned()
         .collect())
 }
 
+/// The quote the user saw when confirming a threshold. A plain absolute
+/// threshold has no rendered direction to protect.
+pub(crate) struct Target {
+    pub price: f64,
+    pub displayed: Option<f64>,
+}
+
+impl From<f64> for Target {
+    fn from(price: f64) -> Self {
+        Self { price, displayed: None }
+    }
+}
+
 pub(crate) fn create(
     shared: &Shared,
     mut instrument: Instrument,
-    target: f64,
+    Target { price: target, displayed }: Target,
     live: Option<f64>,
 ) -> Result<Alert, Error> {
     shared.update_instruments(|model| {
@@ -287,6 +304,14 @@ pub(crate) fn create(
             .validate(&mut instrument)
             .map_err(Error::InvalidInstrument)?;
         let direction = direction(shared, model, &instrument, target, live)?;
+        // Check inside the same critical section as reading the current
+        // quote, saving the rule and publishing its subscription. A feed
+        // update cannot reverse a displayed direction between these steps.
+        if let Some(shown) = displayed
+            && (shown == target || (shown < target) != (direction == Direction::Above))
+        {
+            return Err(Error::ChangedSide);
+        }
         let mut bytes = [0u8; 16];
         SystemRandom::new()
             .fill(&mut bytes)
@@ -327,21 +352,24 @@ pub(crate) fn post(app: &App, alert: Alert) {
     let Some(trigger) = alert.triggered else { return };
     app.on_gpui(move |cx| {
         let instrument = alert.instrument.pair_label();
-        let price = format::price(
-            trigger.price,
-            format::decimals(trigger.price, alert.instrument.decimals),
-        );
+        let price = format::threshold(trigger.price, alert.instrument.decimals);
+        let target = format::threshold(alert.target, alert.instrument.decimals);
         let title = match alert.direction {
-            Direction::Above => t!("alerts.roseTo", instrument = instrument, price = price),
-            Direction::Below => t!("alerts.fellTo", instrument = instrument, price = price),
+            Direction::Above => t!("alerts.roseTo", instrument = instrument, price = target),
+            Direction::Below => t!("alerts.fellTo", instrument = instrument, price = target),
         };
         let time_ms = trigger.source_time.unwrap_or(trigger.fired_at);
-        let local = format::local_time_parts((time_ms / 1000.).floor() as i64);
+        let local = crate::calendar::local((time_ms / 1000.).floor() as i64);
         let time = format!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
             local.year, local.month, local.day, local.hour, local.minute, local.second
         );
-        let body = if trigger.source_time.is_some() {
+        let source = alert.instrument.metadata().price_kind;
+        let body = if let Some(day) = source.nav_day(trigger.source_time) {
+            let date = crate::calendar::civil(day);
+            let date = format!("{:04}-{:02}-{:02}", date.year, date.month, date.day);
+            t!("alerts.navDate", price = price, date = date)
+        } else if trigger.source_time.is_some() {
             t!("alerts.quoteTime", price = price, time = time)
         } else {
             t!("alerts.receivedTime", price = price, time = time)
@@ -356,20 +384,20 @@ pub(crate) fn post(app: &App, alert: Alert) {
 }
 
 pub(crate) fn init(app: &App, cx: &mut gpui_kit::App) {
-    cx.set_app_identity(crate::app::IDENTIFIER, "Candlewick");
+    cx.set_app_identity(crate::app::IDENTIFIER, crate::app::NAME);
     let app = app.clone();
     cx.on_system_notification_response(move |response, _| {
         let Some(id) = response.tag.strip_prefix(TAG_PREFIX) else { return };
-        let instrument_id = app
+        let route = app
             .shared()
             .model()
             .alerts
             .entries
             .iter()
             .find(|alert| alert.id == id)
-            .map(|alert| alert.instrument.id());
-        if let Some(instrument_id) = instrument_id
-            && let Err(error) = crate::window::show_instrument(&app, &instrument_id)
+            .map(crate::window::Route::alert);
+        if let Some(route) = route
+            && let Err(error) = crate::window::show(&app, route)
         {
             log::warn!("cannot open chart for price alert {id}: {error}");
         }

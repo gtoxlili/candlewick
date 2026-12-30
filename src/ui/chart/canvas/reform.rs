@@ -9,7 +9,7 @@
 //!
 //! An interval that still has to load holds the picture on screen, dimmed, until
 //! its history arrives. One that takes too long, and a chart whose data goes
-//! away, lets the picture sink into the loading wave instead.
+//! away, fades it to a static waiting state.
 
 use gpui_kit::{SpringConfig, SpringState};
 
@@ -28,7 +28,7 @@ const DIM_FROM: f64 = 120.0;
 pub(super) const DIMMED: f64 = 420.0;
 const DIM_DEPTH: f64 = 0.5;
 /// After this long without the new interval's history, the held picture gives
-/// way to the loading wave.
+/// way to a static waiting state.
 pub(super) const PATIENCE: f64 = 1500.0;
 /// Pixels between the samples a re-forming line is drawn through.
 const LINE_STEP: f64 = 2.0;
@@ -51,9 +51,9 @@ pub(super) struct Picture {
     /// The time labels shown, each with the span it reads for.
     pub times: Vec<(Tick, f64)>,
     /// The value range drawn.
-    pub range: (f64, f64),
-    /// The feed it showed.
-    pub series: u64,
+    pub axis: super::super::scale::PriceAxis,
+    /// Indices at which a new continuous stretch begins.
+    pub breaks: Vec<usize>,
 }
 
 /// What the chart draws in place of the data, or on the way to it.
@@ -66,13 +66,10 @@ pub(super) enum Scene {
     Reform {
         from: Picture,
         elapsed: f64,
-        /// The value range to glide from; `None` jumps to the new one, for a
-        /// picture of another feed.
-        range: Option<(f64, f64)>,
         /// The dim to brighten from.
         dim: f64,
     },
-    /// A picture with no data behind it, sinking into the loading wave.
+    /// A picture with no data behind it, fading out.
     Fade(Picture),
 }
 
@@ -109,7 +106,7 @@ pub(super) fn range(from: (f64, f64), to: (f64, f64), t: f64) -> (f64, f64) {
         return to;
     }
     let middle = |r: (f64, f64)| (r.0 + r.1) / 2.0;
-    let height = |r: (f64, f64)| (r.1 - r.0).max(1e-12).ln();
+    let height = |r: (f64, f64)| (r.1 - r.0).max(f64::MIN_POSITIVE).ln();
     let m = middle(from) + (middle(to) - middle(from)) * t;
     let h = (height(from) + (height(to) - height(from)) * t).exp();
     (m - h / 2.0, m + h / 2.0)
@@ -298,8 +295,8 @@ mod tests {
         let a = [(0.0, 10.0), (40.0, 30.0), (80.0, 20.0), (120.0, 50.0)];
         let b = [(10.0, 60.0), (60.0, 15.0), (120.0, 40.0)];
         let (mut slopes, mut ac, mut bc) = (Vec::new(), Vec::new(), Vec::new());
-        spline(&a, &mut slopes, &mut ac);
-        spline(&b, &mut slopes, &mut bc);
+        spline(&a, &[], &mut slopes, &mut ac);
+        spline(&b, &[], &mut slopes, &mut bc);
         let mut out = Vec::new();
         for (t, points, controls) in [(0.0, &a[..], &ac), (1.0, &b[..], &bc)] {
             line((&a[..], &ac[..]), (&b[..], &bc[..]), &mut out, |_| t);

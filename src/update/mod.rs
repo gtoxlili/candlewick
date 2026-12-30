@@ -44,7 +44,9 @@ const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How often a ready update looks for its moment, besides every pause change.
 const TICK: Duration = Duration::from_secs(60);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
-/// A stalled download must not hold the updater indefinitely.
+/// Permit a slow, progressing download but give a silent connection
+/// a much shorter deadline than the entire transfer.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 /// What the settings show beside the version.
@@ -379,6 +381,10 @@ fn client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
         .https_only(true)
         .user_agent(concat!("Candlewick/", env!("CARGO_PKG_VERSION")))
         .timeout(timeout)
+        .read_timeout(READ_TIMEOUT.min(timeout))
+        // Verification consumes the archive byte for byte. A future
+        // dependency enabling a decoder must not transform this stream.
+        .no_decompression()
         .build()
 }
 
@@ -395,6 +401,7 @@ async fn check() -> Result<Option<Release>, UpdateError> {
 async fn download(release: &Release) -> Result<Vec<u8>, UpdateError> {
     let response = client(DOWNLOAD_TIMEOUT)?
         .get(release.download_url.clone())
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await?
         .error_for_status()?;

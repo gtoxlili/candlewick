@@ -6,17 +6,31 @@ use gpui_kit::{Div, IntoElement, ParentElement, SharedString, Styled, base::Styl
 /// A labeled settings section.
 pub fn section(title: impl Into<SharedString>, app: &App, cx: &gpui_kit::App) -> Div {
     let p = Palette::current(app, cx);
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(div().px_1().text_sm().font_medium().text_color(p.muted).child(title.into()))
+    div().flex().flex_col().gap_2().child(
+        div()
+            .px_1()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().rounded_full().size(px(5.)).bg(p.glow))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_semibold()
+                    .text_color(p.foreground)
+                    .child(title.into()),
+            ),
+    )
 }
 
 /// A bordered group of settings rows.
 pub fn group(app: &App, cx: &gpui_kit::App) -> Div {
     let p = Palette::current(app, cx);
-    div().flex().flex_col().rounded_xl().border_1().border_color(p.border).bg(p.panel)
+    div().flex().flex_col().flex_shrink_0().rounded(px(9.)).bg(crate::ui::optics::gradient(
+        104.,
+        p.fill,
+        p.panel.opacity(0.54),
+    ))
 }
 
 /// Apply a settings change and return the saved settings or its displayable error.
@@ -53,7 +67,7 @@ pub fn switch_row(
         .px_3()
         .py_2()
         .min_h(px(40.))
-        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(label.clone()))
+        .child(div().min_w_0().whitespace_normal().child(label.clone()))
         .child(
             Switch::new(id)
                 .accessibility_label(label)
@@ -73,7 +87,7 @@ pub fn picker_row(label: impl Into<SharedString>, picker: impl IntoElement) -> D
         .px_3()
         .py_2()
         .min_h(px(40.))
-        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(label.into()))
+        .child(div().flex_1().min_w_0().whitespace_normal().child(label.into()))
         .child(div().flex_shrink_0().child(picker))
 }
 
@@ -97,6 +111,7 @@ pub type CredentialSave = Box<dyn Fn(Vec<String>, &mut gpui_kit::Window, &mut gp
 /// A controlled credential editor; the owner supplies inputs and save/remove actions.
 pub struct CredentialField {
     pub id: &'static str,
+    pub service: SharedString,
     pub label: SharedString,
     pub saved: Option<SharedString>,
     pub editing: bool,
@@ -115,8 +130,8 @@ impl CredentialField {
     /// Render the saved credential or its edit form.
     pub fn render(self, app: &App, cx: &gpui_kit::App) -> Div {
         use gpui_kit::component::{
-            Disableable,
-            button::{Button, ButtonVariants as _},
+            Disableable, WindowExt as _,
+            button::{Button, ButtonVariant, ButtonVariants as _},
             input::Input,
             spinner::Spinner,
         };
@@ -177,11 +192,12 @@ impl CredentialField {
                     .compact()
                     .on_click(move |_, _, _| crate::platform::open_url(&url))
             });
-            let mut save_button = Button::new((self.id, 1usize)).label(t!("settings.save"));
+            let mut save_button =
+                Button::new((self.id, 1usize)).primary().label(t!("settings.save"));
             if self.busy {
                 save_button = save_button.icon(Spinner::new()).loading(true);
             }
-            let incomplete = !self.busy && !complete;
+            let incomplete = !complete;
             let mut actions = div().flex().items_center().gap_2();
             if let Some(link) = link {
                 actions = actions.child(link).child(div().flex_1());
@@ -196,15 +212,20 @@ impl CredentialField {
                             .disabled(self.busy)
                             .on_click(move |_, window, cx| cancel(window, cx)),
                     )
-                    .child(save_button.disabled(incomplete).on_click(move |_, window, cx| {
-                        let values =
-                            states.iter().map(|state| state.read(cx).value().to_string()).collect();
-                        save(values, window, cx);
-                    })),
+                    .child(save_button.disabled(self.busy || incomplete).on_click(
+                        move |_, window, cx| {
+                            let values = states
+                                .iter()
+                                .map(|state| state.read(cx).value().to_string())
+                                .collect();
+                            save(values, window, cx);
+                        },
+                    )),
             );
         } else {
             let edit = self.on_edit;
-            let remove = self.on_remove;
+            let remove = std::rc::Rc::new(self.on_remove);
+            let service = self.service;
             let configured = self.saved.is_some();
             let saved = self.saved.unwrap_or_else(|| t!("settings.holdings.notSet").into());
             let mut row = div()
@@ -231,7 +252,24 @@ impl CredentialField {
                     Button::new((self.id, 3usize))
                         .label(t!("settings.remove"))
                         .disabled(self.busy)
-                        .on_click(move |_, window, cx| remove(window, cx)),
+                        .on_click(move |_, w, cx| {
+                            let action = remove.clone();
+                            let title = t!("settings.removeKey", source = service.clone());
+                            w.open_alert_dialog(cx, move |dialog, _, _| {
+                                let action = action.clone();
+                                dialog
+                                    .confirm()
+                                    .title(title.clone())
+                                    .description(t!("settings.removalNote"))
+                                    .ok_text(t!("settings.remove"))
+                                    .ok_variant(ButtonVariant::Danger)
+                                    .cancel_text(t!("settings.cancel"))
+                                    .on_ok(move |_, w, cx| {
+                                        action(w, cx);
+                                        true
+                                    })
+                            });
+                        }),
                 );
             }
             result = result.child(row);
@@ -241,4 +279,26 @@ impl CredentialField {
         }
         result
     }
+}
+
+/// Visible where native integrations would otherwise be offered.
+pub fn preview(app: &App, cx: &gpui_kit::App) -> Div {
+    let p = Palette::current(app, cx);
+    group(app, cx)
+        .p_3()
+        .gap_2()
+        .child(
+            div()
+                .text_size(px(13.))
+                .font_semibold()
+                .text_color(p.glow)
+                .child(t!("settings.preview.title")),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(p.muted)
+                .whitespace_normal()
+                .child(t!("settings.preview.note")),
+        )
 }

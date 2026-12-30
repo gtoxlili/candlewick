@@ -1,5 +1,5 @@
 //! What the holdings window says about a portfolio: how the money splits,
-//! what moved it, and the figures in the tiles. Pure functions over the
+//! what moved it, and the exposure of open positions. Pure functions over the
 //! app's portfolio, so the window only lays them out.
 
 use crate::portfolio::{Asset, Portfolio, PositionValue};
@@ -11,7 +11,7 @@ const SMALL: f64 = 1.0;
 /// cash last.
 const SERIES: usize = 5;
 
-/// Which stretch of the allocation bar a value is drawn as.
+/// Which slice of the positive-value lens contains a holding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Series {
     One,
@@ -47,20 +47,48 @@ pub enum Name {
     Stablecoins,
 }
 
-/// One stretch of the allocation bar.
+/// One sector of the allocation lens.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Share {
     pub name: Name,
+    /// The actual code for a long localized name on a small lens.
+    pub code: Option<String>,
     pub value: f64,
-    /// Of the total, 0-100.
+    /// Share of known positive values, 0–100.
     pub pct: f64,
     pub series: Series,
 }
 
-/// How the total splits: the largest holdings, the others together, then
-/// stablecoins.
-pub fn allocation(assets: &[Asset], total: f64) -> Vec<Share> {
-    if total.is_nan() || total <= 0.0 {
+/// A liability reduces equity, but does not enlarge an angular sector.
+/// Unvalued quantities have no fabricated weight.
+pub fn positive(assets: &[Asset]) -> f64 {
+    assets.iter().filter_map(|a| a.value).filter(|v| v.is_finite() && *v > 0.).sum()
+}
+
+/// When several sectors are present, rounding one to 100% (or the next
+/// to zero) would imply the others have no value. Check the count as well:
+/// a tiny second holding can fall below the precision of the sum.
+pub fn weight(pct: f64, count: usize, detail: bool) -> String {
+    let (floor, places) = if detail {
+        (0.001, 3)
+    } else if pct < 1. {
+        (0.01, 2)
+    } else {
+        (0.1, 1)
+    };
+    if pct < floor {
+        format!("<{floor}%")
+    } else if count > 1 && pct > 100. - floor {
+        format!(">{:.*}%", places, 100. - floor)
+    } else {
+        format!("{pct:.places$}%")
+    }
+}
+
+pub fn allocation(funds: &Portfolio) -> Vec<Share> {
+    let assets = &funds.assets;
+    let total = positive(assets);
+    if !total.is_finite() || total <= 0.0 {
         return Vec::new();
     }
     let mut shares = Vec::with_capacity(SERIES + 2);
@@ -68,7 +96,7 @@ pub fn allocation(assets: &[Asset], total: f64) -> Vec<Share> {
     let mut others = 0.0;
     let mut cash = 0.0;
     for asset in assets {
-        let Some(value) = asset.value.filter(|value| *value > 0.0) else {
+        let Some(value) = asset.value.filter(|value| value.is_finite() && *value > 0.0) else {
             continue;
         };
         if asset.stable {
@@ -76,6 +104,13 @@ pub fn allocation(assets: &[Asset], total: f64) -> Vec<Share> {
         } else if rank < SERIES {
             shares.push(Share {
                 name: Name::Asset(asset.asset.clone()),
+                code: funds
+                    .manual_holdings
+                    .iter()
+                    .find(|v| v.metadata.asset_id == asset.id)
+                    .map(|v| &v.holding.input.instrument.base)
+                    .filter(|code| !code.is_empty() && **code != asset.asset)
+                    .cloned(),
                 value,
                 pct: value / total * 100.0,
                 series: Series::ranked(rank),
@@ -88,6 +123,7 @@ pub fn allocation(assets: &[Asset], total: f64) -> Vec<Share> {
     if others > 0.0 {
         shares.push(Share {
             name: Name::Others,
+            code: None,
             value: others,
             pct: others / total * 100.0,
             series: Series::Rest,
@@ -96,6 +132,7 @@ pub fn allocation(assets: &[Asset], total: f64) -> Vec<Share> {
     if cash > 0.0 {
         shares.push(Share {
             name: Name::Stablecoins,
+            code: None,
             value: cash,
             pct: cash / total * 100.0,
             series: Series::Cash,
@@ -124,7 +161,7 @@ pub fn series(assets: &[Asset]) -> Vec<Series> {
         .collect()
 }
 
-/// The figures in the tiles under the list.
+/// Value split and position totals, independent of the active tab.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Figures {
     /// Value in assets that move with the market.
@@ -134,7 +171,8 @@ pub struct Figures {
     /// Valued unrealized PnL over open positions; none without any positions.
     pub positions_pnl: Option<f64>,
     /// What the 24h moves made of the positions, in the valuation currency.
-    pub positions_change: f64,
+    pub positions_change: Option<f64>,
+    pub partial_pnl: bool,
 }
 
 pub fn figures(portfolio: &Portfolio) -> Figures {
@@ -150,67 +188,60 @@ pub fn figures(portfolio: &Portfolio) -> Figures {
             risk += value;
         }
     }
-    let positions_pnl = (!portfolio.positions.is_empty())
-        .then(|| portfolio.positions.iter().filter_map(|position| position.pnl_value).sum());
+    let positions_pnl =
+        portfolio.positions.iter().filter_map(|row| row.pnl_value).reduce(|a, b| a + b);
     let positions_change =
-        portfolio.positions.iter().map(|position| position.change.unwrap_or(0.0)).sum();
-    Figures { risk, cash, positions_pnl, positions_change }
+        portfolio.positions.iter().filter_map(|row| row.change).reduce(|a, b| a + b);
+    let partial_pnl = portfolio
+        .positions
+        .iter()
+        .any(|row| row.pnl_value.is_none() || row.settlement_stamp.is_some_and(|r| r.cached))
+        || portfolio.accounts.iter().any(|a| a.incomplete_positions());
+    Figures { risk, cash, positions_pnl, positions_change, partial_pnl }
 }
 
-/// One part of the line under the total; the window words and joins them.
+/// A breakdown of the known price move. Keep the absolute amounts and
+/// direction. An offsetting pair is never a 5000% share of a small net gain.
 #[derive(Debug, Clone, PartialEq)]
-pub enum InsightPart {
-    /// An asset and its move today, in the valuation currency.
-    Mover { asset: String, change: f64 },
-    /// What the 24h moves made of the open positions, in the valuation currency.
-    Positions { change: f64 },
-    /// The stablecoins' share of the total, in whole percent.
-    StableShare { pct: u32 },
+pub enum Cause {
+    Asset { key: String, name: String },
+    Contracts,
+    Remainder,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Driver {
+    pub cause: Cause,
+    pub change: f64,
 }
 
-/// What moved the money today and how much of it is cash: the two largest
-/// movers, the positions, then the stablecoins.
-pub fn insight(portfolio: &Portfolio) -> Option<Vec<InsightPart>> {
-    let total = portfolio.total?;
-    if total.is_nan() || total <= 0.0 {
-        return None;
+pub fn drivers(portfolio: &Portfolio, positions_change: Option<f64>) -> Vec<Driver> {
+    let mut rows: Vec<_> = portfolio
+        .assets
+        .iter()
+        .filter_map(|asset| {
+            let change = asset.change.filter(|n| *n != 0. && n.is_finite())?;
+            Some(Driver {
+                cause: Cause::Asset { key: asset.id.clone(), name: asset.asset.clone() },
+                change,
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| b.change.abs().total_cmp(&a.change.abs()));
+    rows.truncate(SERIES);
+    if let Some(change) = positions_change.filter(|n| n.is_finite() && *n != 0.) {
+        rows.push(Driver { cause: Cause::Contracts, change });
     }
-    let mut movers: [Option<(String, f64)>; 2] = [None, None];
-    let mut cash = 0.0;
-    for asset in &portfolio.assets {
-        if asset.stable {
-            cash += asset.value.unwrap_or(0.0);
-            continue;
+    // The model's sum can include valued legs of a merged asset for which
+    // no combined move can be stated. Include those in the net remainder.
+    if let Some(total) = portfolio.change {
+        let sum: f64 = rows.iter().map(|r| r.change).sum();
+        let change = total - sum;
+        if change.abs() > 1e-12 * sum.abs().max(total.abs()).max(1.) {
+            rows.push(Driver { cause: Cause::Remainder, change });
         }
-        let Some(change) = asset.change else {
-            continue;
-        };
-        if change.abs() < 0.005 {
-            continue;
-        }
-        let slot = if movers[0].as_ref().is_none_or(|(_, first)| change.abs() > first.abs()) {
-            0
-        } else if movers[1].as_ref().is_none_or(|(_, second)| change.abs() > second.abs()) {
-            1
-        } else {
-            continue;
-        };
-        if slot == 0 {
-            movers[1] = movers[0].take();
-        }
-        movers[slot] = Some((asset.asset.clone(), change));
     }
-    let positions_change: f64 =
-        portfolio.positions.iter().map(|position| position.change.unwrap_or(0.0)).sum();
-    let mut parts = Vec::with_capacity(4);
-    parts.extend(
-        movers.into_iter().flatten().map(|(asset, change)| InsightPart::Mover { asset, change }),
-    );
-    if !portfolio.positions.is_empty() && positions_change.abs() >= 0.005 {
-        parts.push(InsightPart::Positions { change: positions_change });
-    }
-    parts.push(InsightPart::StableShare { pct: (cash / total * 100.0).round() as u32 });
-    Some(parts)
+    rows.sort_by(|a, b| b.change.abs().total_cmp(&a.change.abs()));
+    rows
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,11 +258,15 @@ pub struct Listed<'a> {
     pub small: Vec<&'a Asset>,
 }
 
+pub fn is_small(a: &Asset, rate: f64) -> bool {
+    !a.partial && a.value.is_some_and(|v| v >= 0. && v < SMALL * rate)
+}
+
 pub fn listed(assets: &[Asset], sort: Sort, show_small: bool, rate: f64) -> Listed<'_> {
     let mut small = Vec::new();
     let mut shown = Vec::with_capacity(assets.len());
     for asset in assets {
-        let is_small = asset.value.unwrap_or(0.) < SMALL * rate;
+        let is_small = is_small(asset, rate);
         if is_small {
             small.push(asset);
         }
@@ -241,7 +276,7 @@ pub fn listed(assets: &[Asset], sort: Sort, show_small: bool, rate: f64) -> List
     }
     if sort == Sort::Change {
         shown.sort_by(|a, b| {
-            let move_of = |asset: &Asset| asset.change.unwrap_or(0.0).abs();
+            let move_of = |asset: &Asset| asset.change.map_or(-1., f64::abs);
             move_of(b).total_cmp(&move_of(a))
         });
     }
@@ -264,7 +299,7 @@ pub fn return_on_margin(position: &PositionValue) -> Option<f64> {
     if leverage <= 0.0 || leverage.is_nan() {
         return None;
     }
-    let margin = position.exposure_value.abs() / leverage;
+    let margin = position.exposure_value?.abs() / leverage;
     if margin > 0.0 { Some(pnl / margin * 100.0) } else { None }
 }
 
@@ -303,6 +338,8 @@ mod tests {
     fn position(symbol: &str, pnl: f64, pnl_asset: &str, pnl_value: Option<f64>) -> PositionValue {
         PositionValue {
             exchange: ProviderId::Binance,
+            settlement_value: None,
+            settlement_stamp: None,
             position: Position {
                 symbol: symbol.to_owned(),
                 kind: PositionKind::UsdtPerpetual,
@@ -313,14 +350,15 @@ mod tests {
                 mark: 0.0,
                 liquidation: None,
                 leverage: None,
-                isolated: false,
+                margin: crate::portfolio::Margin::Cross,
+                payoff: crate::portfolio::Payoff::Linear { base_per_unit: 1. },
                 pnl,
                 pnl_asset: pnl_asset.to_owned(),
-                exposure: 0.0,
+                exposure: Some(0.),
                 day: None,
             },
             pnl_value,
-            exposure_value: 0.0,
+            exposure_value: Some(0.),
             change: None,
         }
     }
@@ -333,8 +371,8 @@ mod tests {
         mark: f64,
         liquidation: Option<f64>,
     ) -> PositionValue {
-        value.position.exposure = exposure;
-        value.exposure_value = exposure;
+        value.position.exposure = Some(exposure);
+        value.exposure_value = Some(exposure);
         value.position.leverage = leverage;
         value.position.mark = mark;
         value.position.liquidation = liquidation;
@@ -399,9 +437,17 @@ mod tests {
     }
 
     #[test]
+    fn share_limits_distinguish_nearly_all_from_all() {
+        assert_eq!(weight(100., 1, false), "100.0%");
+        assert_eq!(weight(100., 2, false), ">99.9%");
+        assert_eq!(weight(99.99999, 3, true), ">99.999%");
+        assert_eq!(weight(1e-12, 3, true), "<0.001%");
+    }
+
+    #[test]
     fn allocation_splits_the_total() {
         let assets = assets();
-        let shares = allocation(&assets, 108500.5);
+        let shares = allocation(&Portfolio { assets: assets.clone(), ..Default::default() });
         let names: Vec<Name> = shares.iter().map(|share| share.name.clone()).collect();
         assert_eq!(
             names,
@@ -443,7 +489,7 @@ mod tests {
                 Series::Cash,
             ]
         );
-        assert!(allocation(&assets, 0.0).is_empty());
+        assert!(allocation(&Portfolio::default()).is_empty());
     }
 
     #[test]
@@ -471,25 +517,38 @@ mod tests {
         assert_eq!(sums.risk, 88500.5);
         assert_eq!(sums.cash, 20000.0);
         assert_eq!(sums.positions_pnl, Some(300.));
-        assert_eq!(sums.positions_change, 40.5);
+        assert_eq!(sums.positions_change, Some(40.5));
+        assert!(sums.partial_pnl);
+        let unknown = Portfolio { positions: vec![positions().pop().unwrap()], ..portfolio() };
+        assert_eq!(figures(&unknown).positions_pnl, None);
         let empty = Portfolio { positions: Vec::new(), ..portfolio() };
         assert_eq!(figures(&empty).positions_pnl, None);
     }
 
     #[test]
-    fn insight_names_the_two_largest_movers() {
-        let portfolio = portfolio();
-        assert_eq!(
-            insight(&portfolio),
-            Some(vec![
-                InsightPart::Mover { asset: "BTC".to_owned(), change: 1200.5 },
-                InsightPart::Mover { asset: "ETH".to_owned(), change: -300.25 },
-                InsightPart::Positions { change: 40.5 },
-                InsightPart::StableShare { pct: 18 },
-            ])
+    fn contribution_uses_currency_and_reconciles_to_the_reported_price_move() {
+        let p = portfolio();
+        let drivers = drivers(&p, figures(&p).positions_change);
+        assert!(drivers.iter().any(|row| row.cause == Cause::Contracts && row.change == 40.5));
+        assert!(
+            drivers.iter().any(|row| matches!(&row.cause,Cause::Asset{name,..} if name=="BTC")
+                && row.change == 1200.5)
         );
-        let unknown = Portfolio { total: None, ..portfolio };
-        assert_eq!(insight(&unknown), None);
+        assert!(
+            (drivers.iter().map(|row| row.change).sum::<f64>() - p.change.unwrap()).abs() < 1e-9
+        );
+    }
+
+    #[test]
+    fn debt_and_unpriced_quantities_are_visible_but_not_positive_sectors() {
+        let mut assets = assets();
+        assets.push(asset("DEBT", Some(-90000.), Some(-51.), false));
+        let lens = allocation(&Portfolio { assets: assets.clone(), ..Default::default() });
+        assert!((lens.iter().map(|s| s.pct).sum::<f64>() - 100.).abs() < 1e-8);
+        assert_eq!(positive(&assets), 108500.5);
+        let list = listed(&assets, Sort::Value, false, 1.);
+        assert!(list.shown.iter().any(|row| row.asset == "DEBT"));
+        assert!(list.shown.iter().any(|row| row.asset == "NOPRICE"));
     }
 
     #[test]
@@ -498,18 +557,18 @@ mod tests {
         let by_value = listed(&assets, Sort::Value, false, 1.);
         assert_eq!(
             by_value.shown.iter().map(|asset| asset.asset.as_str()).collect::<Vec<_>>(),
-            ["BTC", "ETH", "USDT", "SOL", "USDC", "DOGE", "LINK", "ADA"]
+            ["BTC", "ETH", "USDT", "SOL", "USDC", "DOGE", "LINK", "ADA", "NOPRICE"]
         );
         assert_eq!(
             by_value.small.iter().map(|asset| asset.asset.as_str()).collect::<Vec<_>>(),
-            ["DUST", "NOPRICE"]
+            ["DUST"]
         );
         let all = listed(&assets, Sort::Value, true, 1.);
         assert_eq!(all.shown.len(), 10);
         let by_change = listed(&assets, Sort::Change, false, 1.);
         assert_eq!(
             by_change.shown.iter().map(|asset| asset.asset.as_str()).collect::<Vec<_>>(),
-            ["BTC", "ETH", "ADA", "SOL", "DOGE", "LINK", "USDT", "USDC"]
+            ["BTC", "ETH", "ADA", "SOL", "DOGE", "LINK", "USDT", "USDC", "NOPRICE"]
         );
         // contract: changing the display currency does not change which
         // assets are folded away.

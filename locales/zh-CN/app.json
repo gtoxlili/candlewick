@@ -20,8 +20,7 @@
       "long": "多",
       "short": "空",
       "updated": "更新于 %{time}",
-      "reading": "正在读取…",
-      "readFailed": "%{exchange}读取失败"
+      "reading": "正在读取…"
     },
     "quantity": {
       "tokens": "枚",
@@ -44,7 +43,10 @@
     "update": "更新到 %{version} 并重新启动",
     "settings": "设置…",
     "quit": "退出 Candlewick",
-    "search": "搜索行情…"
+    "search": "搜索行情…",
+    "wickStart": "打开并收起速览，开始记录自选变化",
+    "wickView": "%{time} 以来 · %{seen}/%{total} 已更新 · %{scale}",
+    "wickPeak": "最大变动 · %{name} 一度 %{pct}"
   },
   "alerts": {
     "invalidPrice": "请输入大于零的价格。",
@@ -54,21 +56,35 @@
     "notFound": "这条价格提醒已不存在。",
     "loadFailed": "无法读取价格提醒：%{error}",
     "saveFailed": "无法保存价格提醒：%{error}",
-    "roseTo": "%{instrument} 涨至 %{price}",
-    "fellTo": "%{instrument} 跌至 %{price}",
-    "quoteTime": "最新价：%{price} · 报价时间：%{time}",
-    "receivedTime": "最新价：%{price} · 接收时间：%{time}"
+    "roseTo": "%{instrument} 达到或高于 %{price}",
+    "fellTo": "%{instrument} 达到或低于 %{price}",
+    "quoteTime": "触发价 %{price} · 行情时间 %{time}",
+    "receivedTime": "触发价 %{price} · 收到于 %{time}",
+    "navDate": "单位净值 %{price} · 净值日 %{date}",
+    "changedSide": "价格已越过目标，请看清新的提醒方向再确认。"
   },
   "session": {
     "pre": "盘前",
     "post": "盘后",
-    "overnight": "夜盘"
+    "overnight": "夜盘",
+    "regular": "常规",
+    "reference": "基准价",
+    "waiting": "等待基准价",
+    "inspect": "查看时段详情 · S",
+    "resume": "查看全部时段",
+    "clock": "纽约时间",
+    "range": "四个时段共用同一价格刻度，光点为各自最新价。",
+    "volume": "成交量",
+    "turnover": "成交额",
+    "local": "本地"
   },
   "status": {
     "paused": "已暂停",
     "connecting": "正在连接%{source}…",
     "retrying": "%{source}连接失败 · %{seconds} 秒后重试",
-    "noCredentials": "请在设置中连接%{source}"
+    "noCredentials": "请在设置中连接%{source}",
+    "partial": "%{source} · %{count} 项报价未更新 · %{seconds} 秒后重试",
+    "preview": "独立预览版未开放%{source}"
   },
   "window": {
     "settings": "Candlewick 设置",
@@ -159,6 +175,7 @@
     "noConfigDir": "找不到配置目录",
     "agentServer": "无法启动本机接口：%{error}",
     "agentSkill": "无法写入 skill：%{error}",
-    "otherExchange": "自选只放%{exchange}的币对；要加入这一个，请在「设置 → 行情数据」里换成它的交易所。"
+    "otherExchange": "自选只放%{exchange}的币对；要加入这一个，请在「设置 → 行情数据」里换成它的交易所。",
+    "originalProtected": "原文件无法读取，已保留原件，未写入更改。"
   }
 }

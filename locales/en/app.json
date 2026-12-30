@@ -20,8 +20,7 @@
       "long": "Long",
       "short": "Short",
       "updated": "Updated %{time}",
-      "reading": "Loading…",
-      "readFailed": "Couldn't read %{exchange}"
+      "reading": "Loading…"
     },
     "quantity": {
       "tokens": "tokens",
@@ -44,7 +43,10 @@
     "update": "Update to %{version} and Restart",
     "settings": "Settings…",
     "quit": "Quit Candlewick",
-    "search": "Search Markets…"
+    "search": "Search Markets…",
+    "wickStart": "Open and close quick view to start tracking changes",
+    "wickView": "Since %{time} · %{seen}/%{total} updated · %{scale}",
+    "wickPeak": "Largest move · %{name} touched %{pct}"
   },
   "alerts": {
     "invalidPrice": "Enter a price greater than zero.",
@@ -54,21 +56,35 @@
     "notFound": "This price alert no longer exists.",
     "loadFailed": "Couldn't read price alerts: %{error}",
     "saveFailed": "Couldn't save price alerts: %{error}",
-    "roseTo": "%{instrument} rose to %{price}",
-    "fellTo": "%{instrument} fell to %{price}",
-    "quoteTime": "Last price: %{price} · Quote time: %{time}",
-    "receivedTime": "Last price: %{price} · Received at: %{time}"
+    "roseTo": "%{instrument} reached or exceeded %{price}",
+    "fellTo": "%{instrument} reached or fell below %{price}",
+    "quoteTime": "Price %{price} · As of %{time}",
+    "receivedTime": "Price %{price} · Received %{time}",
+    "navDate": "Unit NAV %{price} · NAV date %{date}",
+    "changedSide": "The price crossed your target. Check the new direction and confirm again."
   },
   "session": {
     "pre": "Pre-market",
     "post": "After-hours",
-    "overnight": "Overnight"
+    "overnight": "Overnight",
+    "regular": "Regular",
+    "reference": "Reference",
+    "waiting": "Awaiting reference",
+    "inspect": "Inspect session · S",
+    "resume": "Show all sessions",
+    "clock": "New York time",
+    "range": "All four ranges use the same price scale. The dot is the last price.",
+    "volume": "Volume",
+    "turnover": "Turnover",
+    "local": "Local"
   },
   "status": {
     "paused": "Paused",
     "connecting": "Connecting to %{source}…",
     "retrying": "Can't reach %{source} · retrying in %{seconds}s",
-    "noCredentials": "Connect %{source} in Settings"
+    "noCredentials": "Connect %{source} in Settings",
+    "partial": "%{source} · missing quotes: %{count} · retry in %{seconds}s",
+    "preview": "%{source} is off in Preview"
   },
   "window": {
     "settings": "Candlewick Settings",
@@ -159,6 +175,7 @@
     "noConfigDir": "Can't find the config folder",
     "agentServer": "Couldn't start the local API: %{error}",
     "agentSkill": "Couldn't write the skill: %{error}",
-    "otherExchange": "The watchlist holds %{exchange} pairs; pick this exchange in Settings → Market data to add this one."
+    "otherExchange": "The watchlist holds %{exchange} pairs; pick this exchange in Settings → Market data to add this one.",
+    "originalProtected": "The existing file could not be read. It has been left untouched."
   }
 }

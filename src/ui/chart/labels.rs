@@ -1,9 +1,7 @@
 //! Time labels on the chart: the axis, the start of a candle, and the stretch
 //! a hover card names.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use crate::format::{LocalTime, local_time_parts};
+use crate::calendar::{Civil, civil, local};
 
 const MINUTE: f64 = 60.0;
 const DAY: f64 = 86_400.0;
@@ -15,11 +13,15 @@ const DAY_SECS: u32 = 86_400;
 ///
 /// Midnight, and every label of a multi-day view, reads as a date. Labels
 /// land on whole minutes beyond about five minutes of view.
-pub fn axis_label(t: f64, span: f64) -> String {
-    axis_label_at(t, span, local_time_parts)
+pub fn axis_label(t: f64, span: f64, daily: Option<i64>) -> String {
+    if let Some(offset) = daily {
+        let (_, month, day) = utc_date(whole_secs(t) + offset);
+        return format!("{month}/{day}");
+    }
+    axis_label_at(t, span, local)
 }
 
-fn axis_label_at(t: f64, span: f64, local: fn(i64) -> LocalTime) -> String {
+fn axis_label_at(t: f64, span: f64, local: fn(i64) -> Civil) -> String {
     let time = local(whole_secs(t));
     if span > 2.0 * DAY || (time.hour == 0 && time.minute == 0 && time.second == 0) {
         format!("{}/{}", time.month, time.day)
@@ -34,7 +36,7 @@ fn axis_label_at(t: f64, span: f64, local: fn(i64) -> LocalTime) -> String {
 /// where they open; a shorter candle carries its local time, with the date
 /// when that is not today.
 pub fn candle_label(t: f64, secs: u32, day_offset: i64) -> String {
-    candle_label_at(t, secs, day_offset, now(), local_time_parts)
+    candle_label_at(t, secs, day_offset, now(), local)
 }
 
 fn candle_label_at(
@@ -42,7 +44,7 @@ fn candle_label_at(
     secs: u32,
     day_offset: i64,
     now: f64,
-    local: fn(i64) -> LocalTime,
+    local: fn(i64) -> Civil,
 ) -> String {
     if secs >= DAY_SECS {
         let (year, month, day) = utc_date((t + day_offset as f64).floor() as i64);
@@ -55,11 +57,7 @@ fn candle_label_at(
         format!("{:02}:{:02}", time.hour, time.minute)
     };
     let today = local(whole_secs(now));
-    if (time.year, time.month, time.day) == (today.year, today.month, today.day) {
-        clock
-    } else {
-        format!("{}/{} {clock}", time.month, time.day)
-    }
+    if time.same_date(today) { clock } else { format!("{}/{} {clock}", time.month, time.day) }
 }
 
 /// Whole seconds, as the chart's timestamps reach the formatters.
@@ -68,24 +66,14 @@ fn whole_secs(t: f64) -> i64 {
 }
 
 fn now() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+    crate::calendar::now().as_secs_f64()
 }
 
 /// The proleptic Gregorian date of `secs` since the epoch, in UTC, as
 /// `(year, month, day)`.
-fn utc_date(secs: i64) -> (i32, u32, u32) {
-    let days = secs.div_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    (year as i32, month as u32, day as u32)
+fn utc_date(secs: i64) -> (i64, u32, u32) {
+    let day = civil(secs);
+    (day.year, day.month, day.day)
 }
 
 #[cfg(test)]
@@ -94,22 +82,16 @@ mod tests {
 
     /// The local clock the expected strings below were written against:
     /// UTC, with the timestamps they use.
-    fn utc(t: i64) -> LocalTime {
+    fn utc(t: i64) -> Civil {
         match t {
-            1_704_067_200 => {
-                LocalTime { year: 2024, month: 1, day: 1, hour: 0, minute: 0, second: 0 }
-            }
+            1_704_067_200 => Civil { year: 2024, month: 1, day: 1, hour: 0, minute: 0, second: 0 },
             1_704_101_415 => {
-                LocalTime { year: 2024, month: 1, day: 1, hour: 9, minute: 30, second: 15 }
+                Civil { year: 2024, month: 1, day: 1, hour: 9, minute: 30, second: 15 }
             }
-            1_704_110_400 => {
-                LocalTime { year: 2024, month: 1, day: 1, hour: 12, minute: 0, second: 0 }
-            }
-            1_704_114_000 => {
-                LocalTime { year: 2024, month: 1, day: 1, hour: 13, minute: 0, second: 0 }
-            }
+            1_704_110_400 => Civil { year: 2024, month: 1, day: 1, hour: 12, minute: 0, second: 0 },
+            1_704_114_000 => Civil { year: 2024, month: 1, day: 1, hour: 13, minute: 0, second: 0 },
             1_704_027_600 => {
-                LocalTime { year: 2023, month: 12, day: 31, hour: 13, minute: 0, second: 0 }
+                Civil { year: 2023, month: 12, day: 31, hour: 13, minute: 0, second: 0 }
             }
             _ => panic!("no expected local time for {t}"),
         }
@@ -121,6 +103,12 @@ mod tests {
         assert_eq!(axis_label_at(1_704_101_415.0, 300.0, utc), "09:30:15");
         assert_eq!(axis_label_at(1_704_101_415.0, 301.0, utc), "09:30");
         assert_eq!(axis_label_at(1_704_110_400.0, 3.0 * DAY, utc), "1/1");
+    }
+
+    #[test]
+    fn daily_ticks_keep_the_source_day_in_every_local_zone() {
+        assert_eq!(axis_label(1_704_038_400., 864000., Some(28800)), "1/1");
+        assert_eq!(axis_label(1_704_038_400., 864000., Some(0)), "12/31");
     }
 
     // Daily candles open where the provider's day starts, so their date is
@@ -155,7 +143,7 @@ mod tests {
     // only have to produce the same shape as the pinned cases above.
     #[test]
     fn wrappers_use_the_system_clock() {
-        let label = axis_label(0.0, 60.0);
+        let label = axis_label(0.0, 60.0, None);
         assert!(label.contains(':') || label.contains('/'));
         assert!(!candle_label(0.0, 60, 0).is_empty());
     }

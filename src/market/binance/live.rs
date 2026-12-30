@@ -32,6 +32,8 @@ pub struct Live {
     resyncs: u32,
     /// A snapshot is on its way.
     loading: bool,
+    /// The late REST fallback may not replace a live ticker.
+    ticker_pushed: bool,
 }
 
 pub enum Fetched {
@@ -47,6 +49,7 @@ impl Live {
             depth: Depth::default(),
             resyncs: 0,
             loading: false,
+            ticker_pushed: false,
         }
     }
 
@@ -83,6 +86,7 @@ impl Session for Live {
         // Diffs wait from the start for the snapshot they apply to.
         self.depth = Depth::default();
         self.resyncs = 1;
+        self.ticker_pushed = false;
         self.load(out, Duration::ZERO);
         // The ticker as it is now; if this fails, the pushes bring it.
         let path = format!("/api/v3/ticker/24hr?symbol={}", net::percent_encode(&self.symbol));
@@ -105,7 +109,7 @@ impl Session for Live {
                 match self.depth.diff(diff) {
                     Sync::Changed => {
                         self.resyncs = 0;
-                        out.event(LiveEvent::Book { books: self.depth.books(&self.steps) });
+                        out.event(LiveEvent::Book { books: self.depth.books(&self.steps).into() });
                     }
                     Sync::Unchanged => {}
                     Sync::Lost => {
@@ -118,6 +122,7 @@ impl Session for Live {
             }
             Some("ticker") => {
                 if let Ok(ticker) = serde_json::from_str::<WsTicker>(data) {
+                    self.ticker_pushed = true;
                     out.event(LiveEvent::Stats { stats: ticker.stats() });
                 }
             }
@@ -128,7 +133,9 @@ impl Session for Live {
     fn fetched(&mut self, fetched: Fetched, out: &mut Out<Fetched>) {
         match fetched {
             Fetched::Ticker(stats) => {
-                if let Some(stats) = stats {
+                if !self.ticker_pushed
+                    && let Some(stats) = stats
+                {
                     out.event(LiveEvent::Stats { stats });
                 }
             }
@@ -144,7 +151,7 @@ impl Session for Live {
                 if let Sync::Lost = synced {
                     self.resync(out);
                 } else {
-                    out.event(LiveEvent::Book { books: self.depth.books(&self.steps) });
+                    out.event(LiveEvent::Book { books: self.depth.books(&self.steps).into() });
                 }
             }
         }

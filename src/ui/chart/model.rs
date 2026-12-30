@@ -111,11 +111,11 @@ pub fn anchors_of(drawing: &Drawing) -> Vec<Anchor> {
     }
 }
 
-/// The drawing shifted by `dt` seconds and `dp` in price.
-pub fn moved(drawing: &Drawing, dt: f64, dp: f64) -> Drawing {
-    let shift = |anchor: Anchor| Anchor { time: anchor.time + dt, price: anchor.price + dp };
+/// Shift every anchor through the same price projection.
+pub fn moved(drawing: &Drawing, dt: f64, project: impl Fn(f64) -> f64) -> Drawing {
+    let shift = |anchor: Anchor| Anchor { time: anchor.time + dt, price: project(anchor.price) };
     match drawing {
-        Drawing::Level { id, price } => Drawing::Level { id: id.clone(), price: price + dp },
+        Drawing::Level { id, price } => Drawing::Level { id: id.clone(), price: project(*price) },
         Drawing::Trend { id, a, b } => {
             Drawing::Trend { id: id.clone(), a: shift(*a), b: shift(*b) }
         }
@@ -241,7 +241,7 @@ mod tests {
         let b = anchor(1120.0, 110.0);
         let trend = Drawing::Trend { id: "t".to_owned(), a, b };
         assert_eq!(
-            moved(&trend, 60.0, -2.5),
+            moved(&trend, 60.0, |p| p - 2.5),
             Drawing::Trend {
                 id: "t".to_owned(),
                 a: anchor(1060.0, 97.5),
@@ -249,7 +249,10 @@ mod tests {
             }
         );
         let level = Drawing::Level { id: "l".to_owned(), price: 100.0 };
-        assert_eq!(moved(&level, 60.0, -2.5), Drawing::Level { id: "l".to_owned(), price: 97.5 });
+        assert_eq!(
+            moved(&level, 60.0, |p| p - 2.5),
+            Drawing::Level { id: "l".to_owned(), price: 97.5 }
+        );
     }
 
     #[test]

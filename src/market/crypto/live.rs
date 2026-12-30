@@ -5,7 +5,6 @@
 use std::{future::Future, time::Duration};
 
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::{
     sync::oneshot,
     time::{Instant, MissedTickBehavior, interval_at, sleep, timeout},
@@ -107,7 +106,7 @@ enum Ended {
 pub async fn run<E: Exchange>(
     instrument: Instrument,
     mut stop: oneshot::Receiver<()>,
-    events: UnboundedSender<LiveEvent>,
+    events: crate::market::channel::Sender,
 ) {
     let native = inverse::native::<E>(&instrument);
     let mut session = E::live(&native);
@@ -156,7 +155,7 @@ async fn pump<S: Session>(
     inverted: bool,
     mut socket: net::Socket,
     stop: &mut oneshot::Receiver<()>,
-    events: &UnboundedSender<LiveEvent>,
+    events: &crate::market::channel::Sender,
 ) -> Ended {
     if !send(events, LiveEvent::State { state: FeedState::Live }) {
         return Ended::Stopped;
@@ -217,7 +216,7 @@ async fn pump<S: Session>(
                 }
             }
             () = &mut flush, if !batch.is_empty() => {
-                if !send(events, LiveEvent::Trades { trades: std::mem::take(&mut batch) }) {
+                if !send(events, LiveEvent::Trades { trades: std::mem::take(&mut batch).into() }) {
                     return Ended::Stopped;
                 }
             }
@@ -240,6 +239,6 @@ pub fn backoff(failures: u32) -> Duration {
 }
 
 /// False once the window is gone.
-fn send(events: &UnboundedSender<LiveEvent>, event: LiveEvent) -> bool {
+fn send(events: &crate::market::channel::Sender, event: LiveEvent) -> bool {
     events.send(event).is_ok()
 }

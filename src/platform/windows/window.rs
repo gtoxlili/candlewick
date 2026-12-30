@@ -16,7 +16,20 @@ pub const TOGGLE_SIDEBAR: &str = "ctrl-b";
 
 pub const ACTIVATION_RAISES_WINDOWS: bool = false;
 
-pub fn init(_app: &App, _cx: &mut gpui_kit::App) {}
+pub fn init(app: &App, cx: &mut gpui_kit::App) {
+    // GPUI Fast's D3D11 hooks are shared by every window. They can run on
+    // the frame thread. Record a generation only, never call into GPUI.
+    use crate::ui::prism::device::DEVICE;
+    gpui_renderer_d3d11::fast::set_device_removed_hook(|_| DEVICE.lost());
+    gpui_renderer_d3d11::fast::set_present_hook(|_, _, status| {
+        if status >= 0 {
+            DEVICE.presented();
+        } else {
+            DEVICE.lost();
+        }
+    });
+    super::theme::display_options().install(app, cx);
+}
 pub fn relabel(_cx: &mut gpui_kit::App) {}
 
 pub fn will_show(_cx: &mut gpui_kit::App) {
@@ -58,4 +71,26 @@ pub fn bring_to_front(window: &Window) {
 
 pub fn did_close_all(_cx: &mut gpui_kit::App) {
     super::set_efficiency_mode(true);
+}
+
+/// Reuse an existing topmost tool window without taking focus from
+/// the document or application behind it.
+pub(crate) fn keep_visible(window: &Window) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+    if let Some(hwnd) = hwnd(window) {
+        // SAFETY: GPUI owns this HWND. No position or size is changed.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
 }

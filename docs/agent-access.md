@@ -1,39 +1,35 @@
-# AI 助手接入
+# 本机 AI 助手接入
 
-「设置 → 通用」里的 AI 助手访问打开后，应用做两件事：在本机开一个 HTTP 接口，并把一份 skill 写进本机 AI 编程助手的 skill 目录，告诉它们接口怎么用。
+「设置 → 通用 → AI 助手访问」开启后，Candlewick 在本机提供 HTTP 接口，并为已安装且目录可用的 Claude Code、Codex 和 OpenCode 写入使用说明。没有检测到助手时，接口仍在运行。预览构建不会启动接口或安装、清除助手文件。
 
-skill 只在接口能用时存在：打开开关或开着开关启动应用时，接口和 skill 一起出现；关掉开关、退出应用时一起消失。接口起不来时也会清掉旧的 skill。所以 skill 里不用描述"连不上"的情况。应用崩溃或被强杀时来不及清理，下次启动会按设置重新安装或删除。
+接口可读持仓、自选和行情，可新增、修改、删除登记持仓。没有下单、划转、读取凭据或修改提醒的接口。「隐藏持仓金额」只影响桌面展示，不改变接口权限。需要停止访问时关闭该开关或退出应用。
 
-代码在 `src/agent/`：`mod.rs` 管开关、`api.rs` 是接口（axum）、`skill.rs` 管安装，接口契约就是 skill 本身 `SKILL.md`（安装时填入本机的地址和令牌路径）。
+## 接口契约
 
-## 接口
+完整请求、字段与单位见[随应用安装的说明](../src/agent/SKILL.md)。模板中的地址、令牌路径和命令在安装时填入。[路由](../src/agent/api.rs)保留 v1 的 JSON 格式。
 
-- 只监听 `127.0.0.1`，默认端口 52733，被占用时换一个空闲端口（skill 每次启动都会重写，地址跟着变）。
-- 行情、自动同步持仓、自选和搜索可读；`/v1/manual-holdings` 支持 GET / POST，`/v1/manual-holdings/{id}` 支持 GET / PUT / DELETE，用于维护本地登记持仓。写入只改变本地数量和成本，不下单、不划转。
-- 可以查任意交易对或股票，不限于自选：K 线、成交和实时流只用到来源和代码。
-- 搜索 `BTC/ETH` 时以搜索返回的 ID 为准。若只有反向挂牌，`binance:~BTC-ETH` 等反向报价可直接查询历史、盘口和成交。价格表示每个 BTC 对应的 ETH 数量，数量为 BTC。
-- `/v1/portfolio` 先刷新超过 15 秒的交易所持仓（最多等 10 秒），等待条件是每个账户要么数据够新，要么在请求之后完成过一次刷新（`portfolio::Account.checked`，成功失败都算），所以读取失败时不会白等到超时。
-- 持仓金额的单位在 `valuation.currency`，跟随设置里的 CNY / USD / JPY。`valuation` 同时给出汇率、日期和刷新错误；`currency` 为实际返回金额的单位，CNY / JPY 无可用汇率时返回 USD 金额，钱包和资产分布保留。仓位的原始价格、数量、`pnl` / `pnlAsset` 保留原单位，`exposure` 为美元口径，`pnlValue`、`exposureValue`、`change` 才使用显示货币。
-- `/v1/market` 借用行情图的实时流，拿到第一份统计和盘口就断开；没有盘口的数据源（链上池子和同花顺，`ChartSpec.book` 为 false）只等统计。
-- 字段是代码和数字（钱包 `spot`、合约 `usdtPerpetual`、交易时段 `pre`），不随界面语言变；接口自己的拒绝信息是英文。只有来源给出的错误说明是成句的，用界面语言（见 [i18n.md](i18n.md)）。
+| 端点 | 口径 |
+|---|---|
+| `GET /v1` | 版本、已连接来源与可查周期 |
+| `GET /v1/portfolio` | 默认显示单位跟随设置。检查 `valuation.currency`、`partial`、各账户 `updated` 与 `error`。窗口内临时切换不影响此处 |
+| `/v1/manual-holdings` | 集合可 GET、POST，单项可 GET、PUT、DELETE。与界面共用登记、持久化和订阅逻辑。行情从标的读取 |
+| `GET /v1/search` 和 `GET /v1/watchlist` | 搜索的 `instrument` 可以用于登记。自选保留上次收到的价格，读取时留意来源和收到时间 |
+| `GET /v1/history` 和 `GET /v1/candles` | 前者区分净值与 OHLC，后者拒绝净值。行情来源连接故障时可返回上金所的 Au99.99 档案日线。此时响应头有 `X-Candlewick-History-Source: sge` |
+| `GET /v1/trades` | v1 的 `sell` 是布尔值。长桥的下行映射为 true，上行和中性均映射为 false。不能由此还原股票主动买卖量 |
+| `GET /v1/market` | 获得第一份统计和盘口后即结束，最多等待 8 秒。没有盘口能力时只等统计。长桥普通时段的高低和成交统计可与延长时段的最新价并列 |
 
-登记持仓的写入与界面共用 `api.rs`，先持久化再发布；每条记录绑定行情标的，不接收手填价格。`/v1/search` 返回可直接保存的 `instrument`。平台与行情来源分开，券商账户、支付宝账户均可登记。完整字段、单位、净值日期、缺失估值的语义以仓库 `src/agent/SKILL.md` 为契约。
+持仓接口请求刷新上次成功读取已满 15 秒的账户，最多等待 10 秒。请求后完成过检查的账户无论成功或失败都能结束等待。独立读取的钱包可能沿用不同时刻的结果。持仓价格变动只汇总已知部分，估值完整也不保证所有参考价齐全。合约盈亏的原始结算币与显示货币字段分开，见[持仓与估值](holdings.md)。
 
-## 安全
+## 运行范围
 
-- 令牌：每次启动接口时重新生成 32 字节随机数，存在配置目录的 `agent-token`（0600）。skill 里的命令每次用 `$(cat …)` 读取，令牌不进对话，换了也无感；之前流出去的令牌下次启动就作废。比较用 HMAC 校验，耗时与猜对多少无关。它挡的是同一台机器上的其他用户。
-- 网页：浏览器请求带 `Origin`，一律拒绝；DNS 重绑定的页面会把自己的域名放进 `Host`，所以 `Host` 只接受 `127.0.0.1:端口` 和 `localhost:端口`。只监听回环地址，Windows 不会弹防火墙提示。
+[服务](../src/agent/mod.rs)只绑定 IPv4 回环地址，首选端口 52733，被占用时改用可用端口。请求必须持有本次启动时随机生成的令牌。只接受与监听端口一致的 `127.0.0.1` 或 `localhost` Host，拒绝带 Origin 的请求。目录中的 `agent-token` 按私有文件写入，说明文件只包含其路径。能以同一用户身份读取此文件的本机进程也有访问能力。
 
-## skill 装在哪
+[安装器](../src/agent/skill.rs)读取以下目录，仅在已经存在的助手目录下安装。
 
-调研于 2026-10-01（Claude Code、Codex 0.159、OpenCode 1.18）。
+| 目录 | 处理 |
+|---|---|
+| `$CLAUDE_CONFIG_DIR` 或 `~/.claude` | 写入 `skills/candlewick`。与 OpenCode 共用时只写一份 |
+| `~/.config/opencode` | 没有 Claude Code 目录时写入自己的 `skills/candlewick` |
+| `$CODEX_HOME` 或 `~/.codex` | 写入 `skills/candlewick` |
 
-| 助手 | 读的目录 | 写到哪 |
-|---|---|---|
-| Claude Code | `~/.claude/skills`（`CLAUDE_CONFIG_DIR`） | 这里 |
-| OpenCode | `~/.config/opencode/skills`，也读 `~/.claude/skills` 和 `~/.agents/skills` | 有 Claude Code 时不另写，否则写 `~/.config/opencode/skills` |
-| Codex | `$CODEX_HOME/skills`（默认 `~/.codex/skills`）；新文档另有 `~/.agents/skills` | `~/.codex/skills` |
-
-不写 `~/.agents/skills`：OpenCode 也读它，会和 `~/.claude/skills` 里的同名 skill 重复。只写进已经存在的助手目录，不替没装的助手建目录。每份 skill 带一个 `.candlewick` 标记文件，卸载时只删有标记的，用户自己的同名 skill 不会被覆盖或删除。
-
-skill 按 harness 设计原则写：只给事实（接口、字段、单位）和数据语义（估值口径、`change` 怎么算、数据新鲜度），不写投资策略，怎么分析交给助手。
+应用只维护带 `.candlewick` 标记的同名目录。关闭接口、正常退出或下次启动清理旧状态时，用户自己创建的无标记目录保留。接口启动失败会清理旧说明，写入说明失败的错误会显示在设置内。用 `cargo test --locked --lib agent::` 在临时目录里验证路由与安装行为。

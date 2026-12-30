@@ -20,7 +20,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::oneshot,
     time::{Instant, sleep, timeout},
 };
 
@@ -348,10 +348,25 @@ struct CandlesQuery {
     end: Option<f64>,
 }
 
+/// Keep the v1 JSON unchanged while making fallback provenance visible.
+fn history_reply<T: Serialize>(exchange: bool, value: T) -> Response {
+    let mut response = Json(value).into_response();
+    if exchange {
+        response
+            .headers_mut()
+            .insert("x-candlewick-history-source", header::HeaderValue::from_static("sge"));
+    }
+    response
+}
+
+fn from_sge(bars: &[Candle]) -> bool {
+    bars.first().is_some_and(|bar| bar.origin == market::HistorySource::ShanghaiGold)
+}
+
 async fn candles(
     State(api): State<Api>,
     query: Result<Query<CandlesQuery>, QueryRejection>,
-) -> Answer<Vec<Candle>> {
+) -> Result<Response, Failure> {
     let Query(query) = query.map_err(bad_query)?;
     let instrument = resolve(&api.app, &query.id)?;
     let limit = query.limit.unwrap_or(500).clamp(1, MAX_CANDLES);
@@ -362,15 +377,18 @@ async fn candles(
             "this instrument has published NAVs; use /v1/history",
         ));
     }
-    let found = provider.history(&instrument, query.interval, query.end, limit).await;
-    found.map(Json).map_err(|e| failure(StatusCode::BAD_GATEWAY, e.to_string()))
+    let found = provider
+        .history(&instrument, query.interval, query.end, limit)
+        .await
+        .map_err(|e| failure(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(history_reply(from_sge(&found), found))
 }
 
 /// A common history interface that preserves value-series semantics.
 async fn history(
     State(api): State<Api>,
     query: Result<Query<CandlesQuery>, QueryRejection>,
-) -> Answer<Value> {
+) -> Result<Response, Failure> {
     let Query(query) = query.map_err(bad_query)?;
     let instrument = resolve(&api.app, &query.id)?;
     let provider = instrument.provider.provider();
@@ -380,7 +398,7 @@ async fn history(
         .history(&instrument, query.interval, query.end, limit)
         .await
         .map_err(|error| failure(StatusCode::BAD_GATEWAY, error.to_string()))?;
-    Ok(Json(history_response(spec.presentation, query.interval, found)))
+    Ok(history_reply(from_sge(&found), history_response(spec.presentation, query.interval, found)))
 }
 
 fn history_response(presentation: Presentation, interval: u32, points: Vec<Candle>) -> Value {
@@ -426,15 +444,20 @@ async fn market_now(
     let provider = instrument.provider.provider();
     let chart = provider.chart_spec(&instrument);
     let wants_book = chart.book;
-    let (events, mut received) = mpsc::unbounded_channel::<LiveEvent>();
+    let (events, mut received) = market::channel::channel();
     let (stop, stopped) = oneshot::channel();
     let stream = provider.stream(instrument, stopped, events);
     api.app.spawn(stream);
     let (mut stats, mut book) = (Value::Null, Value::Null);
     let _ = timeout(MARKET_WAIT, async {
         while let Some(event) = received.recv().await {
-            match event {
+            match event.event {
+                LiveEvent::State { state: market::FeedState::Offline } => {
+                    stats = Value::Null;
+                    book = Value::Null;
+                }
                 LiveEvent::Stats { stats: value } => stats = json!(value),
+                LiveEvent::Sessions(quotes) => stats = json!(quotes.api_stats()),
                 LiveEvent::Book { books } => book = json!(books.first()),
                 _ => {}
             }
@@ -489,7 +512,15 @@ mod tests {
     #[test]
     fn history_wire_distinguishes_nav_samples_from_market_candles() {
         let points = || {
-            vec![Candle { time: 1793894400., open: 3.003, high: 3.003, low: 3.003, close: 3.003 }]
+            vec![Candle {
+                time: 1793894400.,
+                open: 3.003,
+                high: 3.003,
+                low: 3.003,
+                close: 3.003,
+                turnover: Default::default(),
+                origin: Default::default(),
+            }]
         };
         assert_eq!(
             history_response(Presentation::NetAssetValue, 86400, points()),
@@ -501,6 +532,39 @@ mod tests {
         assert!(ohlc["points"][0].get("value").is_none());
     }
 
+    #[test]
+    fn gold_history_exposes_the_archive_in_the_header_and_preserves_v1_rows() {
+        let mut bar = Candle {
+            time: 1_793_894_400.,
+            open: 850.,
+            high: 855.,
+            low: 847.,
+            close: 852.,
+            turnover: Default::default(),
+            origin: Default::default(),
+        };
+        let header = "x-candlewick-history-source";
+        let expected =
+            json!([{ "time": bar.time, "open": 850., "high": 855., "low": 847., "close": 852. }]);
+        for archive in [false, true] {
+            if archive {
+                bar.origin = market::HistorySource::ShanghaiGold;
+            }
+            let bars = vec![bar];
+            assert_eq!(serde_json::to_value(&bars).unwrap(), expected);
+            let response = history_reply(from_sge(&bars), &bars);
+            let history = history_response(Presentation::Commodity, 86400, bars.clone());
+            assert_eq!(history["points"], expected);
+            for reply in [response, history_reply(from_sge(&bars), history)] {
+                assert_eq!(
+                    reply.headers().get(header).map(|h| h.to_str().unwrap()),
+                    archive.then_some("sge")
+                );
+            }
+        }
+        assert!(!from_sge(&[]));
+    }
+
     // contract: Eastmoney is a program-wide source. A normal watchlist entry
     // uses its quote and public market routes without any registered holdings.
     #[test]
@@ -510,9 +574,7 @@ mod tests {
         use gpui_kit::TestAppContext;
         use tower::ServiceExt as _;
 
-        let dir =
-            tempfile::tempdir_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
-                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let cx = TestAppContext::single();
         let provider = ProviderId::Eastmoney.provider();
@@ -596,9 +658,7 @@ mod tests {
         use axum::body::{Body, to_bytes};
         use gpui_kit::TestAppContext;
         use tower::ServiceExt as _;
-        let dir =
-            tempfile::tempdir_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
-                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let cx = TestAppContext::single();
         let (shared, _control) = Shared::new(

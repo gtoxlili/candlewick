@@ -4,11 +4,23 @@ use gpui_kit::{App as GpuiApp, Global, Hsla, Rgba, component::Theme, px, rgb};
 
 use crate::{app::App, model::ColorScheme};
 
-pub const GREEN: ((u8, u8, u8), (u8, u8, u8)) = ((0x00, 0x80, 0x47), (0x30, 0xd7, 0x92));
-pub const RED: ((u8, u8, u8), (u8, u8, u8)) = ((0xd4, 0x2e, 0x3d), (0xff, 0x6e, 0x74));
+/// The shell and GPUI ask for the same family, in order of preference.
+/// Some minimal Windows installations do not include either Segoe face.
+#[cfg(windows)]
+pub(crate) const WINDOWS_FONTS: [&str; 4] =
+    ["Segoe UI Variable Text", "Segoe UI", "Arial", "Liberation Sans"];
+
+pub const GREEN: ((u8, u8, u8), (u8, u8, u8)) = ((0x00, 0x61, 0x47), (0x5a, 0xec, 0xb8));
+pub const RED: ((u8, u8, u8), (u8, u8, u8)) = ((0xa6, 0x21, 0x3a), (0xff, 0x9c, 0x98));
 
 #[derive(Clone, Copy)]
 pub struct Palette {
+    pub dark: bool,
+    /// Fine engraving and interaction marks. Never indicates a return.
+    pub brass: Hsla,
+    /// Inset plotting surface and the bright edge of glass.
+    pub plot: Hsla,
+    pub rim: Hsla,
     pub background: Hsla,
     pub foreground: Hsla,
     pub muted: Hsla,
@@ -37,6 +49,7 @@ impl Global for Palette {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AppliedTheme {
+    display: DisplayOptions,
     dark: bool,
     scheme: ColorScheme,
 }
@@ -47,6 +60,40 @@ fn color(value: u32, alpha: f32) -> Hsla {
     let mut color: Rgba = rgb(value);
     color.a = alpha;
     color.into()
+}
+
+/// System preferences are observed once per process, never polled on
+/// redraw. The headless renderer can set them without changing the desktop.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct DisplayOptions {
+    pub reduce_motion: bool,
+    pub solid: bool,
+    pub contrast: bool,
+}
+impl Global for DisplayOptions {}
+
+impl DisplayOptions {
+    pub fn install(self, app: &App, cx: &mut GpuiApp) {
+        if cx.try_global::<Self>() == Some(&self) {
+            return;
+        }
+        cx.set_global(self);
+        cx.set_reduce_motion(self.reduce_motion);
+        if let Some(theme) = cx.try_global::<AppliedTheme>().copied() {
+            apply(app, theme.dark, cx);
+            cx.refresh_windows();
+        }
+    }
+
+    pub(super) fn current(cx: &GpuiApp) -> Self {
+        cx.try_global::<Self>()
+            .copied()
+            .unwrap_or_else(|| Self { solid: !material(), ..Default::default() })
+    }
+
+    fn translucent(self) -> bool {
+        !self.solid && !self.contrast
+    }
 }
 
 /// Whether the window sits on a material it can show: the blur on macOS, Mica
@@ -63,29 +110,19 @@ pub(crate) fn material() -> bool {
     }
 }
 
-/// The window's fill, `theme.background`, over the system material. The
-/// selected segment of a control and a pressed tool are drawn in it as well,
-/// so it is a light pill in both modes: nearly white in the light one, which
-/// lets the blur through, and a faint lift in the dark one, whose depth comes
-/// from [`glass`].
-fn window_fill(dark: bool) -> Hsla {
-    match (dark, material()) {
-        (false, true) => color(0xfbfcfe, 0.74),
-        (false, false) => color(0xffffff, 1.),
-        (true, _) => color(0xffffff, 0.16),
+/// Root contributes a translucent ground. A second tint under the content
+/// bounds the influence of a bright desktop (or a dark one in light mode).
+fn window_fill(dark: bool, display: DisplayOptions) -> Hsla {
+    match (dark, display.translucent()) {
+        (false, true) => color(0xeff6ff, 0.36),
+        (false, false) => color(0xf3f8fa, 1.),
+        (true, true) => color(0x040b1d, 0.31),
+        (true, false) => color(0x091725, 1.),
     }
 }
 
-/// The tint under a dark window's content. The material is a blur with no tint
-/// of its own, so without it light text would sit on whatever the desktop
-/// shows through; the navy of the palette keeps it readable on any wallpaper
-/// and leaves the blur's color as a hint.
 pub fn glass(cx: &GpuiApp) -> Hsla {
-    if Theme::global(cx).is_dark() && material() {
-        color(0x16181f, 0.66)
-    } else {
-        gpui_kit::transparent_black()
-    }
+    if Theme::global(cx).is_dark() { color(0x071324, 0.73) } else { color(0xfafcff, 0.745) }
 }
 
 fn tuple(value: (u8, u8, u8)) -> Hsla {
@@ -97,13 +134,13 @@ impl Palette {
         let (ink, line, surface, glow, mint, violet, amber, fifth, popover, primary_foreground) =
             if dark {
                 (
-                    0xeef2f9, 0xffffff, 0xffffff, 0x49c8f3, 0x56ecb5, 0xaaa0fb, 0xf7b83d, 0xc1a9ee,
-                    0x23262e, 0x07121e,
+                    0xf1f8ff, 0xb1d6ec, 0xb6dcf8, 0x75daf7, 0x6ee1cc, 0xb4a5ff, 0xf6b869, 0xf3a6cd,
+                    0x112836, 0x061521,
                 )
             } else {
                 (
-                    0x1a1f2e, 0x161d37, 0xffffff, 0x0076af, 0x009365, 0x7456e0, 0xc5770f, 0x7b63a3,
-                    0xfafcff, 0xffffff,
+                    0x102e40, 0x163f59, 0xffffff, 0x005c7a, 0x006b60, 0x5946b3, 0x794204, 0x97396a,
+                    0xf6fbfd, 0xffffff,
                 )
             };
         let green = tuple(if dark { GREEN.1 } else { GREEN.0 });
@@ -117,17 +154,21 @@ impl Palette {
         let violet = color(violet, 1.);
         let amber = color(amber, 1.);
         Self {
-            background: color(if dark { 0x16181f } else { 0xf8fafd }, 1.),
-            foreground: color(ink, 0.92),
-            muted: color(ink, 0.56),
-            faint: color(ink, 0.36),
-            border: color(line, 0.1),
-            input: color(line, if dark { 0.13 } else { 0.12 }),
-            panel: color(surface, if dark { 0.035 } else { 0.5 }),
-            sidebar: if dark { color(0x000000, 0.16) } else { color(line, 0.035) },
-            fill: color(line, if dark { 0.055 } else { 0.045 }),
-            fill_strong: color(line, if dark { 0.09 } else { 0.075 }),
-            popover: color(popover, if dark { 0.94 } else { 0.92 }),
+            dark,
+            background: color(if dark { 0x071120 } else { 0xf4f8ff }, 1.),
+            brass: color(if dark { 0xfbd29a } else { 0x975717 }, 1.),
+            plot: color(if dark { 0x071623 } else { 0xfbfdfe }, if dark { 0.74 } else { 0.8 }),
+            rim: color(0xffffff, if dark { 0.16 } else { 0.86 }),
+            foreground: color(ink, 0.97),
+            muted: color(ink, 0.755),
+            faint: color(ink, if dark { 0.71 } else { 0.738 }),
+            border: color(line, if dark { 0.135 } else { 0.12 }),
+            input: color(line, if dark { 0.20 } else { 0.18 }),
+            panel: color(surface, if dark { 0.042 } else { 0.60 }),
+            sidebar: if dark { color(0x04111e, 0.44) } else { color(0xcbe2ea, 0.3) },
+            fill: color(line, if dark { 0.072 } else { 0.055 }),
+            fill_strong: color(line, if dark { 0.125 } else { 0.098 }),
+            popover: color(popover, 0.99),
             glow,
             mint,
             violet,
@@ -142,10 +183,48 @@ impl Palette {
                 mint,
                 amber,
                 color(fifth, 1.),
-                color(ink, 0.3),
-                color(ink, if dark { 0.16 } else { 0.18 }),
+                color(ink, 0.38),
+                color(if dark { 0x81a7c1 } else { 0x6688a2 }, 1.),
             ],
             primary_foreground: color(primary_foreground, 1.),
+        }
+    }
+
+    fn accessible(mut self, display: DisplayOptions) -> Self {
+        if display.contrast {
+            self.muted = self.foreground.alpha(0.91);
+            self.faint = self.foreground.alpha(0.80);
+            self.border = self.foreground.alpha(0.33);
+            self.input = self.foreground.alpha(0.54);
+            self.rim = self.foreground.alpha(0.44);
+        }
+        self
+    }
+
+    /// Exact direction on a measured span, paired with
+    /// `format::measured_pct`. Headline quotes use rounded directions.
+    pub fn measured(self, v: f64) -> Hsla {
+        if v > 0. {
+            self.up
+        } else if v < 0. {
+            self.down
+        } else {
+            self.muted
+        }
+    }
+
+    /// For measured portfolio amounts (including sub-cent movements).
+    pub fn amount(self, value: Option<f64>) -> Hsla {
+        value.filter(|v| v.is_finite()).map_or(self.faint, |v| self.measured(v))
+    }
+
+    pub fn movement(self, pct: Option<f64>) -> Hsla {
+        use crate::format::{Direction, direction};
+        match pct.map(direction) {
+            Some(Direction::Up) => self.up,
+            Some(Direction::Down) => self.down,
+            Some(Direction::Flat) => self.muted,
+            None => self.faint,
         }
     }
 
@@ -158,18 +237,23 @@ impl Palette {
             return *palette;
         }
         Self::new(dark, app.shared().model().settings.color_scheme)
+            .accessible(DisplayOptions::current(cx))
     }
 }
 
 pub fn apply(app: &App, dark: bool, cx: &mut GpuiApp) {
-    let scheme = app.shared().model().settings.color_scheme;
-    let target = AppliedTheme { dark, scheme };
+    let (scheme, dark) = {
+        let m = app.shared().model();
+        (m.settings.color_scheme, m.settings.appearance.dark(dark))
+    };
+    let display = DisplayOptions::current(cx);
+    let target = AppliedTheme { dark, scheme, display };
     if cx.try_global::<AppliedTheme>().copied() == Some(target)
         && Theme::global(cx).is_dark() == dark
     {
         return;
     }
-    let p = Palette::new(dark, scheme);
+    let p = Palette::new(dark, scheme).accessible(display);
     cx.set_global(p);
     cx.set_global(target);
     Theme::change(
@@ -185,12 +269,11 @@ pub fn apply(app: &App, dark: bool, cx: &mut GpuiApp) {
     let windows_font = {
         static FONT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
         *FONT.get_or_init(|| {
-            if cx.text_system().all_font_names().iter().any(|name| name == "Segoe UI Variable Text")
-            {
-                "Segoe UI Variable Text"
-            } else {
-                "Segoe UI"
-            }
+            let installed = cx.text_system().all_font_names();
+            WINDOWS_FONTS
+                .into_iter()
+                .find(|family| installed.iter().any(|name| name == *family))
+                .unwrap_or("Segoe UI")
         })
     };
     Theme::update(cx, |theme| {
@@ -199,23 +282,23 @@ pub fn apply(app: &App, dark: bool, cx: &mut GpuiApp) {
         {
             theme.font_family = windows_font.into();
         }
-        theme.radius = px(10.);
-        theme.radius_lg = px(18.);
+        theme.radius = px(7.);
+        theme.radius_lg = px(12.);
         let c = &mut theme.colors;
-        c.background = window_fill(dark);
+        c.background = window_fill(dark, display);
         c.foreground = p.foreground;
         c.border = p.border;
         c.input = p.input;
         c.primary = p.glow;
-        c.primary_hover = p.glow;
-        c.primary_active = p.glow;
+        c.primary_hover = super::mix_color(p.glow, p.foreground, 0.12);
+        c.primary_active = super::mix_color(p.glow, p.primary_foreground, 0.14);
         c.primary_foreground = p.primary_foreground;
         c.button_primary = p.glow;
-        c.button_primary_hover = p.glow;
-        c.button_primary_active = p.glow;
+        c.button_primary_hover = c.primary_hover;
+        c.button_primary_active = c.primary_active;
         c.button_primary_foreground = p.primary_foreground;
         c.button = p.fill_strong;
-        c.button_hover = p.fill;
+        c.button_hover = p.glow.alpha(0.14);
         c.button_active = p.fill_strong;
         c.button_foreground = p.foreground;
         c.button_secondary = p.fill_strong;
@@ -251,7 +334,7 @@ pub fn apply(app: &App, dark: bool, cx: &mut GpuiApp) {
         c.muted_foreground = p.muted;
         c.popover = p.popover;
         c.popover_foreground = p.foreground;
-        c.ring = p.glow.alpha(0.5);
+        c.ring = p.glow.alpha(0.38);
         c.caret = p.glow;
         c.selection = p.glow.alpha(0.2);
         c.link = p.glow;
@@ -267,9 +350,18 @@ pub fn apply(app: &App, dark: bool, cx: &mut GpuiApp) {
         c.table_hover = p.fill;
         c.table_active = p.fill_strong;
         c.table_active_border = p.glow;
+        c.table_even = p.glow.alpha(if dark { 0.035 } else { 0.03 });
         c.table_head = p.fill;
+        c.table_head_foreground = p.foreground;
         c.table_row_border = p.border;
-        c.switch = p.fill_strong;
+        c.switch = p.foreground.alpha(if display.contrast {
+            0.66
+        } else if dark {
+            0.43
+        } else {
+            0.5
+        });
+        c.switch_thumb = p.primary_foreground;
         c.tab_bar_segmented = p.fill_strong;
         c.tab_foreground = p.muted;
         c.tab_active_foreground = p.foreground;

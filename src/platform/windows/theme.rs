@@ -92,6 +92,40 @@ fn dword(key: PCWSTR, value: PCWSTR) -> Option<u32> {
     status.is_ok().then_some(data)
 }
 
+pub(super) fn display_options() -> crate::ui::theme::DisplayOptions {
+    use windows::{
+        Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SPI_GETDISABLEOVERLAPPEDCONTENT,
+        },
+        core::BOOL,
+    };
+    // Both SPI queries return a single Win32 BOOL via pvParam.
+    let mut animate = BOOL(1);
+    let mut clear = BOOL(0);
+    // SAFETY: the two output pointers refer to initialized BOOL values.
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut animate).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        let _ = SystemParametersInfoW(
+            SPI_GETDISABLEOVERLAPPEDCONTENT,
+            0,
+            Some((&raw mut clear).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    crate::ui::theme::DisplayOptions {
+        reduce_motion: !animate.as_bool(),
+        solid: !crate::ui::theme::material()
+            || clear.as_bool()
+            || dword(PERSONALIZE, w!("EnableTransparency")) == Some(0),
+        contrast: high_contrast().is_some(),
+    }
+}
+
 fn high_contrast() -> Option<(Rgba, Rgba)> {
     let mut settings =
         HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };

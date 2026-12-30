@@ -2,20 +2,16 @@
 //! holdings.
 
 use crate::app::{App, Topic};
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use crate::{
     agent::{self, AgentStatus},
     alerts::{self, Alert, Error as AlertError},
     bar,
-    credentials::{self, ApiKey, CoinGeckoKey, LongbridgeKeys},
+    credentials::{ApiKey, CoinGeckoKey, LongbridgeKeys},
     i18n::{self, Locale},
-    market::{
-        self, Candle, ChartSpec, LiveEvent, ProviderId, Search, Trade, dexscreener, longbridge, ths,
-    },
+    market::{self, Candle, ChartSpec, ProviderId, Trade, dexscreener, longbridge, ths},
     model::{self, Instrument, Settings},
     platform,
-    portfolio::Portfolio,
     update::{self, UpdateView},
     window,
 };
@@ -38,6 +34,14 @@ fn save_failed(error: &std::io::Error) -> String {
 
 type CmdResult<T> = Result<T, CommandError>;
 
+/// Guard before the first credential probe, system call, or login prompt.
+fn require_integrations() -> CmdResult<()> {
+    if crate::app::PREVIEW || crate::app::offscreen() {
+        return Err(CommandError::Invalid(t!("settings.preview.noAccess").to_owned()));
+    }
+    Ok(())
+}
+
 pub fn get_settings(app: &App) -> Settings {
     let shared = app.shared();
     shared.model().settings.clone()
@@ -46,7 +50,7 @@ pub fn get_settings(app: &App) -> Settings {
 /// Validates, persists and applies settings; returns them normalized.
 pub fn save_settings(app: &App, settings: Settings) -> CmdResult<Settings> {
     let shared = app.shared();
-    let settings = settings.validated().map_err(CommandError::Invalid)?;
+    let settings = crate::app::scope(settings).validated().map_err(CommandError::Invalid)?;
     let before = shared.update_instruments(|model| -> CmdResult<Settings> {
         let currency_changed = model.settings.currency != settings.currency;
         let currency_available =
@@ -57,16 +61,25 @@ pub fn save_settings(app: &App, settings: Settings) -> CmdResult<Settings> {
             ));
         }
         model::save(&shared.settings_path, &settings)?;
+        if settings.cover_balances && !model.settings.cover_balances {
+            model.valuations.clear();
+        }
         Ok(std::mem::replace(&mut model.settings, settings.clone()))
     })?;
     if settings.ths_enabled != before.ths_enabled {
         ths::configure(settings.ths_enabled);
+        market::quotes_changed(app);
     }
-    if settings.agent_access != before.agent_access {
+    if !crate::app::PREVIEW
+        && !crate::app::offscreen()
+        && settings.agent_access != before.agent_access
+    {
         agent::sync(app);
     }
     if settings.language != before.language {
-        platform::remember_language(settings.language);
+        if !crate::app::PREVIEW && !crate::app::offscreen() {
+            platform::remember_language(settings.language);
+        }
         i18n::set(settings.language.locale());
         window::relabel(app);
     }
@@ -90,10 +103,11 @@ pub fn get_agent(app: &App) -> AgentStatus {
 }
 
 pub fn get_login_item() -> bool {
-    platform::login_item_enabled()
+    !crate::app::PREVIEW && !crate::app::offscreen() && platform::login_item_enabled()
 }
 
 pub fn set_login_item(enabled: bool) -> CmdResult<bool> {
+    require_integrations()?;
     platform::set_login_item(enabled).map_err(CommandError::LoginItem)?;
     Ok(platform::login_item_enabled())
 }
@@ -109,13 +123,6 @@ pub fn check_update(app: &App) {
 
 pub fn restart_to_update(app: &App) {
     update::restart_now(app);
-}
-
-/// Instruments matching the query: pairs on the exchange picked, stocks,
-/// and pools.
-pub async fn search_instruments(app: &App, query: String) -> Search {
-    let exchange = app.shared().model().settings.exchange;
-    market::search(exchange, &query).await
 }
 
 /// The Longbridge credentials as the settings window shows them.
@@ -135,6 +142,7 @@ pub fn get_longbridge(app: &App) -> LongbridgeView {
 /// Saves (or with `None`, removes) the Longbridge credentials.
 pub fn set_longbridge(app: &App, keys: Option<LongbridgeKeys>) -> CmdResult<LongbridgeView> {
     let shared = app.shared();
+    require_integrations()?;
     let keys = keys
         .map(|keys| {
             let clean = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
@@ -153,21 +161,17 @@ pub fn set_longbridge(app: &App, keys: Option<LongbridgeKeys>) -> CmdResult<Long
             }
         })
         .transpose()?;
-    let credentials = {
-        let mut stored = shared.credentials();
-        stored.longbridge = keys;
-        credentials::save(&shared.credentials_path, &stored)?;
-        stored.clone()
-    };
-    longbridge::forget_account();
-    shared.control.send_modify(|control| control.credentials = credentials);
-    bar::request_render(app);
+    if shared.edit_credentials(|next| next.longbridge = keys)? {
+        longbridge::forget_account();
+        market::quotes_changed(app);
+    }
     Ok(get_longbridge(app))
 }
 
 /// Logs in with the saved credentials (unless already logged in) and
 /// returns what the account may see.
 pub async fn check_longbridge() -> CmdResult<longbridge::Account> {
+    require_integrations()?;
     Ok(longbridge::account().await?)
 }
 
@@ -178,6 +182,7 @@ pub fn ths_problem() -> Option<&'static str> {
 /// Reuse the current CLI login or request browser authorization. Only an
 /// explicit action in Settings may open the browser.
 pub async fn connect_ths() -> CmdResult<()> {
+    require_integrations()?;
     Ok(ths::connect().await?)
 }
 
@@ -201,6 +206,7 @@ pub fn get_coingecko(app: &App) -> CoinGeckoView {
 /// Saves (or with `None`, removes) the CoinGecko key, once CoinGecko says
 /// what it is.
 pub async fn set_coingecko(app: &App, key: Option<String>) -> CmdResult<CoinGeckoView> {
+    require_integrations()?;
     let key = key
         .map(|key| key.chars().filter(|c| !c.is_whitespace()).collect::<String>())
         .filter(|key| !key.is_empty());
@@ -209,13 +215,7 @@ pub async fn set_coingecko(app: &App, key: Option<String>) -> CmdResult<CoinGeck
         None => None,
     };
     let shared = app.shared();
-    {
-        let mut stored = shared.credentials();
-        stored.coingecko = key.clone().map(|key| CoinGeckoKey { key });
-        credentials::save(&shared.credentials_path, &stored)?;
-        let credentials = stored.clone();
-        shared.control.send_modify(|control| control.credentials = credentials);
-    }
+    shared.edit_credentials(|next| next.coingecko = key.clone().map(|key| CoinGeckoKey { key }))?;
     dexscreener::configure_coingecko(key.clone());
     Ok(CoinGeckoView { key: key.map(|k| masked(&k)), access })
 }
@@ -255,6 +255,7 @@ pub async fn set_exchange_key(
     exchange: ProviderId,
     key: Option<ApiKey>,
 ) -> CmdResult<Vec<ExchangeKey>> {
+    require_integrations()?;
     if !exchange.is_exchange() {
         return Err(CommandError::Invalid(t!("error.noApiKey", source = exchange.name())));
     }
@@ -286,54 +287,71 @@ pub async fn set_exchange_key(
         market::check_key(exchange, key).await?;
     }
     let shared = app.shared();
-    let credentials = {
-        let mut stored = shared.credentials();
+    if shared.edit_credentials(|next| {
         match key {
-            Some(key) => stored.exchanges.insert(exchange, key),
-            None => stored.exchanges.remove(&exchange),
+            Some(key) => next.exchanges.insert(exchange, key),
+            None => next.exchanges.remove(&exchange),
         };
-        credentials::save(&shared.credentials_path, &stored)?;
-        stored.clone()
-    };
-    shared.control.send_modify(|control| control.credentials = credentials);
+    })? {
+        bar::request_render(app);
+        app.notify(Topic::Portfolio);
+    }
     Ok(get_exchange_keys(app))
 }
 
-pub fn get_portfolio(app: &App) -> Portfolio {
-    let shared = app.shared();
-    shared.model().portfolio()
+/// Read both marks under one lock. A position aggregates a whole asset
+/// in the display currency. A cost line belongs to this quote instrument
+/// alone, and requires a cost for every matching manual record.
+#[derive(Default, PartialEq)]
+pub(crate) struct ChartPosition {
+    pub asset: Option<(crate::portfolio::Asset, crate::currency::Currency)>,
+    pub unit_cost: Option<f64>,
 }
 
-/// What the user holds of `instrument`, synced and registered together, in
-/// the portfolio's display currency; none when they hold none.
-pub fn position(
-    app: &App,
-    instrument: &Instrument,
-) -> Option<(crate::portfolio::Asset, crate::currency::Currency)> {
-    let asset_id = instrument.metadata().asset_id;
-    let portfolio = app.shared().model().portfolio();
-    let currency = portfolio.valuation.currency;
-    portfolio.assets.into_iter().find(|asset| asset.id == asset_id).map(|asset| (asset, currency))
+impl ChartPosition {
+    pub fn read(app: &App, instrument: Option<&Instrument>) -> Self {
+        let Some(item) = instrument else { return Self::default() };
+        let model = app.shared().model();
+        if !model.has_holdings() {
+            return Self::default();
+        }
+        let asset_id = item.metadata().asset_id;
+        let portfolio = model.portfolio();
+        let currency = portfolio.valuation.currency;
+        let asset = portfolio.assets.into_iter().find(|a| a.id == asset_id).map(|a| (a, currency));
+        let id = item.id();
+        let inputs = model
+            .manual
+            .entries
+            .iter()
+            .map(|h| &h.input)
+            .filter(|entry| entry.instrument.id() == id);
+        let unit_cost = weighted_cost(inputs.map(|entry| (entry.amount, entry.cost)));
+        Self { asset, unit_cost }
+    }
 }
 
-/// The registered unit cost of `instrument`, weighted by quantity across
-/// its records, in the instrument's own quote currency; none unless every
-/// record of it states a cost.
-pub fn cost_basis(app: &App, instrument: &Instrument) -> Option<f64> {
-    let model = app.shared().model();
-    let id = instrument.id();
-    let records: Vec<_> =
-        model.manual.entries.iter().filter(|entry| entry.input.instrument.id() == id).collect();
-    if records.is_empty() {
+fn weighted_cost(entries: impl Iterator<Item = (f64, Option<f64>)>) -> Option<f64> {
+    let (mut amount, mut paid) = (0., 0.);
+    for (size, cost) in entries {
+        amount += size;
+        paid += size * cost?;
+    }
+    if amount <= 0. || !amount.is_finite() {
         return None;
     }
-    let (mut amount, mut paid) = (0., 0.);
-    for record in records {
-        let cost = record.input.cost?;
-        amount += record.input.amount;
-        paid += record.input.amount * cost;
-    }
-    if amount > 0. { Some(paid / amount) } else { None }
+    let result = paid / amount;
+    result.is_finite().then_some(result)
+}
+
+#[test]
+fn cost_line_requires_a_complete_finite_aggregate() {
+    let average = |values: &[(f64, Option<f64>)]| weighted_cost(values.iter().copied());
+    assert_eq!(average(&[]), None);
+    assert_eq!(average(&[(1., Some(0.)), (3., Some(4.))]), Some(3.));
+    assert_eq!(average(&[(1., None), (3., Some(4.))]), None);
+    assert_eq!(average(&[(1e308, Some(0.5)); 2]), None);
+    assert_eq!(average(&[(1., Some(1e308)); 2]), None);
 }
 
 pub fn get_manual_holdings(app: &App) -> Result<Vec<crate::manual::Holding>, crate::manual::Error> {
@@ -373,6 +391,27 @@ pub fn remove_manual_holding(app: &App, id: &str) -> Result<(), crate::manual::E
     Ok(())
 }
 
+/// Only UI edits have an open form to compare. Verify it under the very
+/// lock that commits the replacement or removal. HTTP operations keep
+/// their explicit by-id semantics.
+pub fn edit_manual_holding(
+    app: &App,
+    before: &crate::manual::Holding,
+    next: Option<crate::manual::Input>,
+) -> Result<(), crate::manual::Error> {
+    let path = app.shared().settings_path.with_file_name("manual-holdings.json");
+    app.shared().update_instruments(|model| {
+        model.manual.check_original(before)?;
+        if let Some(input) = next {
+            model.manual.replace(&path, &before.id, input).map(|_| ())
+        } else {
+            model.manual.remove(&path, &before.id)
+        }
+    })?;
+    manual_changed(app);
+    Ok(())
+}
+
 fn manual_changed(app: &App) {
     bar::request_render(app);
     app.notify(Topic::Portfolio);
@@ -391,10 +430,10 @@ pub fn get_instrument_alerts(app: &App, instrument_id: &str) -> Result<Vec<Alert
 pub fn create_alert(
     app: &App,
     instrument: Instrument,
-    target: f64,
+    target: impl Into<alerts::Target>,
     live: Option<f64>,
 ) -> Result<Alert, AlertError> {
-    let alert = alerts::create(app.shared(), instrument, target, live)?;
+    let alert = alerts::create(app.shared(), instrument, target.into(), live)?;
     app.notify(Topic::Alerts);
     Ok(alert)
 }
@@ -455,31 +494,18 @@ pub async fn chart_history(
     Ok(instrument.provider.provider().history(&instrument, interval, end, limit).await?)
 }
 
+/// Only a displayed Au99.99 study requests published exchange amounts.
+pub(crate) async fn gold_reports(bars: &[Candle]) -> CmdResult<Vec<Candle>> {
+    Ok(market::archive::totals(bars).await?)
+}
+
 pub async fn chart_trades(instrument: Instrument, limit: usize) -> CmdResult<Vec<Trade>> {
     Ok(instrument.provider.provider().recent_trades(&instrument, limit).await?)
 }
 
-/// A live stream of one instrument into `events`. Dropping it stops the
-/// stream at once, even in the middle of a request the source is waiting on.
-pub struct Stream {
-    _stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-pub fn chart_stream(
-    app: &App,
-    instrument: Instrument,
-    events: UnboundedSender<LiveEvent>,
-) -> Stream {
-    let (stop, stopped) = oneshot::channel();
-    let task = app.spawn(instrument.provider.provider().stream(instrument, stopped, events));
-    Stream { _stop: stop, task }
+/// Chart windows share a provider stream until its last reader leaves.
+pub(crate) fn chart_stream(app: &App, instrument: Instrument) -> market::channel::Stream {
+    app.charts().subscribe(app, instrument)
 }
 
 /// Opens the instrument's page on its provider's website in the browser.

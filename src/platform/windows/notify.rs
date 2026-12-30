@@ -1,5 +1,5 @@
 //! The tray icon follows the ticker, including when the taskbar cannot
-//! host it. Live quotes use the app's price line with a trend-colored dot.
+//! host it. For live quotes the candle can use the trend color.
 //! Registered with version 4 of the protocol, so
 //! keyboard users (Win+B, arrows, Enter) can open the dropdown too.
 
@@ -29,7 +29,7 @@ const ID: u32 = 1;
 pub struct Look {
     pub size: u32,
     pub ink: Rgba,
-    pub dot: Rgba,
+    pub wick: Rgba,
     pub glyph: Glyph,
 }
 
@@ -43,7 +43,7 @@ pub struct NotifyIcon {
 
 impl NotifyIcon {
     pub fn new(owner: HWND) -> Self {
-        Self { owner, added: false, icon: None, look: None, tip: "Candlewick".to_owned() }
+        Self { owner, added: false, icon: None, look: None, tip: crate::app::NAME.to_owned() }
     }
 
     /// Adds the icon, again after Explorer restarts. Before the taskbar
@@ -69,7 +69,7 @@ impl NotifyIcon {
         let mut flags = NOTIFY_ICON_DATA_FLAGS(0);
         if self.look != Some(look) {
             let image = match look.glyph {
-                Glyph::Quote => glyph::tray(look.size, look.ink, look.dot),
+                Glyph::Quote => glyph::tray(look.size, look.ink, look.wick),
                 other => glyph::indicator(look.size, other, look.ink),
             };
             match draw::icon(&image) {

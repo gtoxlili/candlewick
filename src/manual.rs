@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     currency::ExchangeRates,
-    market::{Feeds, InstrumentMeta, ProviderId},
+    market::{Feeds, InstrumentMeta},
     model::{Instrument, Quote},
     portfolio::{Asset, Holding as Held, HoldingSource, now_ms},
 };
@@ -74,8 +74,13 @@ pub struct Value {
     pub value: Option<f64>,
     pub change: Option<f64>,
     pub pnl: Option<f64>,
+    /// Compatibility flag for the full valuation, including missing FX.
     pub stale: bool,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub(crate) price_cached: bool,
+    #[serde(skip)]
+    pub(crate) conversion_cached: bool,
 }
 
 /// The valuation's entire read dependency, independent of application state.
@@ -83,14 +88,25 @@ pub struct Prices<'a> {
     pub quotes: &'a HashMap<String, Quote>,
     pub feeds: &'a Feeds,
     pub rates: &'a ExchangeRates,
+    pub resumed: Option<std::time::Instant>,
 }
 
 impl Prices<'_> {
-    fn stale(&self, provider: ProviderId) -> bool {
-        self.feeds.get(&provider).is_some_and(|feed| feed.stale)
+    fn stale(&self, item: &Instrument) -> bool {
+        let feed = self.feeds.get(&item.provider);
+        let id = item.id();
+        feed.is_some_and(|f| !f.available(&id))
+            || self.quotes.get(&id).is_some_and(|q| {
+                q.time.recorded_at < self.resumed
+                    || q.time.recorded_at < feed.and_then(|f| f.live_since)
+            })
     }
 
-    fn usd_rate(&self, instrument: &Instrument, metadata: &InstrumentMeta) -> Option<f64> {
+    pub(crate) fn usd_rate(
+        &self,
+        instrument: &Instrument,
+        metadata: &InstrumentMeta,
+    ) -> Option<f64> {
         self.rates.usd_rate(&instrument.quote).or_else(|| {
             self.quotes
                 .get(&metadata.usd_conversion.as_ref()?.id())
@@ -154,16 +170,16 @@ impl Holding {
                 },
                 amount: self.input.amount,
             }],
-            cost: self.input.cost.zip(rate).map(|(cost, rate)| cost * rate),
+            cost: self.input.cost.zip(rate).and_then(|(cost, rate)| finite(cost * rate)),
             pnl,
         };
-        let stale = prices.stale(instrument.provider)
-            || error.is_some()
-            || metadata
-                .usd_conversion
-                .as_ref()
-                .is_some_and(|conversion| prices.stale(conversion.provider));
+        let price_cached = price.is_some() && prices.stale(instrument);
+        let conversion_cached = rate.is_some()
+            && metadata.usd_conversion.as_ref().is_some_and(|pair| prices.stale(pair));
+        let stale = price_cached || conversion_cached || error.is_some();
         let valued = Value {
+            price_cached,
+            conversion_cached,
             metadata,
             holding: self.clone(),
             price,
@@ -268,6 +284,17 @@ impl Store {
         Ok(entry)
     }
 
+    /// A form may have stayed open in another workspace during an edit
+    /// made through the local API. Check both timestamp and content, even
+    /// for two writes within the same millisecond.
+    pub fn check_original(&self, before: &Holding) -> Result<(), Error> {
+        let now = self.entries.iter().find(|h| h.id == before.id).ok_or(Error::NotFound)?;
+        if now != before {
+            return Err(Error::Invalid(t!("holdings.manual.changed").to_owned()));
+        }
+        Ok(())
+    }
+
     pub fn replace(&mut self, path: &Path, id: &str, input: Input) -> Result<Holding, Error> {
         let input = input.validated()?;
         let mut next = self.entries.clone();
@@ -306,6 +333,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::market::ProviderId;
     use crate::{
         currency::{Currency, ExchangeRates, Rates, Snapshot},
         model::{Quote, Settings, Shared},
@@ -331,7 +359,7 @@ mod tests {
     }
 
     fn directory() -> tempfile::TempDir {
-        tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap()
+        tempfile::tempdir().unwrap()
     }
 
     // contract: a registered quantity follows its instrument's live price,

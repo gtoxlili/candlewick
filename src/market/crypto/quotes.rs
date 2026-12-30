@@ -49,7 +49,7 @@ pub async fn run<E: Exchange>(app: App, mut control: watch::Receiver<FeedControl
     let mut failures: u32 = 0;
     loop {
         let wanted = market::wanted(&control.borrow_and_update(), E::ID);
-        let (symbols, paused) = &wanted;
+        let market::Demand { symbols, paused, .. } = &wanted;
         if symbols.is_empty() || *paused != 0 {
             let status = if symbols.is_empty() { Status::Idle } else { Status::Paused };
             market::set_status(&app, E::ID, status);
@@ -63,7 +63,7 @@ pub async fn run<E: Exchange>(app: App, mut control: watch::Receiver<FeedControl
         let server = (preferred + failures as usize) % E::SOCKETS.len();
         let (host, port) = E::SOCKETS[server];
         let started = Instant::now();
-        let routes = Routes::new::<E>(symbols);
+        let routes = Routes::new::<E>(symbols, wanted.epoch);
         let path = E::quotes_path(&routes.symbols);
         let connecting = net::connect(host, port, &path);
         let end = tokio::select! {
@@ -108,7 +108,7 @@ pub async fn run<E: Exchange>(app: App, mut control: watch::Receiver<FeedControl
 async fn pump<E: Exchange>(
     app: &App,
     control: &mut watch::Receiver<FeedControl>,
-    wanted: &(Vec<String>, u8),
+    wanted: &market::Demand,
     routes: &Routes,
     mut socket: net::Socket,
 ) -> End {
@@ -176,12 +176,13 @@ async fn pump<E: Exchange>(
 
 /// Subscribe once per listed symbol even when both directions are watched.
 struct Routes {
+    origin: market::Origin,
     symbols: Vec<String>,
     targets: HashMap<String, Vec<(String, bool)>>,
 }
 
 impl Routes {
-    fn new<E: Exchange>(wanted: &[String]) -> Self {
+    fn new<E: Exchange>(wanted: &[String], epoch: crate::model::AccountEpoch) -> Self {
         let mut targets = HashMap::<_, Vec<_>>::new();
         for symbol in wanted {
             let pair = inverse::split(symbol);
@@ -194,7 +195,7 @@ impl Routes {
         }
         let mut symbols: Vec<_> = targets.keys().cloned().collect();
         symbols.sort();
-        Self { symbols, targets }
+        Self { origin: market::Origin::begin(E::ID, epoch), symbols, targets }
     }
 
     fn quotes(
@@ -208,7 +209,22 @@ impl Routes {
                 } else {
                     (tick.last, tick.open)
                 };
-                Some((id.clone(), Quote { last, open, ..Default::default() }, None))
+                let range = if *inverted {
+                    tick.range.and_then(|span| {
+                        crate::model::PriceRange::new(
+                            inverse::reciprocal(span.high)?,
+                            last,
+                            inverse::reciprocal(span.low)?,
+                        )
+                    })
+                } else {
+                    tick.range
+                };
+                Some((
+                    id.clone(),
+                    Quote { last, open, range, ..Default::default() },
+                    tick.source_time,
+                ))
             },
         )
     }
@@ -233,7 +249,6 @@ async fn fill_missing<E: Exchange>(app: &App, routes: &Routes) {
     if symbols.is_empty() {
         return;
     }
-    let started = std::time::Instant::now();
     let ticks = E::initial_quotes(&symbols).await;
     if ticks.is_empty() {
         return;
@@ -246,14 +261,14 @@ async fn fill_missing<E: Exchange>(app: &App, routes: &Routes) {
             .filter(|(id, _, _)| missing(&model, id))
             .collect()
     };
-    if market::record_live_quotes(app, E::ID, started, quotes) {
+    if market::record_live_quotes(app, routes.origin, quotes) {
         market::quotes_changed(app);
     }
 }
 
 fn apply<E: Exchange>(app: &App, routes: &Routes, text: &str) -> bool {
     let Some(tick) = E::quote(text) else { return false };
-    market::record_live_quotes(app, E::ID, std::time::Instant::now(), routes.quotes(tick))
+    market::record_live_quotes(app, routes.origin, routes.quotes(tick))
 }
 
 /// How long [`snapshot`] waits for pairs to answer once subscribed; a pair
@@ -308,6 +323,8 @@ pub async fn snapshot<E: Exchange>(symbols: &[String]) -> Result<Snapshot, Strin
             Some(Ok(Message::Text(text))) => {
                 if let Some(tick) = E::quote(&text)
                     && tick.last.is_finite()
+                    && tick.last > 0.
+                    && symbols.iter().any(|s| s == tick.symbol.as_ref())
                 {
                     prices.insert(tick.symbol.into_owned(), (tick.last, tick.open));
                 }
@@ -330,10 +347,33 @@ mod tests {
 
     #[test]
     fn one_subscription_prices_both_watchlist_directions() {
-        let routes = Routes::new::<Okx>(&["ETH-BTC".into(), "~BTC-ETH".into()]);
+        let routes = Routes::new::<Okx>(
+            &["ETH-BTC".into(), "~BTC-ETH".into()],
+            FeedControl::default().chart_epoch(Okx::ID),
+        );
         assert_eq!(routes.symbols, ["ETH-BTC"]);
-        let tick = Tick { symbol: "ETH-BTC".into(), last: 0.04, open: 0.05 };
-        let quotes = routes.quotes(tick).map(|(id, q, _)| (id, q.last, q.open)).collect::<Vec<_>>();
+        let source_time = Some(1_790_827_843_818.);
+        let tick = Tick {
+            symbol: "ETH-BTC".into(),
+            last: 0.04,
+            open: 0.05,
+            range: crate::model::PriceRange::new(0.025, 0.04, 0.05),
+            source_time,
+        };
+        let quotes = routes
+            .quotes(tick)
+            .map(|(id, q, at)| {
+                assert_eq!(at, source_time);
+                let span = q.range.unwrap();
+                if id.contains('~') {
+                    assert_eq!(
+                        (span.low, span.high, span.fraction(q.last)),
+                        (20., 40., Some(0.25))
+                    );
+                }
+                (id, q.last, q.open)
+            })
+            .collect::<Vec<_>>();
         assert_eq!(quotes, [("okx:ETH-BTC".into(), 0.04, 0.05), ("okx:~BTC-ETH".into(), 25., 20.)]);
     }
 }

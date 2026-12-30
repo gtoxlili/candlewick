@@ -19,10 +19,6 @@ use objc2_service_management::{SMAppService, SMAppServiceStatus};
 use super::Pause;
 use crate::i18n::{Language, Locale};
 
-/// Whether the first launch from an install location opens a workspace
-/// window. The status item is in plain sight, so macOS leaves the app to it.
-pub const OPEN_ON_FIRST_RUN: bool = false;
-
 /// LaunchServices keeps one instance and reports a second launch as a
 /// reopen, so there is nothing to claim.
 pub fn claim_single_instance() {}
@@ -80,7 +76,7 @@ pub fn observe_pauses(on_change: impl Fn(Pause, bool) + Send + Sync + 'static) {
     }
 }
 
-pub fn open_url(url: &str) {
+pub(super) fn launch_url(url: &str) {
     if let Some(url) = NSURL::URLWithString(&NSString::from_str(url)) {
         NSWorkspace::sharedWorkspace().openURL(&url);
     }

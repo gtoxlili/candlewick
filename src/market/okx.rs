@@ -23,6 +23,12 @@ const BOOK_DEPTH: usize = 400;
 
 pub struct Okx;
 
+fn bar(row: &[String]) -> Option<Candle> {
+    // volCcyQuote is in the spot quote currency. The last field
+    // explicitly flags an unfinished bar.
+    crypto::candle(row, (row.get(8).is_some_and(|s| s == "1")).then_some(7))
+}
+
 impl Exchange for Okx {
     const ID: ProviderId = ProviderId::Okx;
     const REST_HOSTS: &'static [&'static str] = &["openapi.okx.com", "www.okx.com"];
@@ -92,7 +98,7 @@ impl Exchange for Okx {
         };
         let rows: Vec<Vec<String>> = get(&path).await?;
         // Newest first.
-        Ok(rows.iter().rev().filter_map(|row| crypto::candle(row)).collect())
+        Ok(rows.iter().rev().filter_map(|row| bar(row)).collect())
     }
 
     async fn recent_trades(instrument: &Instrument, limit: usize) -> Result<Vec<Trade>, Error> {
@@ -122,11 +128,14 @@ impl Exchange for Okx {
             return None;
         }
         let [ticker]: [WsTicker; 1] = serde_json::from_str(push.data?.get()).ok()?;
-        Some(Tick {
-            symbol: ticker.inst_id,
-            last: crypto::num(&ticker.last),
-            open: crypto::num(&ticker.open_24h),
-        })
+        Some(Tick::spot(
+            ticker.inst_id,
+            &ticker.last,
+            &ticker.open_24h,
+            &ticker.low_24h,
+            &ticker.high_24h,
+            ticker.ts.and_then(|v| v.parse().ok()),
+        ))
     }
 
     fn live(instrument: &Instrument) -> Live {
@@ -198,7 +207,11 @@ impl RawTrade {
             price: crypto::num(&self.px),
             qty: crypto::num(&self.sz),
             time: crypto::num(&self.ts),
-            sell: self.side == "sell",
+            direction: match self.side.as_str() {
+                "sell" => crate::market::TradeDirection::Sell,
+                "buy" => crate::market::TradeDirection::Buy,
+                _ => crate::market::TradeDirection::Neutral,
+            },
             extended: false,
         })
     }
@@ -228,6 +241,8 @@ struct Arg<'a> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WsTicker<'a> {
+    #[serde(borrow)]
+    ts: Option<Cow<'a, str>>,
     #[serde(borrow)]
     inst_id: Cow<'a, str>,
     last: String,
@@ -338,6 +353,7 @@ impl Session for Live {
                     crypto::num(&t.low_24h),
                     crypto::num(&t.vol_24h),
                     crypto::num(&t.vol_ccy_24h),
+                    crypto::ticker_time(t.ts.and_then(|v| v.parse().ok())),
                 );
                 out.event(LiveEvent::Stats { stats });
             }
@@ -428,9 +444,12 @@ mod tests {
             &mut out,
         );
         let trades = out.take_trades();
-        assert_eq!((trades[0].id, trades[0].qty, trades[0].sell), (880_785_954, 0.01571, true));
+        assert_eq!(
+            (trades[0].id, trades[0].qty, trades[0].direction),
+            (880_785_954, 0.01571, crate::market::TradeDirection::Sell)
+        );
 
-        let ticker = r#"{"arg":{"channel":"tickers","instId":"BTC-USDT"},"data":[{"instType":"SPOT","instId":"BTC-USDT","last":"90","lastSz":"1","askPx":"91","askSz":"1","bidPx":"89","bidSz":"1","open24h":"100","high24h":"110","low24h":"80","sodUtc0":"95","sodUtc8":"96","volCcy24h":"9000","vol24h":"100","ts":"1"}]}"#;
+        let ticker = r#"{"arg":{"channel":"tickers","instId":"BTC-USDT"},"data":[{"instType":"SPOT","instId":"BTC-USDT","last":"90","lastSz":"1","askPx":"91","askSz":"1","bidPx":"89","bidSz":"1","open24h":"100","high24h":"110","low24h":"80","sodUtc0":"95","sodUtc8":"96","volCcy24h":"9000","vol24h":"100","ts":"1790827843818"}]}"#;
         live.frame(ticker, &mut out);
         let LiveEvent::Stats { stats } = out.take_events().remove(0) else { panic!("no stats") };
         assert_eq!(
@@ -438,6 +457,9 @@ mod tests {
             (Some(-10.0), Some(-10.0), Some(100.0), Some(9000.0))
         );
         let tick = Okx::quote(ticker).unwrap();
+        assert_eq!(tick.range, crate::model::PriceRange::new(80., 90., 110.));
+        assert_eq!(tick.source_time, Some(1_790_827_843_818.));
+        assert_eq!(stats.source_time, tick.source_time);
         assert_eq!((&*tick.symbol, tick.last, tick.open), ("BTC-USDT", 90.0, 100.0));
         assert!(Okx::quote(r#"{"event":"subscribe","arg":{"channel":"tickers","instId":"BTC-USDT"},"connId":"a"}"#).is_none());
 
@@ -445,7 +467,16 @@ mod tests {
             ["1790827740000", "1", "2", "0.5", "1.5", "2.3", "193797.4", "193797.4", "0"]
                 .map(String::from)
                 .into();
-        let c = crypto::candle(&row).unwrap();
+        let c = bar(&row).unwrap();
+        assert_eq!(c.turnover.amount(), None);
+        let mut confirmed = row;
+        confirmed[6] = "1".into();
+        confirmed[7] = "3.45".into();
+        confirmed[8] = "1".into();
+        assert_eq!(
+            bar(&confirmed).unwrap().turnover,
+            crate::market::Turnover::spot(Some(2.3), Some(3.45), None)
+        );
         assert_eq!((c.time, c.open, c.high, c.low, c.close), (1_790_827_740.0, 1.0, 2.0, 0.5, 1.5));
         assert_eq!(Okx::symbol("BTC", "USDT"), "BTC-USDT");
     }

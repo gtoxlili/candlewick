@@ -36,8 +36,8 @@ impl fmt::Display for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Direct => f.write_str("direct"),
-            Self::Http { host, port } => write!(f, "HTTP proxy {}", Authority(host, *port)),
-            Self::Socks5 { host, port } => write!(f, "SOCKS5 proxy {}", Authority(host, *port)),
+            Self::Http { .. } => f.write_str("HTTP proxy"),
+            Self::Socks5 { .. } => f.write_str("SOCKS5 proxy"),
         }
     }
 }
@@ -98,6 +98,10 @@ pub async fn connect_with_headers(
     path_and_query: &str,
     headers: &[(&'static str, &str)],
 ) -> Result<(Socket, Route), Error> {
+    #[cfg(feature = "test-support")]
+    if crate::test_support::offline() {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "offline fixture").into());
+    }
     let mut route = platform::proxy::route(host);
     let proxy = match &route {
         Route::Direct => None,
@@ -116,8 +120,7 @@ pub async fn connect_with_headers(
                     tcp
                 }
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                    let proxy = Authority(&proxy_host, proxy_port);
-                    log::warn!("proxy {proxy} refused, connecting directly");
+                    log::warn!("{route} refused, connecting directly");
                     route = Route::Direct;
                     TcpStream::connect((host, port)).await?
                 }
@@ -286,7 +289,7 @@ mod tests {
 
     #[test]
     fn route_labels() {
-        assert_eq!(http("::1", 7890).to_string(), "HTTP proxy [::1]:7890");
-        assert_eq!(socks5("127.0.0.1", 1080).to_string(), "SOCKS5 proxy 127.0.0.1:1080");
+        assert_eq!(http("::1", 7890).to_string(), "HTTP proxy");
+        assert_eq!(socks5("127.0.0.1", 1080).to_string(), "SOCKS5 proxy");
     }
 }

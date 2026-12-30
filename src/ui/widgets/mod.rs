@@ -1,11 +1,14 @@
 //! Pieces shared by more than one window.
 
+mod ledger;
+pub(in crate::ui) use ledger::{Ledger, row_pitch};
+
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::{
     App, Div, ElementId, IntoElement, ParentElement, SharedString, Styled, Window, div, px,
 };
 
-use super::{tabular, theme::Palette};
+use super::theme::Palette;
 
 /// Source-defined quantity units, named once for every instrument consumer.
 pub fn quantity_unit(unit: crate::market::QuantityUnit) -> &'static str {
@@ -17,28 +20,6 @@ pub fn quantity_unit(unit: crate::market::QuantityUnit) -> &'static str {
         QuantityUnit::Grams => t!("common.quantity.grams"),
         QuantityUnit::Units => t!("common.quantity.units"),
     }
-}
-
-/// A signed change in the user's up/down colors.
-pub fn change_badge(label: impl Into<SharedString>, change: f64, palette: Palette) -> Div {
-    let color = if change > 0. {
-        palette.up
-    } else if change < 0. {
-        palette.down
-    } else {
-        palette.muted
-    };
-    let fill = if change == 0. { palette.fill_strong } else { color.alpha(0.12) };
-    tabular(
-        div()
-            .rounded_full()
-            .px_2()
-            .py_1()
-            .bg(fill)
-            .text_color(color)
-            .whitespace_nowrap()
-            .child(label.into()),
-    )
 }
 
 /// A segmented control with a selected index and click callback.
@@ -57,7 +38,7 @@ pub fn pill_tabs(
 
 /// A translucent raised container for content.
 pub fn panel(content: impl IntoElement, palette: Palette) -> Div {
-    div().rounded(px(18.)).border_1().border_color(palette.border).bg(palette.panel).child(content)
+    div().rounded(px(12.)).border_1().border_color(palette.border).bg(palette.plot).child(content)
 }
 
 #[derive(Clone, Copy)]

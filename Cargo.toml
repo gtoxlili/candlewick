@@ -1,17 +1,25 @@
 [package]
 name = "candlewick"
 version = "0.8.27"
-description = "Live crypto and stock prices in the macOS menu bar and the Windows taskbar"
+description = "Market watchlists, charts and personal holdings in the macOS menu bar and Windows taskbar"
 repository = "https://github.com/gtoxlili/candlewick"
-keywords = ["menu-bar", "taskbar", "crypto", "stocks"]
+keywords = ["menu-bar", "taskbar", "portfolio", "markets", "charts"]
 edition = "2024"
 rust-version = "1.98"
 publish = false
 
+[workspace]
+members = ["src/prism"]
+resolver = "3"
+
 [features]
-# What the native regression test needs: the headless renderer and the menu-bar
-# checks, compiled into the library only when asked for.
+# An independently identifiable build for exercising the native app with
+# public data. This profile never joins the installed app's integrations.
+preview = []
+# Real offscreen rendering, simulated input and native bar checks.
+# Never included in distributable builds.
 test-support = [
+    "dep:tempfile", "dep:image",
     "gpui-kit/test-support",
     "objc2-app-kit/NSBitmapImageRep", "objc2-app-kit/NSGraphics",
     "objc2-app-kit/NSGraphicsContext", "objc2-app-kit/NSImageRep",
@@ -30,73 +38,88 @@ path = "tests/asset_ui.rs"
 harness = false
 required-features = ["test-support"]
 
+[[test]]
+name = "studio"
+path = "tests/studio.rs"
+harness = false
+required-features = ["test-support"]
+
 [build-dependencies]
-serde_json = "1"
-embed-resource = "3"
+serde_json = "1.0.157"
+embed-resource = "3.0.12"
 
 [dependencies]
-gpui-kit = { version = "1", default-features = false, features = ["gpui-fast", "component", "assets"] }
-raw-window-handle = "0.6"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
-thiserror = "2"
-log = "0.4"
+candlewick-prism = { path = "src/prism" }
+gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-fast", "component", "assets"] }
+raw-window-handle = "0.6.2"
+libc = "0.2.192"
+serde = { version = "1.0.230", features = ["derive"] }
+# An alert threshold, position or drawing must not move by a floating
+# point step when restored from the exact JSON we wrote.
+serde_json = { version = "1.0.157", features = ["raw_value", "float_roundtrip"] }
+thiserror = "2.0.27"
+log = "0.4.35"
 # `process`: Tonghuashun's official hithink-finance CLI.
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "process"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
-rustls-platform-verifier = "0.7"
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros", "process"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+# The SGE publishes its daily statistics in a small, well-formed table.
+roxmltree = "0.21.3"
 # The TLS config comes from net.rs (AWS-LC, platform verifier), so no provider here.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks", "json"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls-no-provider", "socks", "json"] }
 # Longbridge's quote socket: protobuf bodies, sometimes gzipped; AWS-LC (already
 # rustls' crypto) signs its REST requests.
-prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+prost = { version = "0.14.6", default-features = false, features = ["derive", "std"] }
+flate2 = { version = "1.2.0", default-features = false, features = ["rust_backend"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 # Exchange API signatures (OKX) and update signatures are base64.
-base64 = "0.23"
+base64 = "0.23.1"
 # The local API agents read through (agent/api.rs); hyper and tower already
 # come with reqwest.
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
-sys-locale = "0.3"
-dirs = "7"
-semver = { version = "1", features = ["serde"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+sys-locale = "0.3.2"
+dirs = "7.0.0"
+semver = { version = "1.0.28", features = ["serde"] }
 minisign-verify = "0.3.2"
 
 # The status item uses AppKit; Windows draws its own (platform/windows). A
 # downloaded update is unpacked and swapped in on macOS only (update/install.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
-plist = "1"
-tar = "0.4"
-tempfile = "3"
-tray-icon = { version = "0.28", default-features = false }
-png = "0.18"
-objc2 = "0.6"
-block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = [
+plist = "1.11.1"
+tar = "0.4.47"
+tempfile = "3.27.0"
+muda = { version = "0.22.3", default-features = false }
+objc2 = "0.6.5"
+block2 = "0.6.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "NSArray", "NSAttributedString", "NSDictionary", "NSError", "NSNotification",
     "NSObject", "NSOperation", "NSRange", "NSString", "NSURL", "NSUserDefaults",
 ] }
-objc2-app-kit = { version = "0.3", default-features = false, features = [
-    "std", "block2", "objc2-core-foundation", "NSAccessibilityProtocols", "NSAppearance", "NSApplication", "NSColorList", "NSAttributedString", "NSButton",
-    "NSColor", "NSControl", "NSFont", "NSFontDescriptor", "NSImage", "NSMenu", "NSMenuItem",
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std", "block2", "objc2-core-foundation", "NSAccessibility", "NSAccessibilityProtocols", "NSAppearance", "NSApplication", "NSColorList", "NSAttributedString", "NSButton",
+    "NSCell", "NSColor", "NSControl", "NSEvent", "NSFont", "NSFontDescriptor", "NSGraphics", "NSImage", "NSMenu", "NSMenuItem", "NSScreen",
     "NSParagraphStyle", "NSResponder", "NSRunningApplication", "NSStatusBar", "NSStatusBarButton", "NSStatusItem",
     "NSStringDrawing", "NSText", "NSView", "NSWindow", "NSWorkspace",
 ] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = [
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
     "std", "CFArray", "CFDictionary", "CFNumber", "CFString",
 ] }
-objc2-service-management = { version = "0.3", default-features = false, features = [
+objc2-service-management = { version = "0.3.2", default-features = false, features = [
     "std", "objc2", "objc2-foundation", "SMAppService",
 ] }
-objc2-system-configuration = { version = "0.3", default-features = false, features = [
+objc2-system-configuration = { version = "0.3.2", default-features = false, features = [
     "std", "SCDynamicStore", "SCDynamicStoreCopySpecific", "SCSchemaDefinitions",
 ] }
 
 [target.'cfg(windows)'.dependencies]
-resvg = { version = "0.49", default-features = false }
-windows = { version = "0.101", features = [
+# Same renderer as GPUI Kit. Observe device loss before a partial upload.
+gpui_renderer_d3d11 = { package = "gpui-fast-d3d11", version = "0.1.25", default-features = false }
+image = { version = "0.25.10", default-features = false, optional = true }
+tempfile = { version = "3.27.0", optional = true }
+resvg = { version = "0.51.0", default-features = false }
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
@@ -107,8 +130,8 @@ windows = { version = "0.101", features = [
     "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows-numerics = "0.101"
-windows-version = "0.101"
+windows-numerics = "0.101.0"
+windows-version = "0.101.0"
 
 [package.metadata.packager]
 product-name = "Candlewick"
@@ -165,11 +188,16 @@ debug = "line-tables-only"
 opt-level = 1
 debug = false
 
+# The software rasterizer runs inside an interactive frame
+# even in debug builds and in the offscreen studio.
+[profile.dev.package.candlewick-prism]
+opt-level = 3
+
 [dev-dependencies]
-resvg = { version = "0.49", default-features = false }
-gpui-kit = { version = "1", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
-tempfile = "3"
-tower = { version = "0.5", default-features = false, features = ["util"] }
+resvg = { version = "0.51.0", default-features = false }
+gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-fast", "component", "assets", "test-support"] }
+tempfile = "3.27.0"
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # Turns the feature on for `cargo test` without a flag.

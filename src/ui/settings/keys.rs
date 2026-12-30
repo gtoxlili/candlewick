@@ -30,8 +30,6 @@ enum KeyPart {
 struct KeyField {
     part: KeyPart,
     label: &'static str,
-    /// Dots instead of characters while typing.
-    secret: bool,
 }
 
 /// What each exchange's API page calls the parts of a key; OKX adds a
@@ -39,7 +37,7 @@ struct KeyField {
 fn key_fields(exchange: ProviderId) -> Vec<KeyField> {
     let okx = exchange == ProviderId::Okx;
     let mut fields = vec![
-        KeyField { part: KeyPart::Key, label: t!("settings.holdings.apiKey"), secret: false },
+        KeyField { part: KeyPart::Key, label: t!("settings.holdings.apiKey") },
         KeyField {
             part: KeyPart::Secret,
             label: if okx {
@@ -47,14 +45,12 @@ fn key_fields(exchange: ProviderId) -> Vec<KeyField> {
             } else {
                 t!("settings.holdings.apiSecret")
             },
-            secret: true,
         },
     ];
     if okx {
         fields.push(KeyField {
             part: KeyPart::Passphrase,
             label: t!("settings.holdings.passphrase"),
-            secret: true,
         });
     }
     fields
@@ -126,8 +122,7 @@ impl ApiKeysSection {
         self.inputs = key_fields(exchange)
             .into_iter()
             .map(|field| {
-                let secret = field.secret;
-                let input = cx.new(|cx| InputState::new(window, cx).masked(secret));
+                let input = cx.new(|cx| InputState::new(window, cx).masked(true));
                 self.input_subscriptions.push(cx.subscribe(
                     &input,
                     |_, _, event: &InputEvent, cx| {
@@ -222,6 +217,7 @@ impl ApiKeysSection {
         let remove = weak.clone();
         CredentialField {
             id: exchange.key(),
+            service: exchange.name().into(),
             label: exchange.name().into(),
             saved: saved.map(SharedString::from),
             editing,
@@ -256,7 +252,7 @@ impl ApiKeysSection {
 
     /// Put the section into a given editing, busy and problem state; for
     /// offscreen renders.
-    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn testing_state(
         &mut self,
         editing: Option<ProviderId>,
@@ -323,23 +319,11 @@ mod tests {
     #[test]
     fn fields_per_exchange() {
         let parts = |exchange: ProviderId| {
-            key_fields(exchange).iter().map(|field| (field.part, field.secret)).collect::<Vec<_>>()
+            key_fields(exchange).iter().map(|field| field.part).collect::<Vec<_>>()
         };
-        assert_eq!(
-            parts(ProviderId::Binance),
-            vec![(Key, false), (Secret, true)],
-            "no passphrase on Binance"
-        );
-        assert_eq!(
-            parts(ProviderId::Bybit),
-            vec![(Key, false), (Secret, true)],
-            "no passphrase on Bybit"
-        );
-        assert_eq!(
-            parts(ProviderId::Okx),
-            vec![(Key, false), (Secret, true), (Passphrase, true)],
-            "OKX adds a passphrase"
-        );
+        assert_eq!(parts(ProviderId::Binance), vec![Key, Secret], "no passphrase on Binance");
+        assert_eq!(parts(ProviderId::Bybit), vec![Key, Secret], "no passphrase on Bybit");
+        assert_eq!(parts(ProviderId::Okx), vec![Key, Secret, Passphrase], "OKX adds a passphrase");
     }
 
     #[test]

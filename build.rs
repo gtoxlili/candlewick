@@ -11,6 +11,11 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let version = env::var("CARGO_PKG_VERSION").unwrap();
         let parts: Vec<_> = version.split('.').collect();
+        let name = if env::var_os("CARGO_FEATURE_PREVIEW").is_some() {
+            "Candlewick Preview"
+        } else {
+            "Candlewick"
+        };
         // No manifest here: gpui embeds its own (resource 1), and the linker
         // refuses a second one. Its manifest declares what the app needs.
         let rc = format!(
@@ -25,8 +30,8 @@ BEGIN
  BEGIN
   BLOCK "040904b0"
   BEGIN
-   VALUE "FileDescription", "Candlewick\0"
-   VALUE "ProductName", "Candlewick\0"
+   VALUE "FileDescription", "{name}\0"
+   VALUE "ProductName", "{name}\0"
    VALUE "FileVersion", "{}\0"
    VALUE "ProductVersion", "{}\0"
   END

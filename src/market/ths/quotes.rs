@@ -1,14 +1,10 @@
 //! The bar, holdings, alerts, charts and one-shot API reads share one round
 //! of CLI snapshots. A chart can request a symbol outside the watchlist.
 
-use std::{
-    collections::BTreeMap,
-    sync::LazyLock,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
 
 use tokio::{
-    sync::{mpsc::UnboundedSender, oneshot, watch},
+    sync::{oneshot, watch},
     time::sleep,
 };
 
@@ -76,7 +72,7 @@ impl Drop for Subscription {
 pub async fn stream(
     symbol: String,
     mut stop: oneshot::Receiver<()>,
-    events: UnboundedSender<LiveEvent>,
+    events: crate::market::channel::Sender,
 ) {
     let (_subscription, mut updates) = Subscription::open(symbol);
     let mut state = None;
@@ -127,7 +123,7 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
     let mut access = cli::ACCESS.subscribe();
     loop {
         let wanted = market::wanted(&control.borrow_and_update(), ID);
-        let mut symbols = wanted.0.clone();
+        let mut symbols = wanted.symbols.clone();
         symbols.extend(charts.borrow_and_update().keys().cloned());
         symbols.sort();
         symbols.dedup();
@@ -136,7 +132,7 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
             Some(Status::Idle)
         } else if !connected {
             Some(Status::NoCredentials)
-        } else if wanted.1 != 0 {
+        } else if wanted.paused != 0 {
             Some(Status::Paused)
         } else {
             None
@@ -149,63 +145,61 @@ pub async fn run(app: App, mut control: watch::Receiver<FeedControl>) {
             result = market::changed(&mut control, ID, &wanted) => if result.is_err() { return; },
             _ = charts.changed() => {},
             _ = access.changed() => app.notify(crate::app::Topic::Settings),
-            () = poll(&app, &symbols), if resting.is_none() => unreachable!(),
+            () = poll(&app, &symbols,wanted.epoch), if resting.is_none() => unreachable!(),
         }
     }
 }
 
-async fn poll(app: &App, symbols: &[String]) {
+async fn poll(app: &App, symbols: &[String], epoch: crate::model::AccountEpoch) {
     let mut failures = 0u32;
-    let mut settled = false;
+    let mut settled_until = None;
     market::set_status(app, ID, Status::Connecting);
     loop {
-        let closed_for = session::until_open(session::now(), session::trading_today().await);
-        if settled && closed_for > 0 {
-            sleep(session::rest(closed_for)).await;
+        let trading = session::trading_today().await;
+        let now = session::now();
+        let next = session::next_sample(now, trading);
+        if next > now && settled_until.is_some_and(|until| now < until) {
+            sleep(session::rest(next - now)).await;
             continue;
         }
-        let started = Instant::now();
+        let origin = market::Origin::begin(ID, epoch);
         let mut batch = Batch::new();
         let result = refresh(symbols, &mut batch).await;
-        // A successful batch can omit individual symbols. Never present a
-        // previous price for an omitted code as a fresh, live valuation.
-        let mut removed = false;
-        if result.is_ok() && batch.len() < symbols.len() {
-            let mut model = app.shared().model();
-            for symbol in symbols.iter().filter(|s| !batch.contains_key(*s)) {
-                removed |= model.quotes.remove(&market::instrument_id(ID, symbol)).is_some();
-            }
-        }
         let delay = match result {
             Ok(()) => {
                 failures = 0;
-                settled = closed_for > 0;
-                market::set_status(app, ID, Status::Live);
-                if settled { session::rest(closed_for) } else { POLL }
+                settled_until = (next > now).then_some(next);
+                if next > now { session::rest(next - session::now()) } else { POLL }
             }
             Err(e) => {
                 log::warn!("Tonghuashun snapshots: {e}");
-                settled = false;
+                settled_until = None;
                 let seconds = if cli::limited() {
                     86_400 - session::local(session::now()).1
                 } else {
                     (3 << failures.min(5)).min(60)
                 } as u64;
                 failures += 1;
-                market::set_status(app, ID, Status::Retrying { retry_in_secs: seconds });
                 Duration::from_secs(seconds)
             }
         };
-        publish(&batch);
-        let quotes = batch.into_iter().map(|(symbol, snapshot)| {
+        let missed = symbols
+            .iter()
+            .filter(|s| !batch.contains_key(*s))
+            .map(|s| (market::instrument_id(ID, s), delay.as_secs()))
+            .collect();
+        let quotes = batch.iter().map(|(symbol, snapshot)| {
             let quote = Quote {
                 last: snapshot.last,
                 open: snapshot.prev_close.unwrap_or(0.0),
+                range: crate::model::PriceRange::from_stats(snapshot.stats()),
                 ..Default::default()
             };
-            (market::instrument_id(ID, &symbol), quote, snapshot.time)
+            (market::instrument_id(ID, symbol), quote, snapshot.time)
         });
-        if market::record_live_quotes(app, ID, started, quotes) || removed {
+        // Publish to chart readers under the same pause fence as the
+        // watchlist. An omitted code retains a clearly stale last mark.
+        if market::record_batch(app, origin, quotes, Some(missed), || publish(&batch)) {
             market::quotes_changed(app);
         }
         sleep(delay).await;

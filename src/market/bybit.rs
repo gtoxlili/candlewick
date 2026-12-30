@@ -83,7 +83,7 @@ impl Exchange for Bybit {
         }
         let list: List<Vec<String>> = get(&path).await?;
         // Newest first.
-        Ok(list.list.iter().rev().filter_map(|row| crypto::candle(row)).collect())
+        Ok(list.list.iter().rev().filter_map(|row| crypto::candle(row, Some(6))).collect())
     }
 
     async fn recent_trades(instrument: &Instrument, limit: usize) -> Result<Vec<Trade>, Error> {
@@ -115,11 +115,14 @@ impl Exchange for Bybit {
             return None;
         }
         let ticker: WsTicker = serde_json::from_str(push.data?.get()).ok()?;
-        Some(Tick {
-            symbol: ticker.symbol,
-            last: crypto::num(&ticker.last_price),
-            open: crypto::num(&ticker.prev_price_24h),
-        })
+        Some(Tick::spot(
+            ticker.symbol,
+            &ticker.last_price,
+            &ticker.prev_price_24h,
+            &ticker.low_price_24h,
+            &ticker.high_price_24h,
+            push.ts,
+        ))
     }
 
     fn live(instrument: &Instrument) -> Live {
@@ -204,7 +207,11 @@ impl RestTrade {
             price: crypto::num(&self.price),
             qty: crypto::num(&self.size),
             time: crypto::num(&self.time),
-            sell: self.side == "Sell",
+            direction: match self.side.as_str() {
+                "Sell" => crate::market::TradeDirection::Sell,
+                "Buy" => crate::market::TradeDirection::Buy,
+                _ => crate::market::TradeDirection::Neutral,
+            },
             extended: false,
         })
     }
@@ -213,6 +220,7 @@ impl RestTrade {
 /// A frame of the public stream: a topic's push, or a reply to a request.
 #[derive(Deserialize)]
 struct Push<'a> {
+    ts: Option<u64>,
     #[serde(borrow)]
     topic: Option<Cow<'a, str>>,
     #[serde(rename = "type", borrow)]
@@ -338,7 +346,11 @@ impl Session for Live {
                         price: crypto::num(&trade.price),
                         qty: crypto::num(&trade.qty),
                         time: trade.time as f64,
-                        sell: trade.side == "Sell",
+                        direction: match trade.side.as_str() {
+                            "Sell" => crate::market::TradeDirection::Sell,
+                            "Buy" => crate::market::TradeDirection::Buy,
+                            _ => crate::market::TradeDirection::Neutral,
+                        },
                         extended: false,
                     });
                 }
@@ -357,6 +369,7 @@ impl Session for Live {
                     crypto::num(&t.low_price_24h),
                     crypto::num(&t.volume_24h),
                     crypto::num(&t.turnover_24h),
+                    crypto::ticker_time(push.ts),
                 );
                 out.event(LiveEvent::Stats { stats });
             }
@@ -372,6 +385,25 @@ impl Session for Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spot_pages_distinguish_volume_and_turnover() {
+        let row = [
+            "1798551000000",
+            "48221.6",
+            "48316.2",
+            "48120.3",
+            "48162.6",
+            "233.650956",
+            "11263498.7492934",
+        ]
+        .map(String::from);
+        let c = crypto::candle(&row, Some(6)).unwrap();
+        assert_eq!(
+            c.turnover,
+            crate::market::Turnover::spot(Some(233.650956), Some(11263498.7492934), None)
+        );
+    }
     use crate::market::crypto::book_tests::prices;
 
     fn live() -> Live {
@@ -446,10 +478,10 @@ mod tests {
         );
         let trades = out.take_trades();
         assert_eq!(trades[0].id, 1_221_173_210);
-        assert!(trades[0].sell);
+        assert_eq!(trades[0].direction, crate::market::TradeDirection::Sell);
         assert_eq!((trades[0].price, trades[0].time), (83_874.4, 1_790_827_843_818.0));
 
-        let ticker = r#"{"topic":"tickers.BTCUSDT","ts":1,"type":"snapshot","cs":1,"data":{"symbol":"BTCUSDT","lastPrice":"110","highPrice24h":"120","lowPrice24h":"90","prevPrice24h":"100","volume24h":"5","turnover24h":"500","price24hPcnt":"0.1","usdIndexPrice":"110"}}"#;
+        let ticker = r#"{"topic":"tickers.BTCUSDT","ts":1790827843818,"type":"snapshot","cs":1,"data":{"symbol":"BTCUSDT","lastPrice":"110","highPrice24h":"120","lowPrice24h":"90","prevPrice24h":"100","volume24h":"5","turnover24h":"500","price24hPcnt":"0.1","usdIndexPrice":"110"}}"#;
         live.frame(ticker, &mut out);
         let LiveEvent::Stats { stats } = out.take_events().remove(0) else { panic!("no stats") };
         assert_eq!(
@@ -457,6 +489,9 @@ mod tests {
             (110.0, Some(10.0), Some(10.0), Some(500.0))
         );
         let tick = Bybit::quote(ticker).unwrap();
+        assert_eq!(tick.range, crate::model::PriceRange::new(90., 110., 120.));
+        assert_eq!(tick.source_time, Some(1_790_827_843_818.));
+        assert_eq!(stats.source_time, tick.source_time);
         assert_eq!((&*tick.symbol, tick.last, tick.open), ("BTCUSDT", 110.0, 100.0));
         // Replies to requests are not ticks.
         assert!(Bybit::quote(r#"{"success":true,"ret_msg":"pong","op":"ping"}"#).is_none());

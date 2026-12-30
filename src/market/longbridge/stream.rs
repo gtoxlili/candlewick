@@ -5,25 +5,24 @@
 
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
-use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
 use super::{
-    decimal, latest,
+    decimal,
     proto::{self, cmd, trade_session},
     service::{self, Push},
 };
 use crate::{
-    market::{Book, Error, FeedState, Level, LiveEvent, ProviderId, Stats, Trade},
+    market::{Book, Error, FeedState, Level, LiveEvent, Trade},
     model::Instrument,
 };
 
-type Snapshot = Pin<Box<dyn Future<Output = Result<(Day, Depth), Error>> + Send>>;
+type Snapshot = Pin<Box<dyn Future<Output = Result<Depth, Error>> + Send>>;
 
 pub(super) async fn run(
     instrument: Instrument,
     mut stop: oneshot::Receiver<()>,
-    events: UnboundedSender<LiveEvent>,
+    events: crate::market::channel::Sender,
 ) {
     let symbol = instrument.symbol;
     if !send(&events, LiveEvent::State { state: FeedState::Connecting }) {
@@ -33,31 +32,22 @@ pub(super) async fn run(
         send(&events, LiveEvent::State { state: FeedState::Offline });
         return;
     };
-    let mut pending: Option<Snapshot> = Some(Box::pin(snapshot(symbol.clone())));
-    // Pushes are changes to a snapshot, so they wait for one.
-    let mut day: Option<Day> = None;
+    let mut pending: Option<Snapshot> = None;
     let mut depth: Option<Depth> = None;
+    let mut live = false;
 
     loop {
         tokio::select! {
             _ = &mut stop => return,
             result = next(&mut pending) => {
                 pending = None;
-                let events_ok = match result {
-                    Ok((fresh_day, fresh_depth)) => {
-                        let (stats, book) = (fresh_day.stats(), fresh_depth.book());
-                        day = Some(fresh_day);
-                        depth = Some(fresh_depth);
-                        send(&events, LiveEvent::Stats { stats })
-                            && send(&events, LiveEvent::Book { books: vec![book] })
-                            && send(&events, LiveEvent::State { state: FeedState::Live })
-                    }
-                    Err(e) => {
-                        log::info!("chart snapshot for {symbol} failed: {e}");
-                        send(&events, LiveEvent::State { state: FeedState::Offline })
-                    }
-                };
-                if !events_ok {
+                let next = result.unwrap_or_else(|e| {
+                    log::info!("depth for {symbol} unavailable: {e}");
+                    Depth::default()
+                });
+                let book = next.book();
+                depth = Some(next);
+                if !send(&events, LiveEvent::Book { books: vec![book].into() }) {
                     return;
                 }
             }
@@ -67,28 +57,39 @@ pub(super) async fn run(
                         send(&events, LiveEvent::State { state: FeedState::Offline });
                         return;
                     }
-                    Some(Push::Offline) => send(&events, LiveEvent::State { state: FeedState::Offline }),
+                    Some(Push::Offline) => {
+                        pending = None;
+                        depth = None;
+                        live = false;
+                        send(&events, LiveEvent::State { state: FeedState::Offline })
+                    }
+                    Some(Push::Unavailable) => {
+                        live = false;
+                        send(&events, LiveEvent::State { state: FeedState::Offline })
+                    }
                     Some(Push::Resumed) => {
-                        day = None;
+                        live = false;
                         depth = None;
                         pending = Some(Box::pin(snapshot(symbol.clone())));
-                        true
+                        send(&events, LiveEvent::State { state: FeedState::Connecting })
                     }
-                    Some(Push::Quote(push)) => match &mut day {
-                        Some(day) => !day.apply(&push) || send(&events, LiveEvent::Stats { stats: day.stats() }),
-                        None => true,
-                    },
+                    Some(Push::Quote(prices)) => {
+                        let sent = send(&events, LiveEvent::Sessions(prices))
+                            && (live || send(&events, LiveEvent::State { state: FeedState::Live }));
+                        live = true;
+                        sent
+                    }
                     Some(Push::Depth(push)) => match &mut depth {
                         Some(depth) => {
                             depth.apply(&push.ask, &push.bid);
-                            send(&events, LiveEvent::Book { books: vec![depth.book()] })
+                            send(&events, LiveEvent::Book { books: vec![depth.book()].into() })
                         }
                         None => true,
                     },
                     Some(Push::Trades(push)) => {
                         let mut trades: Vec<Trade> = push.trade.iter().map(trade).collect();
                         trades.sort_by(|a, b| a.time.total_cmp(&b.time));
-                        trades.is_empty() || send(&events, LiveEvent::Trades { trades })
+                        trades.is_empty() || send(&events, LiveEvent::Trades { trades: trades.into() })
                     }
                 };
                 if !sent {
@@ -100,102 +101,19 @@ pub(super) async fn run(
 }
 
 /// Resolves with the pending snapshot, or never while there is none.
-async fn next(pending: &mut Option<Snapshot>) -> Result<(Day, Depth), Error> {
+async fn next(pending: &mut Option<Snapshot>) -> Result<Depth, Error> {
     match pending {
         Some(snapshot) => snapshot.await,
         None => std::future::pending().await,
     }
 }
 
-async fn snapshot(symbol: String) -> Result<(Day, Depth), Error> {
-    let quote_request = proto::MultiSecurityRequest { symbol: vec![symbol.clone()] };
-    let depth_request = proto::SecurityRequest { symbol };
-    let (quotes, book) = tokio::join!(
-        service::call::<_, proto::QuoteResponse>(cmd::QUOTE, &quote_request),
-        service::call::<_, proto::DepthResponse>(cmd::DEPTH, &depth_request),
-    );
-    let quote = quotes?.secu_quote.into_iter().next().ok_or_else(|| {
-        Error::Message(t!("error.noQuote", source = ProviderId::Longbridge.name()))
-    })?;
+async fn snapshot(symbol: String) -> Result<Depth, Error> {
+    let request = proto::SecurityRequest { symbol };
+    let book: proto::DepthResponse = service::call(cmd::DEPTH, &request).await?;
     let mut depth = Depth::default();
-    if let Ok(book) = book {
-        depth.replace(&book.ask, &book.bid);
-    }
-    Ok((Day::from(&quote), depth))
-}
-
-/// The trading day so far, as the chart's statistics show it.
-struct Day {
-    last: f64,
-    /// The close the change counts from (see `latest`).
-    reference: f64,
-    prev_close: f64,
-    /// The regular session's last price: the close the extended sessions
-    /// count from.
-    regular_last: f64,
-    high: f64,
-    low: f64,
-    volume: f64,
-    turnover: f64,
-}
-
-impl Day {
-    fn from(quote: &proto::SecurityQuote) -> Self {
-        let (last, reference, _) = latest(quote);
-        Self {
-            last,
-            reference,
-            prev_close: decimal(&quote.prev_close),
-            regular_last: decimal(&quote.last_done),
-            high: decimal(&quote.high),
-            low: decimal(&quote.low),
-            volume: quote.volume as f64,
-            turnover: decimal(&quote.turnover),
-        }
-    }
-
-    /// Returns whether anything shown changed. Zero fields are unchanged;
-    /// the day's range and volume are the regular session's.
-    fn apply(&mut self, push: &proto::PushQuote) -> bool {
-        const END_OF_DAY: i32 = 1;
-        let last = decimal(&push.last_done);
-        if push.tag == END_OF_DAY || last <= 0.0 {
-            return false;
-        }
-        self.last = last;
-        if push.trade_session == trade_session::INTRADAY {
-            self.regular_last = last;
-            self.reference = self.prev_close;
-            let set = |field: &mut f64, value: f64| {
-                if value > 0.0 {
-                    *field = value;
-                }
-            };
-            set(&mut self.high, decimal(&push.high));
-            set(&mut self.low, decimal(&push.low));
-            set(&mut self.volume, push.volume as f64);
-            set(&mut self.turnover, decimal(&push.turnover));
-        } else {
-            self.reference = self.regular_last;
-        }
-        true
-    }
-
-    fn stats(&self) -> Stats {
-        let change_pct = crate::portfolio::pct(self.last, self.reference);
-        let change = change_pct.map(|_| self.last - self.reference);
-        Stats {
-            last: self.last,
-            high: Some(self.high),
-            low: Some(self.low),
-            volume: Some(self.volume),
-            turnover: Some(self.turnover),
-            source_time: None,
-            change,
-            change_pct,
-            onchain: None,
-        }
-    }
+    depth.replace(&book.ask, &book.bid);
+    Ok(depth)
 }
 
 /// The book by position (1 = best), as depth pushes update it.
@@ -255,19 +173,23 @@ pub(super) fn trade(trade: &proto::Trade) -> Trade {
     for byte in content.into_iter().flatten() {
         hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    const DOWN: i32 = 1;
+    use crate::market::TradeDirection;
     Trade {
         id: (trade.timestamp as u64) << 20 | (hash & 0xf_ffff),
         price: decimal(&trade.price),
         qty: trade.volume as f64,
         time: trade.timestamp as f64 * 1000.0,
-        sell: trade.direction == DOWN,
+        direction: match trade.direction {
+            1 => TradeDirection::Down,
+            2 => TradeDirection::Up,
+            _ => TradeDirection::Neutral,
+        },
         extended: trade.trade_session != trade_session::INTRADAY,
     }
 }
 
 /// False once the window is gone.
-fn send(events: &UnboundedSender<LiveEvent>, event: LiveEvent) -> bool {
+fn send(events: &crate::market::channel::Sender, event: LiveEvent) -> bool {
     events.send(event).is_ok()
 }
 
@@ -283,6 +205,25 @@ mod tests {
             trade_type: String::new(),
             direction: 2,
             trade_session: 0,
+        }
+    }
+
+    #[test]
+    fn neutral_is_a_real_direction_and_legacy_trade_json_keeps_its_boolean() {
+        use crate::market::TradeDirection;
+        for (code, side, sell) in [
+            (0, TradeDirection::Neutral, false),
+            (1, TradeDirection::Down, true),
+            (2, TradeDirection::Up, false),
+            (37, TradeDirection::Neutral, false),
+        ] {
+            let mut source = raw("10.5", 100, 1_790_000_000);
+            source.direction = code;
+            let print = trade(&source);
+            assert_eq!(print.direction, side);
+            let wire = serde_json::to_value(print).unwrap();
+            assert_eq!(wire["sell"], sell);
+            assert!(wire.get("direction").is_none());
         }
     }
 

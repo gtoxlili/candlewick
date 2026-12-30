@@ -1,6 +1,11 @@
 //! Animation and geometry for a price chart, without window-system types.
 
-use super::super::{geometry::Frame, market::LinePoint, viewport::View};
+use super::super::{
+    dates::Dates,
+    geometry::{Frame, TIME_AXIS},
+    scale::PriceAxis,
+    viewport::{BUFFER, View},
+};
 use super::math::{
     candle_range, cosine, ease_range, grid_interval, lerp, ramp, smoothstep, spline, time_interval,
 };
@@ -8,16 +13,18 @@ use super::reform::{self, Picture, Scene};
 use crate::market::Candle;
 
 const LEFT: f64 = 14.0;
-const TOP: f64 = 16.0;
-const BOTTOM: f64 = 28.0;
-const BUFFER: f64 = 0.015;
+pub(super) const TOP: f64 = 16.0;
+const BOTTOM: f64 = TIME_AXIS;
 
 #[derive(Clone, Copy)]
 pub(super) struct Input<'a> {
     pub candles: &'a [Candle],
+    /// Published and commodity series may switch between calendar time
+    /// and one slot per observation. This includes the last observation.
+    pub dates: Option<(&'a [Candle], bool)>,
     pub live: Option<Candle>,
-    pub line: &'a [LinePoint],
-    pub price: Option<f64>,
+    /// Smallest visible price increment.
+    pub step: f64,
     /// The feed the data comes from. Another feed is another chart, which the
     /// picture on screen does not re-form into.
     pub series: u64,
@@ -29,6 +36,9 @@ pub(super) struct Input<'a> {
     pub axis_width: f64,
     pub loading: bool,
     pub line_mode: bool,
+    pub logarithmic: bool,
+    pub relative: bool,
+    pub volume: bool,
     pub hover_x: Option<f64>,
     pub reduce_motion: bool,
 }
@@ -45,6 +55,12 @@ pub(super) struct CandleShape {
     pub bull: f64,
     pub alpha: f64,
     pub live: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Range {
+    pub high: f64,
+    pub low: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -92,31 +108,6 @@ impl Transition {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct SmoothValue(Option<f64>);
-impl SmoothValue {
-    fn step(
-        &mut self,
-        value: Option<f64>,
-        range: f64,
-        dt: f64,
-        fixed: bool,
-        snap: bool,
-    ) -> Option<f64> {
-        let Some(target) = value else {
-            self.0 = None;
-            return None;
-        };
-        let current = self.0.unwrap_or(target);
-        let gap = (current - target).abs();
-        let speed = if fixed { 0.25 } else { 0.08 + (1.0 - (gap / range).min(1.0)) * 0.2 };
-        let threshold = range * if fixed { 0.0005 } else { 0.001 };
-        let next = if snap || gap < threshold { target } else { lerp(current, target, speed, dt) };
-        self.0 = Some(next);
-        Some(next)
-    }
-}
-
 pub(super) struct State {
     pub frame: Option<Frame>,
     pub candles: Vec<CandleShape>,
@@ -129,10 +120,11 @@ pub(super) struct State {
     pub ghosts: Vec<(Tick, f64)>,
     pub points: Vec<(f64, f64)>,
     pub controls: Vec<[(f64, f64); 3]>,
-    pub wave_points: Vec<(f64, f64)>,
-    pub wave_controls: Vec<[(f64, f64); 3]>,
+    /// Index of the first point after each missing interval.
+    pub breaks: Vec<usize>,
+    pub gap: bool,
+    pub ranges: Vec<Range>,
     pub line_mode: f64,
-    pub line_presence: f64,
     pub reveal: f64,
     pub loading: f64,
     pub scrub: f64,
@@ -142,20 +134,19 @@ pub(super) struct State {
     pub hover_x: Option<f64>,
     pub close_y: Option<f64>,
     pub tip: Option<(f64, f64)>,
-    /// Whether the live value sits off the plot while the view is pinned in
-    /// history: the dashed value line is not drawn then.
-    pub off_plot: bool,
     /// Candles whose geometry this frame built, for tests.
     pub candles_visited: usize,
     pub moving: bool,
     pub bull: f64,
+    /// The last published close of a daily archive, independent of
+    /// the later intraday quote in the header.
+    pub published: Option<f64>,
     pub badge_value: Option<f64>,
     pub badge_y: f64,
-    pub momentum: f64,
-    pub breath: f64,
-    pub live_glow: f64,
     pub dot_alpha: f64,
     pub ring: Option<(f64, f64)>,
+    pulse_at: Option<f64>,
+    pulse_age: f64,
     span: Option<f64>,
     end: f64,
     lag: f64,
@@ -163,17 +154,14 @@ pub(super) struct State {
     range: Option<(f64, f64)>,
     live: Option<Candle>,
     birth: f64,
-    close_smooth: SmoothValue,
-    line_smooth: SmoothValue,
-    tick_smooth: SmoothValue,
     mode: Transition,
-    density: f64,
-    density_from: f64,
-    density_target: f64,
-    density_elapsed: f64,
+    spacing: Transition,
+    scale: Transition,
+    rail: Transition,
+    volume: Transition,
     /// Seconds per candle; 0 before the first frame.
     width: f64,
-    series: Option<u64>,
+    pub series: Option<u64>,
     scene: Scene,
     /// How much of the layers drawn in the frame's coordinates to show.
     marks: f64,
@@ -181,7 +169,6 @@ pub(super) struct State {
     grid_fades: Vec<Fade>,
     time_fades: Vec<Fade>,
     slopes: Vec<f64>,
-    close_points: Vec<(f64, f64)>,
     last_hover: Option<Candle>,
     /// Where a re-form writes, kept between frames.
     reformed_candles: Vec<CandleShape>,
@@ -199,10 +186,10 @@ impl Default for State {
             ghosts: Vec::new(),
             points: Vec::new(),
             controls: Vec::new(),
-            wave_points: Vec::new(),
-            wave_controls: Vec::new(),
+            breaks: Vec::new(),
+            gap: false,
+            ranges: Vec::new(),
             line_mode: 0.0,
-            line_presence: 0.0,
             reveal: 0.0,
             loading: 0.0,
             scrub: 0.0,
@@ -210,17 +197,16 @@ impl Default for State {
             hover_x: None,
             close_y: None,
             tip: None,
-            off_plot: false,
             candles_visited: 0,
             moving: false,
             bull: 0.5,
+            published: None,
             badge_value: None,
             badge_y: 0.0,
-            momentum: 1.0,
-            breath: 0.22,
-            live_glow: 0.12,
             dot_alpha: 0.0,
             ring: None,
+            pulse_at: None,
+            pulse_age: 0.,
             span: None,
             end: 0.0,
             lag: 0.0,
@@ -228,14 +214,11 @@ impl Default for State {
             range: None,
             live: None,
             birth: 0.0,
-            close_smooth: SmoothValue::default(),
-            line_smooth: SmoothValue::default(),
-            tick_smooth: SmoothValue::default(),
             mode: Transition::new(0.0, 500.0),
-            density: 0.0,
-            density_from: 0.0,
-            density_target: 0.0,
-            density_elapsed: 350.0,
+            spacing: Transition::new(0., 420.),
+            scale: Transition::new(0., 365.),
+            rail: Transition::new(0., 262.),
+            volume: Transition::new(0., 258.),
             width: 0.0,
             series: None,
             scene: Scene::Live,
@@ -244,7 +227,6 @@ impl Default for State {
             grid_fades: Vec::new(),
             time_fades: Vec::new(),
             slopes: Vec::new(),
-            close_points: Vec::new(),
             last_hover: None,
             reformed_candles: Vec::new(),
             reformed_points: Vec::new(),
@@ -270,29 +252,13 @@ fn flag(value: bool) -> f64 {
     if value { 1.0 } else { 0.0 }
 }
 fn pulse(now_ms: f64, dim: f64) -> Option<(f64, f64)> {
-    let t = (now_ms % 1500.0) / 900.0;
+    let t = now_ms / 900.0;
     (t < 1.0).then_some((9.0 + 12.0 * t, 0.35 * (1.0 - t) * (1.0 - dim * 3.0)))
-}
-fn wave(t: f64, now_ms: f64, height: f64) -> f64 {
-    let s = now_ms * 0.001;
-    TOP + height
-        * (0.5
-            + 0.07
-                * (0.55 * (9.4 * t + s).sin()
-                    + 0.3 * (15.7 * t + 1.3 * s).sin()
-                    + 0.15 * (4.2 * t + 0.7 * s).sin()))
 }
 fn select(candles: &[Candle], left: f64, right: f64, width: f64) -> &[Candle] {
     let first = candles.partition_point(|c| c.time + width < left);
     let last = candles.partition_point(|c| c.time <= right);
     &candles[first.min(last)..last]
-}
-fn key9(value: f64) -> f64 {
-    if value == 0.0 {
-        return 0.0;
-    }
-    let scale = 10f64.powf(8.0 - value.abs().log10().floor());
-    (value * scale).round() / scale
 }
 fn set_fade(fades: &mut Vec<Fade>, key: f64, target: f64, initial: f64) {
     if let Some(item) = fades.iter_mut().find(|item| item.key == key) {
@@ -305,31 +271,44 @@ fn set_fade(fades: &mut Vec<Fade>, key: f64, target: f64, initial: f64) {
 impl State {
     /// Advance the chart by a bounded frame duration and write the geometry actually drawn.
     pub fn advance(&mut self, dt_ms: f64, input: Input<'_>, view: &mut View) {
+        // A change of instrument or feed invalidates every old price,
+        // including partially eased values, cached axis fades and labels.
+        if self.series.is_some_and(|series| series != input.series) {
+            *self = Self::default();
+        }
         let dt = dt_ms.clamp(0.0, 50.0);
         self.candles_visited = 0;
+        self.ranges.clear();
         let snap = input.reduce_motion;
         let now_ms = input.now * 1000.0;
-        self.breath = 0.22 + 0.08 * (now_ms / 1200.0 * std::f64::consts::PI).sin();
-        self.live_glow = 0.12 + 0.08 * (now_ms * 0.004).sin();
         self.dot_alpha = 0.0;
         self.ring = None;
-        let plot_w = (input.width - LEFT - input.axis_width).max(1.0);
-        let plot_h = (input.height - TOP - BOTTOM).max(1.0);
-        self.wave_points.clear();
-        for i in 0..=32 {
-            let t = f64::from(i) / 32.0;
-            self.wave_points.push((LEFT + t * plot_w, wave(t, input.now * 1000.0, plot_h)));
+        self.published = None;
+        let rail = flag(input.relative);
+        if self.span.is_none() {
+            self.rail = Transition::new(rail, 262.);
         }
-        spline(&self.wave_points, &mut self.slopes, &mut self.wave_controls);
-        let has_data = input.candles.len() >= 2;
+        self.rail.set(rail);
+        let plot_x = LEFT + self.rail.advance(dt, snap) * super::super::datum::inset(input.width);
+        let plot_w = (input.width - plot_x - input.axis_width).max(1.0);
+        let space = (input.height - TOP - BOTTOM).max(1.);
+        let lane = if space >= 161. { (space * 0.177).clamp(45., 94.) } else { 0. };
+        let show = flag(input.volume && lane > 0.);
+        if self.span.is_none() {
+            self.volume = Transition::new(show, 258.);
+        }
+        self.volume.set(show);
+        let plot_h = space - lane * self.volume.advance(dt, snap);
+        let has_data = !input.candles.is_empty() || input.live.is_some();
         let retimed = self.follow(&input, has_data, dt, snap);
         let holding = matches!(self.scene, Scene::Hold { .. });
-        // A held picture stands in for the data: no loading wave, no reveal.
+        // Do not restart a reveal while holding an earlier interval.
         let loading = input.loading && !holding;
         if self.span.is_none() && loading {
             self.loading = 1.0;
         }
         self.moving = approaching(&mut self.loading, flag(loading), 0.14, dt, 0.01, snap);
+        self.moving |= self.volume.moving() || self.rail.moving();
         let reveal_target = flag(holding || (!loading && has_data));
         self.moving |= approaching(
             &mut self.reveal,
@@ -348,19 +327,20 @@ impl State {
         }
         self.line_mode = self.mode.advance(dt, snap);
         self.moving |= self.mode.moving();
-        let density_target =
-            flag(input.line_mode && self.line_mode >= 0.3 && !input.line.is_empty());
-        if density_target != self.density_target {
-            self.density_from = self.density;
-            self.density_target = density_target;
-            self.density_elapsed = 0.0;
+        let (observations, dense) = input.dates.unwrap_or((&[], false));
+        if self.span.is_none() {
+            self.spacing = Transition::new(flag(dense), 420.);
+            self.scale = Transition::new(flag(input.logarithmic), 365.);
         }
-        self.density_elapsed = if snap { 350.0 } else { (self.density_elapsed + dt).min(350.0) };
-        let t = self.density_elapsed / 350.0;
-        self.density = self.density_from
-            + (self.density_target - self.density_from) * (1.0 - (1.0 - t).powi(2));
-        self.moving |= self.density_elapsed < 350.0;
-
+        if !holding {
+            self.scale.set(flag(input.logarithmic));
+        }
+        let scale = self.scale.advance(dt, snap);
+        self.moving |= self.scale.moving();
+        self.spacing.set(flag(dense));
+        let spacing = self.spacing.advance(dt, snap);
+        self.moving |= self.spacing.moving();
+        let dates = Dates::new(observations, input.candle_width, spacing);
         let target_span = view.span.max(1e-6);
         let mut span = self.span.unwrap_or(target_span);
         if self.span.is_none() {
@@ -398,7 +378,7 @@ impl State {
         let left = self.end - span;
         view.left = Some(left);
         view.right = Some(self.end);
-        view.plot_x = Some(LEFT);
+        view.plot_x = Some(plot_x);
         view.plot_w = Some(plot_w);
         view.now = input.now;
         view.buffer = BUFFER;
@@ -412,14 +392,20 @@ impl State {
                         (&mut live.low, raw.low),
                         (&mut live.close, raw.close),
                     ] {
-                        self.moving |=
-                            approaching(v, target, 0.25, dt, 1e-9 * target.abs().max(1.0), snap);
+                        self.moving |= approaching(
+                            v,
+                            target,
+                            0.25,
+                            dt,
+                            (input.step * 0.05).max(target.abs() * f64::EPSILON * 8.),
+                            snap,
+                        );
                     }
                 }
                 _ => {
                     // A picture re-forming carries the forming candle in from
                     // the one it showed; it is not born again.
-                    let carried = !matches!(self.scene, Scene::Live);
+                    let carried = snap || !matches!(self.scene, Scene::Live);
                     self.live = Some(if carried {
                         raw
                     } else {
@@ -429,6 +415,8 @@ impl State {
                             low: raw.open,
                             close: raw.open,
                             time: raw.time,
+                            turnover: Default::default(),
+                            origin: Default::default(),
                         }
                     });
                     self.birth = flag(carried);
@@ -442,7 +430,7 @@ impl State {
             self.live = None;
         }
         if matches!(self.scene, Scene::Hold { .. } | Scene::Fade(_)) {
-            self.show_picture(&input, left, target_span, plot_w, plot_h, dt, snap, now_ms);
+            self.show_picture(&input, left, target_span, plot_x, plot_w, plot_h, dt, snap);
             return;
         }
         if !has_data {
@@ -454,23 +442,40 @@ impl State {
             self.tip = None;
             self.points.clear();
             self.controls.clear();
-            // The wave behind the empty state is the loading animation; an
-            // empty chart that has finished loading holds still.
-            self.moving |= self.loading > 0.0;
+            self.breaks.clear();
+            self.gap = false;
             return;
         }
-        let visible = select(input.candles, left, self.end, self.width);
+        let visible = if input.dates.is_some() {
+            let center = |c: &Candle| c.time + self.width * 0.5;
+            let from = input.candles.partition_point(|c| center(c) < left);
+            let until = input.candles.partition_point(|c| center(c) <= self.end);
+            &input.candles[from..until]
+        } else {
+            select(input.candles, left, self.end, self.width)
+        };
         let live = self.live.filter(|c| c.time + self.width >= left && c.time <= self.end);
-        let raw_range = candle_range(visible, live);
+        let raw_live = input.live.filter(|c| c.time + self.width >= left && c.time <= self.end);
+        let visible_range = candle_range(visible, raw_live);
+        self.gap = visible_range.is_none();
+        // Keep navigation available in an overnight/weekend gap. Show no
+        // marks there, and never manufacture a price to set the axis.
+        let Some(raw_range) = visible_range.or(self.range).or_else(|| {
+            let i = input.candles.partition_point(|c| c.time < left);
+            candle_range(&[], input.candles.get(i).or(input.candles.last()).copied().or(input.live))
+        }) else {
+            self.frame = None;
+            self.moving = false;
+            return;
+        };
         let reform = match &self.scene {
-            Scene::Reform { elapsed, range, dim, .. } => Some((*elapsed, *range, *dim)),
+            Scene::Reform { from, elapsed, dim } => Some((*elapsed, from.axis.domain(), *dim)),
             _ => None,
         };
         // The live edge's clock: the axis and everything not tied to one mark.
         let settled = reform.map_or(1.0, |(elapsed, ..)| reform::progress(elapsed));
         let range = match reform {
-            Some((_, Some(from), _)) => reform::range(from, raw_range, settled),
-            Some((_, None, _)) => raw_range,
+            Some((_, from, _)) => reform::range(from, raw_range, settled),
             None => self.range.map_or(raw_range, |r| {
                 if snap { raw_range } else { ease_range(r, raw_range, plot_h, dt) }
             }),
@@ -478,41 +483,38 @@ impl State {
         self.range = Some(range);
         self.moving |= range != raw_range || reform.is_some();
         self.dim = reform.map_or(1.0, |(_, _, dim)| dim + (1.0 - dim) * settled);
-        let val_range = (range.1 - range.0).max(1e-3);
-        let x = |t: f64| LEFT + (t - left) / span * plot_w;
-        let y = |v: f64| TOP + (1.0 - (v - range.0) / val_range) * plot_h;
+        let axis = PriceAxis::fitted(range, scale);
+        let x0 = dates.project(left);
+        let projected_span = (dates.project(self.end) - x0).max(f64::EPSILON);
+        let x = |t: f64| plot_x + (dates.project(t) - x0) / projected_span * plot_w;
+        let y = |v: f64| TOP + (1.0 - axis.fraction(v)) * plot_h;
         // Re-forming marks head for where the new range puts them; the axis
         // gets there on its own clock.
-        let marks_range = if reform.is_some() { raw_range } else { range };
-        let marks_val = (marks_range.1 - marks_range.0).max(1e-3);
-        let ym = |v: f64| TOP + (1.0 - (v - marks_range.0) / marks_val) * plot_h;
-        let raw_close = input.live.map(|c| c.close);
-        let close = self.close_smooth.step(raw_close, val_range, dt, true, snap);
-        let line_close = self.line_smooth.step(raw_close, val_range, dt, false, snap);
-        let tick = self.tick_smooth.step(
-            input.price.filter(|_| !input.line.is_empty()),
-            val_range,
-            dt,
-            false,
-            snap,
-        );
-        self.moving |= close.zip(raw_close).is_some_and(|(a, b)| a != b)
-            || line_close.zip(raw_close).is_some_and(|(a, b)| a != b)
-            || tick.zip(input.price).is_some_and(|(a, b)| a != b);
-        self.close_y = close.map(ym);
-        let hovered = input.hover_x.filter(|x| *x >= LEFT && *x <= LEFT + plot_w);
+        let marks = if reform.is_some() { PriceAxis::fitted(raw_range, scale) } else { axis };
+        let ym = |v: f64| TOP + (1.0 - marks.fraction(v)) * plot_h;
+        let published = visible.last().copied().filter(|bar| {
+            bar.origin == crate::market::HistorySource::ShanghaiGold
+                && input.live.is_none()
+                && input.candles.last().is_some_and(|end| end.time == bar.time)
+        });
+        self.published = published.map(|bar| bar.time);
+        self.close_y = live.or(published).map(|c| ym(c.close));
+        let hovered = input.hover_x.filter(|x| *x >= plot_x && *x <= plot_x + plot_w);
         self.moving |= approaching(&mut self.scrub, flag(hovered.is_some()), 0.12, dt, 0.01, snap);
         if let Some(pos) = hovered {
             self.hover_x = Some(pos);
-            let time = left + (pos - LEFT) / plot_w * span;
+            let time = dates.time(x0 + (pos - plot_x) / plot_w * projected_span);
             let i = visible.partition_point(|c| c.time <= time);
-            self.last_hover =
-                live.filter(|c| time >= c.time && time < c.time + self.width).or_else(|| {
+            self.last_hover = if spacing > 0. {
+                dates.hover(time)
+            } else {
+                raw_live.filter(|c| time >= c.time && time < c.time + self.width).or_else(|| {
                     i.checked_sub(1)
                         .and_then(|i| visible.get(i))
                         .copied()
                         .filter(|c| time < c.time + self.width)
-                });
+                })
+            };
         } else if self.scrub == 0.0 {
             self.hover_x = None;
             self.last_hover = None;
@@ -523,9 +525,8 @@ impl State {
         self.frame = Some(Frame {
             left,
             right: self.end,
-            min: range.0,
-            max: range.1,
-            plot_x: LEFT,
+            axis,
+            plot_x,
             plot_y: TOP,
             plot_w,
             plot_h,
@@ -537,23 +538,19 @@ impl State {
             scrub: self.scrub,
             line_mode: self.line_mode,
             hover: self.last_hover,
+            spacing,
             settled: self.marks * smoothstep(self.reveal),
-        });
-        self.line_presence = self.line_mode.max(if self.line_mode >= 0.99 {
-            1.0 - self.reveal
-        } else {
-            (1.0 - self.reveal).powi(3)
         });
         self.candles.clear();
         let collapse = smoothstep(self.reveal) * (1.0 - self.line_mode);
-        let candle_alpha = self.reveal * (1.0 - self.line_presence);
+        let candle_alpha = self.reveal * (1.0 - self.line_mode);
         self.candles_visited += add_candles(
             &mut self.candles,
             visible,
             live,
             self.width,
-            left,
-            self.end,
+            projected_span,
+            plot_x,
             plot_w,
             collapse,
             candle_alpha,
@@ -565,7 +562,7 @@ impl State {
             &ym,
         );
         if let Scene::Reform { from, elapsed, .. } = &self.scene {
-            let at = |px: f64| reform::progress(elapsed - reform::delay(px, LEFT, plot_w));
+            let at = |px: f64| reform::progress(elapsed - reform::delay(px, plot_x, plot_w));
             reform::bars(&from.candles, &self.candles, &mut self.reformed_candles, at);
             std::mem::swap(&mut self.candles, &mut self.reformed_candles);
             // The price line stays on the forming bar it marks.
@@ -573,63 +570,37 @@ impl State {
                 self.close_y = Some(forming.close);
             }
         }
-        self.close_points.clear();
-        self.close_points.extend(visible.iter().map(|c| (c.time + self.width / 2.0, c.close)));
-        if let Some(live) = live {
-            self.close_points.push((input.now, live.close));
-        }
         self.points.clear();
-        if !input.line.is_empty() && (self.density > 0.01 || self.line_mode > 0.05) {
-            let first = input.line.partition_point(|p| p.time <= left).saturating_sub(1);
-            let last =
-                (input.line.partition_point(|p| p.time <= self.end) + 1).min(input.line.len());
-            let mut i = 0;
-            for p in &input.line[first.min(last)..last] {
-                while i + 1 < self.close_points.len() && self.close_points[i + 1].0 < p.time {
-                    i += 1;
-                }
-                let base = if let Some(a) = self.close_points.get(i) {
-                    if let Some(b) = self.close_points.get(i + 1) {
-                        let t = ((p.time - a.0) / (b.0 - a.0).max(1e-9)).clamp(0.0, 1.0);
-                        a.1 + (b.1 - a.1) * t
-                    } else {
-                        a.1
-                    }
-                } else {
-                    p.value
-                };
-                self.points.push((
-                    x(p.time),
-                    ym(base + (p.value - base) * self.density).clamp(TOP, TOP + plot_h),
-                ));
+        self.breaks.clear();
+        // One immutable close per finished interval. The live observation
+        // always owns a separate point, even in the middle of a mode change.
+        let mut previous = None;
+        for candle in visible.iter().copied().chain(live) {
+            if !dates.equal() && previous.is_some_and(|prev| candle.time - prev > self.width * 1.01)
+            {
+                self.breaks.push(self.points.len());
             }
-        } else {
-            self.points.extend(
-                self.close_points.iter().map(|p| (x(p.0), ym(p.1).clamp(TOP, TOP + plot_h))),
-            );
+            previous = Some(candle.time);
+            let time = if live.is_some_and(|c| c.time == candle.time) && self.width < 86400. {
+                input.now.clamp(candle.time, candle.time + self.width)
+            } else {
+                candle.time + self.width / 2.
+            };
+            self.points.push((x(time), ym(candle.close).clamp(TOP, TOP + plot_h)));
+            if self.line_mode > 0. && reform.is_none() {
+                self.ranges.push(Range { high: ym(candle.high), low: ym(candle.low) });
+            }
         }
-        let tip_value = line_close.map(|v| v + (tick.unwrap_or(v) - v) * self.density);
-        let tip_x = x(input.now);
-        self.tip = None;
-        self.off_plot = tip_value.is_some() && tip_x > LEFT + plot_w + 1.0 && view.end.is_some();
-        if tip_x <= LEFT + plot_w + 1.0
-            && let (Some(value), Some(last)) = (tip_value, self.points.last_mut())
+        self.tip = live
+            .or(published)
+            .and(self.points.last().copied())
+            .filter(|(x, _)| (plot_x..=plot_x + plot_w + 1.).contains(x));
+        spline(&self.points, &self.breaks, &mut self.slopes, &mut self.controls);
+        if let Scene::Reform { from, elapsed, .. } = &self.scene
+            && self.breaks.is_empty()
+            && from.breaks.is_empty()
         {
-            last.1 = ym(value).clamp(TOP, TOP + plot_h);
-            let tip_x = tip_x + (LEFT + plot_w - tip_x) * (1.0 - self.reveal);
-            let append = (tip_x > last.0).then_some((tip_x, last.1));
-            if let Some(point) = append {
-                self.points.push(point);
-            }
-            self.tip = self.points.last().copied();
-        }
-        self.reveal_line(plot_w, plot_h, now_ms);
-        if self.tip.is_some() {
-            self.tip = self.points.last().copied();
-        }
-        spline(&self.points, &mut self.slopes, &mut self.controls);
-        if let Scene::Reform { from, elapsed, .. } = &self.scene {
-            let at = |px: f64| reform::progress(elapsed - reform::delay(px, LEFT, plot_w));
+            let at = |px: f64| reform::progress(elapsed - reform::delay(px, plot_x, plot_w));
             reform::line(
                 (from.points.as_slice(), from.controls.as_slice()),
                 (self.points.as_slice(), self.controls.as_slice()),
@@ -640,11 +611,27 @@ impl State {
             if self.tip.is_some() {
                 self.tip = self.points.last().copied();
             }
-            spline(&self.points, &mut self.slopes, &mut self.controls);
+            spline(&self.points, &self.breaks, &mut self.slopes, &mut self.controls);
         }
-        self.dot(now_ms);
-        self.badge_value = tip_value;
-        if let Some(v) = tip_value {
+        let realtime = !snap
+            && input.dates.is_none()
+            && raw_live.is_some()
+            && self.line_mode > 0.8
+            && !retimed;
+        if !realtime {
+            self.pulse_at = None;
+        } else if raw_live.map(|v| v.close) != self.badge_value
+            && self.badge_value.is_some()
+            && self.pulse_at.is_none_or(|last| now_ms - last >= 1500.)
+        {
+            self.pulse_at = Some(now_ms);
+            self.pulse_age = 0.;
+        } else if let Some(start) = self.pulse_at {
+            self.pulse_age = (self.pulse_age + dt).max(now_ms - start);
+        }
+        self.dot(realtime);
+        self.badge_value = raw_live.or(published).map(|c| c.close);
+        if let Some(v) = self.badge_value {
             // A re-forming badge rides its dot.
             let target = match (reform, self.tip) {
                 (Some(_), Some(tip)) => tip.1,
@@ -655,26 +642,21 @@ impl State {
             }
             self.moving |= approaching(&mut self.badge_y, target, 0.35, dt, 0.5, snap);
         }
-        if self.points.len() >= 5 {
-            let start = self.points.len().saturating_sub(20);
-            let recent = &self.points[start..];
-            let lo = recent.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-            let hi = recent.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
-            let delta = recent[recent.len() - 5].1 - recent[recent.len() - 1].1;
-            let target = if delta > (hi - lo) * 0.12 {
-                1.0
-            } else if delta < -(hi - lo) * 0.12 {
-                0.0
-            } else {
-                self.momentum
-            };
-            self.moving |= approaching(&mut self.momentum, target, 0.12, dt, 0.01, snap);
-        }
-        self.update_grid(range, plot_h, dt, snap);
+        self.update_grid(axis, plot_h, input.step, dt, snap);
         // The new interval's time labels take over from the picture's as the
         // axis lands.
         let gate = reform.map_or(1.0, |_| ramp(settled, 0.35, 1.0));
-        self.update_times(left, span, target_span, plot_w, input.day_anchor, dt, snap, gate);
+        self.update_times(
+            left,
+            dates,
+            target_span,
+            plot_x,
+            plot_w,
+            input.day_anchor,
+            dt,
+            snap,
+            gate,
+        );
         self.ghosts.clear();
         if let Scene::Reform { from, .. } = &self.scene {
             let fade = 1.0 - ramp(settled, 0.0, 0.5);
@@ -690,24 +672,19 @@ impl State {
     /// Returns whether the interval changed.
     fn follow(&mut self, input: &Input<'_>, has_data: bool, dt: f64, snap: bool) -> bool {
         let interval = self.width != 0.0 && self.width != input.candle_width;
-        let feed = self.series.is_some_and(|series| series != input.series);
         // Something worth carrying over is on screen.
         let shown = self.frame.is_some() && self.reveal > 0.05;
         // Time passes for a running scene first; one that starts now shows its
         // first frame as it was left.
         let scene = match std::mem::replace(&mut self.scene, Scene::Live) {
             Scene::Hold { from, held } => Scene::Hold { from, held: held + dt },
-            Scene::Reform { from, elapsed, range, dim } => {
-                Scene::Reform { from, elapsed: elapsed + dt, range, dim }
+            Scene::Reform { from, elapsed, dim } => {
+                Scene::Reform { from, elapsed: elapsed + dt, dim }
             }
             scene => scene,
         };
-        let scene = if feed {
-            match scene {
-                Scene::Hold { from, .. } | Scene::Fade(from) => Scene::Fade(from),
-                _ if shown => Scene::Fade(self.capture()),
-                _ => Scene::Live,
-            }
+        let scene = if snap {
+            Scene::Live
         } else if interval {
             match scene {
                 // Still waiting: keep the dim where it is, and wait afresh.
@@ -721,7 +698,7 @@ impl State {
         };
         self.scene = match scene {
             Scene::Hold { from, .. } if has_data => {
-                Scene::Reform { range: Some(from.range), from, elapsed: 0.0, dim: self.dim }
+                Scene::Reform { from, elapsed: 0.0, dim: self.dim }
             }
             Scene::Hold { from, held } if !input.loading || held >= reform::PATIENCE => {
                 Scene::Fade(from)
@@ -729,23 +706,16 @@ impl State {
             Scene::Reform { .. } if !has_data => Scene::Fade(self.capture()),
             Scene::Reform { elapsed, .. } if snap || elapsed >= reform::DURATION => Scene::Live,
             // Data again before the picture has sunk: it re-forms into the data.
-            Scene::Fade(from) if has_data && self.reveal > 0.05 && !snap => {
-                let same = from.series == input.series;
-                let from = self.capture();
-                Scene::Reform {
-                    range: same.then_some(from.range),
-                    from,
-                    elapsed: 0.0,
-                    dim: self.dim,
-                }
+            Scene::Fade(_) if has_data && self.reveal > 0.05 && !snap => {
+                Scene::Reform { from: self.capture(), elapsed: 0., dim: self.dim }
             }
             Scene::Fade(_) if has_data || self.reveal < 0.005 => Scene::Live,
-            Scene::Live if !has_data && self.frame.is_some() && self.reveal > 0.005 => {
+            Scene::Live if !snap && !has_data && self.frame.is_some() && self.reveal > 0.005 => {
                 Scene::Fade(self.capture())
             }
             scene => scene,
         };
-        if interval || feed {
+        if interval {
             // Another interval's forming candle is another candle.
             self.live = None;
         }
@@ -773,32 +743,32 @@ impl State {
             close_y: self.close_y,
             badge: self.badge_value,
             times,
-            range: self.frame.map_or((0.0, 1.0), |frame| (frame.min, frame.max)),
-            series: self.series.unwrap_or_default(),
+            axis: self.frame.map_or_else(|| PriceAxis::fitted((0., 1.), 0.), |frame| frame.axis),
+            breaks: std::mem::take(&mut self.breaks),
         }
     }
 
     /// Draw a picture in place of the data: held while the interval it waits
-    /// for loads, or sinking into the loading wave as the reveal runs out.
+    /// for loads, or fading out as patience runs out.
     #[allow(clippy::too_many_arguments)]
     fn show_picture(
         &mut self,
         input: &Input<'_>,
         left: f64,
         target_span: f64,
+        plot_x: f64,
         plot_w: f64,
         plot_h: f64,
         dt: f64,
         snap: bool,
-        now_ms: f64,
     ) {
         let (from, held) = match &self.scene {
             Scene::Hold { from, held } => (from, Some(*held)),
             Scene::Fade(from) => (from, None),
             _ => return,
         };
-        let range = from.range;
-        self.range = Some(range);
+        let axis = from.axis;
+        self.range = Some(axis.domain());
         if let Some(held) = held {
             self.dim = reform::dim(held);
             // Waiting on the history, and on the patience running out.
@@ -813,9 +783,8 @@ impl State {
         self.frame = Some(Frame {
             left,
             right: self.end,
-            min: range.0,
-            max: range.1,
-            plot_x: LEFT,
+            axis,
+            plot_x,
             plot_y: TOP,
             plot_w,
             plot_h,
@@ -827,19 +796,13 @@ impl State {
             scrub: self.scrub,
             line_mode: self.line_mode,
             hover: None,
+            spacing: 0.,
             settled: 0.0,
         });
-        self.line_presence = self.line_mode.max(if self.line_mode >= 0.99 {
-            1.0 - self.reveal
-        } else {
-            (1.0 - self.reveal).powi(3)
-        });
-        // Held, the picture stays as drawn. Sinking, its bars fold onto their
-        // closes and its line settles into the wave, as a revealed chart's do
-        // in reverse.
+        // While waiting, preserve the previous interval's price geometry.
         let sinking = held.is_none();
         let collapse = if sinking { smoothstep(self.reveal) * (1.0 - self.line_mode) } else { 1.0 };
-        let fade = if sinking { self.reveal * (1.0 - self.line_presence) } else { 1.0 };
+        let fade = if sinking { self.reveal * (1.0 - self.line_mode) } else { 1.0 };
         self.candles.clear();
         self.candles.extend(from.candles.iter().map(|c| {
             let fold = |v: f64| c.close + (v - c.close) * collapse;
@@ -856,7 +819,7 @@ impl State {
         self.tip = from.tip;
         self.close_y = from.close_y;
         self.badge_value = from.badge;
-        self.off_plot = false;
+        self.breaks.clone_from(&from.breaks);
         let label = if sinking { ramp(self.reveal, 0.25, 0.6) } else { 1.0 };
         self.ghosts.clear();
         self.ghosts.extend(
@@ -866,81 +829,59 @@ impl State {
         );
         self.times.clear();
         self.times_span = target_span;
-        if sinking {
-            self.reveal_line(plot_w, plot_h, now_ms);
-            if self.tip.is_some() {
-                self.tip = self.points.last().copied();
-            }
-            spline(&self.points, &mut self.slopes, &mut self.controls);
-        } else if let Scene::Hold { from, .. } = &self.scene {
-            self.controls.clear();
-            self.controls.extend_from_slice(&from.controls);
-        }
-        self.dot(now_ms);
+        self.controls.clone_from(&from.controls);
+        self.dot(false);
         if let Some(tip) = self.tip {
             self.moving |= approaching(&mut self.badge_y, tip.1, 0.35, dt, 0.5, snap);
         }
-        self.update_grid(range, plot_h, dt, snap);
-    }
-
-    /// While the chart is not fully revealed, the line reaches across the plot
-    /// and settles into the loading wave, from the edges in.
-    fn reveal_line(&mut self, plot_w: f64, plot_h: f64, now_ms: f64) {
-        if self.reveal >= 1.0 {
-            return;
-        }
-        if let Some(first) = self.points.first().copied() {
-            let step = plot_w / 32.0;
-            if first.0 > LEFT + plot_w * 0.05 {
-                let mut next = first.0 - step;
-                while next >= LEFT - step {
-                    self.points.insert(0, (next, first.1));
-                    next -= step;
-                }
-            }
-        }
-        for p in &mut self.points {
-            let u = ((p.0 - LEFT) / plot_w).clamp(0.0, 1.0);
-            let local = ((self.reveal - (u - 0.5).abs() * 2.0 * 0.4) / 0.6).clamp(0.0, 1.0);
-            let wy = wave(u, now_ms, plot_h);
-            p.1 = wy + (p.1 - wy) * local;
-        }
+        self.update_grid(axis, plot_h, input.step, dt, snap);
     }
 
     /// The live dot at the line's tip, and its ring.
-    fn dot(&mut self, now_ms: f64) {
-        if self.tip.is_some() && self.line_presence > 0.5 {
+    fn dot(&mut self, animated: bool) {
+        if self.tip.is_some() && self.line_mode > 0.5 {
             self.dot_alpha =
-                (self.line_presence - 0.5) * 2.0 * ((self.reveal - 0.3) / 0.7).clamp(0.0, 1.0);
-            if self.line_presence > 0.8 && self.reveal > 0.6 && self.scrub < 0.3 {
-                self.ring = pulse(now_ms, self.scrub);
+                (self.line_mode - 0.5) * 2.0 * ((self.reveal - 0.3) / 0.7).clamp(0.0, 1.0);
+            if animated && self.pulse_at.is_some() && self.reveal > 0.6 && self.scrub < 0.3 {
+                self.ring = pulse(self.pulse_age, self.scrub);
+                self.moving |= self.ring.is_some();
             }
         }
     }
 
     /// Price gridlines for `range`, fading in and out as they come and go.
-    fn update_grid(&mut self, range: (f64, f64), plot_h: f64, dt: f64, snap: bool) {
-        let val_range = (range.1 - range.0).max(1e-3);
-        let y = |v: f64| TOP + (1.0 - (v - range.0) / val_range) * plot_h;
-        let coarse = grid_interval(val_range, plot_h, self.coarse);
-        self.coarse = Some(coarse);
-        let fine = coarse / 2.0;
-        let fine_alpha = ((fine * plot_h / val_range - 40.0) / 20.0).clamp(0.0, 1.0);
+    fn update_grid(&mut self, axis: PriceAxis, plot_h: f64, step: f64, dt: f64, snap: bool) {
+        let range = axis.limits();
+        let val_range = (range.1 - range.0).max(f64::MIN_POSITIVE);
+        let y = |v: f64| TOP + (1.0 - axis.fraction(v)) * plot_h;
         for tick in &mut self.grid_fades {
             tick.target = 0.0;
         }
-        let mut value = (range.0 / fine).ceil() * fine;
-        while value <= range.1 {
+        let mut offer = |value, alpha| {
             let py = y(value);
             let edge = ((py - TOP).min(TOP + plot_h - py) / 32.0).clamp(0.0, 1.0);
-            let major = (value / coarse - (value / coarse).round()).abs() < 0.01;
-            set_fade(
-                &mut self.grid_fades,
-                key9(value),
-                edge * if major { 1.0 } else { fine_alpha },
-                0.18,
-            );
-            value += fine;
+            set_fade(&mut self.grid_fades, value, edge * alpha, 0.18);
+        };
+        if axis.decade_grid(plot_h, |tick| offer(tick, 1.)) {
+            self.coarse = None;
+        } else {
+            let ideal = grid_interval(val_range, plot_h, self.coarse);
+            let quantum = (ideal / step).round().max(1.);
+            let coarse = if quantum.is_finite() { quantum * step } else { ideal };
+            self.coarse = Some(coarse);
+            let fine = if quantum % 2. == 0. { coarse / 2. } else { coarse };
+            let fine_alpha = ((fine * plot_h / val_range - 40.0) / 20.0).clamp(0.0, 1.0);
+            // Recompute each tick from an integer index. Repeated addition
+            // can stall at one ulp and rounding keys merges narrow price grids.
+            let start = (range.0 / fine).ceil();
+            for i in 0..512 {
+                let value = (start + f64::from(i)) * fine;
+                if !value.is_finite() || value > range.1 {
+                    break;
+                }
+                let major = (value / coarse - (value / coarse).round()).abs() < 0.01;
+                offer(value, if major { 1. } else { fine_alpha });
+            }
         }
         self.grid.clear();
         for tick in &mut self.grid_fades {
@@ -971,31 +912,42 @@ impl State {
     fn update_times(
         &mut self,
         left: f64,
-        span: f64,
+        dates: Dates<'_>,
         target_span: f64,
+        plot_x: f64,
         plot_w: f64,
         day_anchor: f64,
         dt: f64,
         snap: bool,
         gate: f64,
     ) {
-        let x = |t: f64| LEFT + (t - left) / span * plot_w;
-        let step = time_interval(target_span, plot_w);
+        let x0 = dates.project(left);
+        let span = (dates.project(self.end) - x0).max(f64::EPSILON);
+        let x = |t: f64| plot_x + (dates.project(t) - x0) / span * plot_w;
+        let step =
+            time_interval(target_span, plot_w).max(if self.width >= 86400. { 86400. } else { 0. });
         for tick in &mut self.time_fades {
             tick.target = 0.0;
         }
-        // Epoch anchor for sub-day intervals; a local-midnight anchor is supplied for day ticks by the caller's time zone.
+        // Daily bars are anchored in the source zone, intraday in the local zone.
         let anchor = if step >= 86400.0 { day_anchor } else { 0.0 };
         let first = (left - step - anchor) / step;
         let mut t = if step >= 86400.0 { first.floor() } else { first.ceil() } * step + anchor;
-        for _ in 0..30 {
-            if t > self.end + step {
-                break;
-            }
+        let mut add = |t| {
             let px = x(t);
-            let alpha = ((px - LEFT).min(LEFT + plot_w - px) / 50.0).clamp(0.0, 1.0);
-            set_fade(&mut self.time_fades, (t * 100.0).round() / 100.0, alpha, 0.0);
-            t += step;
+            let alpha = ((px - plot_x).min(plot_x + plot_w - px) / 50.).clamp(0., 1.);
+            set_fade(&mut self.time_fades, (t * 100.).round() / 100., alpha, 0.);
+        };
+        if self.spacing.value() > 0.54 {
+            dates.ticks(left, self.end, plot_w, add);
+        } else {
+            for _ in 0..256 {
+                if t > self.end + step {
+                    break;
+                }
+                add(t);
+                t += step;
+            }
         }
         self.times.clear();
         for tick in &mut self.time_fades {
@@ -1018,8 +970,8 @@ fn add_candles(
     candles: &[Candle],
     live: Option<Candle>,
     width: f64,
-    left: f64,
-    right: f64,
+    span: f64,
+    plot_x: f64,
     plot_w: f64,
     collapse: f64,
     alpha: f64,
@@ -1030,13 +982,13 @@ fn add_candles(
     x: &impl Fn(f64) -> f64,
     y: &impl Fn(f64) -> f64,
 ) -> usize {
-    let body = (width * plot_w / (right - left) * 0.7).max(1.0);
+    let body = (width * plot_w / span * 0.7).max(1.0);
     let wick = (body * 0.15).clamp(0.8, 2.0);
     let mut visited = 0;
     for (c, is_live) in candles.iter().copied().map(|c| (c, false)).chain(live.map(|c| (c, true))) {
         visited += 1;
         let px = x(c.time + width / 2.0);
-        if px + body / 2.0 < LEFT || px - body / 2.0 > LEFT + plot_w {
+        if px + body / 2.0 < plot_x || px - body / 2.0 > plot_x + plot_w {
             continue;
         }
         let draw = |v| y(c.close + (v - c.close) * collapse);
@@ -1063,14 +1015,22 @@ mod tests {
     use super::*;
 
     fn candle(time: f64, price: f64) -> Candle {
-        Candle { time, open: price, high: price + 2.0, low: price - 2.0, close: price + 1.0 }
+        Candle {
+            time,
+            open: price,
+            high: price + 2.0,
+            low: price - 2.0,
+            close: price + 1.0,
+            turnover: Default::default(),
+            origin: Default::default(),
+        }
     }
     fn input(candles: &[Candle]) -> Input<'_> {
         Input {
             candles,
+            dates: None,
             live: None,
-            line: &[],
-            price: None,
+            step: 0.01,
             series: 0,
             candle_width: 60.0,
             now: 3600.0,
@@ -1080,10 +1040,37 @@ mod tests {
             axis_width: 64.0,
             loading: false,
             line_mode: false,
+            logarithmic: false,
+            relative: false,
+            volume: false,
             hover_x: None,
             reduce_motion: false,
         }
     }
+    #[test]
+    fn final_publication_has_a_still_tip_without_an_artificial_live_candle() {
+        let day = 86400.;
+        let last =
+            Candle { origin: crate::market::HistorySource::ShanghaiGold, ..candle(day * 3., 110.) };
+        let bars = [candle(day, 100.), candle(2. * day, 90.), last];
+        let mut state = State::default();
+        let mut view = Viewport::new(day * 4., day, 3.).view;
+        let mut data = input(&bars);
+        data.now = day * 4.;
+        data.line_mode = true;
+        data.dates = Some((&bars, true));
+        data.candle_width = day;
+        settle(&mut state, data, &mut view);
+        assert_eq!(state.points.len(), 3);
+        assert_eq!(state.badge_value, Some(111.));
+        assert_eq!(state.tip, state.points.last().copied());
+        assert_eq!(state.published, Some(last.time));
+        assert!(state.ring.is_none() && state.live.is_none() && state.dot_alpha > 0.9);
+        view.end = Some(3. * day);
+        settle(&mut state, data, &mut view);
+        assert!(state.published.is_none() && state.tip.is_none());
+    }
+
     #[test]
     fn live_ring_expands_and_fades_over_nine_hundred_milliseconds() {
         assert_eq!(pulse(0.0, 0.0), Some((9.0, 0.35)));
@@ -1091,6 +1078,7 @@ mod tests {
         assert_eq!(radius, 15.0);
         assert!((alpha - 0.175).abs() < 1e-12);
         assert!(pulse(900.0, 0.0).is_none());
+        assert!(pulse(1500.0, 0.).is_none());
     }
 
     #[test]
@@ -1106,7 +1094,7 @@ mod tests {
             b.advance(dt, input(&candles), &mut vb);
             assert_eq!(va, vb);
             assert_eq!(a.frame.unwrap().left, b.frame.unwrap().left);
-            assert_eq!(a.frame.unwrap().min, b.frame.unwrap().min);
+            assert_eq!(a.frame.unwrap().axis, b.frame.unwrap().axis);
             assert_eq!(a.candles.len(), b.candles.len());
             assert_eq!(a.reveal, b.reveal);
         }
@@ -1119,6 +1107,88 @@ mod tests {
         assert_eq!(a.candles.len(), 30);
         assert!(a.candles.iter().all(|c| c.x >= 14.0 && c.x <= 586.0));
     }
+    #[test]
+    fn incoming_ticks_do_not_rewrite_closed_prices_or_bridge_missing_intervals() {
+        let bars = [candle(3300., 120.), candle(3360., 110.), candle(3540., 105.)];
+        let mut data = input(&bars);
+        data.now = 3628.;
+        data.live = Some(candle(3600., 107.));
+        data.line_mode = true;
+        let mut state = State::default();
+        let mut view = Viewport::new(3628., 60., 15.).view;
+        settle(&mut state, data, &mut view);
+        data.live = Some(candle(3600., 102.));
+        for _ in 0..48 {
+            state.advance(16.67, data, &mut view);
+            assert_eq!(state.badge_value, Some(103.));
+            assert_eq!(state.breaks, [2]);
+            assert_eq!(state.points.len(), 4);
+            let map = super::super::super::geometry::mapping(&state.frame.unwrap());
+            for (i, bar) in bars.iter().enumerate() {
+                assert!((map.price(state.points[i].1) - bar.close).abs() < 1e-8);
+                assert!((map.price(state.ranges[i].high) - bar.high).abs() < 1e-8);
+                assert!((map.price(state.ranges[i].low) - bar.low).abs() < 1e-8);
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_and_narrow_quotes_share_the_pointer_axis_and_never_repeat_labels() {
+        for (base, step) in
+            [(6.7e-28, 1e-33), (1.71e-10, 1e-15), (64000., 1e-6), (1.5e-5, 1e-8), (343., 1.)]
+        {
+            let mut bars = history(60., 30, |_| base);
+            for (i, bar) in bars.iter_mut().enumerate() {
+                bar.open = base + step * i as f64;
+                bar.close = bar.open + step;
+                bar.high = bar.close;
+                bar.low = bar.open;
+            }
+            let mut data = input(&bars);
+            data.step = step;
+            let mut state = State::default();
+            let mut view = Viewport::new(data.now, 60., 30.).view;
+            settle(&mut state, data, &mut view);
+            let frame = state.frame.unwrap();
+            let map = super::super::super::geometry::mapping(&frame);
+            assert!(state.grid.len() >= 2, "no scale at {base}");
+            assert!(state.grid.windows(2).all(|pair| pair[0].value - pair[1].value >= step * 0.99));
+            for mark in &state.candles {
+                let i = ((map.time(mark.x) - bars[0].time) / 60.).floor() as usize;
+                assert!((map.price(mark.close) - bars[i].close).abs() < step * 0.01);
+            }
+            assert!(
+                state.points.first().unwrap().1 - state.points.last().unwrap().1
+                    > frame.plot_h * 0.70
+            );
+        }
+    }
+
+    #[test]
+    fn a_flat_micro_price_and_a_single_observation_have_no_artificial_neighbors() {
+        let only = [Candle {
+            time: 3540.,
+            open: 1e-12,
+            close: 1e-12,
+            low: 1e-12,
+            high: 1e-12,
+            turnover: Default::default(),
+            origin: Default::default(),
+        }];
+        let mut data = input(&only);
+        data.step = 1e-14;
+        data.line_mode = true;
+        let mut state = State::default();
+        let mut view = Viewport::new(data.now, 60., 30.).view;
+        settle(&mut state, data, &mut view);
+        assert_eq!(state.points.len(), 1);
+        assert!(state.controls.is_empty());
+        let frame = state.frame.unwrap();
+        let (lo, hi) = frame.axis.limits();
+        assert!((hi - lo) < 1e-14);
+        assert!((state.points[0].1 - (frame.plot_y + frame.plot_h / 2.)).abs() < 1e-6);
+    }
+
     #[test]
     fn pinned_history_does_not_replace_its_last_point_with_the_live_tip() {
         let candles: Vec<_> =
@@ -1179,6 +1249,8 @@ mod tests {
                     high: price + 2.0,
                     low: price - 2.0,
                     close: price + 1.0,
+                    turnover: Default::default(),
+                    origin: Default::default(),
                 }
             })
             .collect();
@@ -1230,8 +1302,6 @@ mod tests {
         let mut data = input(&candles);
         data.now = 3660.0;
         data.live = Some(candle(3600.0, 160.0));
-        data.price = Some(161.0);
-        data.line = &[];
         for _ in 0..300 {
             state.advance(16.67, data, &mut view);
         }
@@ -1288,7 +1358,7 @@ mod tests {
     }
 
     fn range(state: &State) -> (f64, f64) {
-        state.frame.map(|frame| (frame.min, frame.max)).expect("a frame")
+        state.frame.map(|frame| frame.axis.limits()).expect("a frame")
     }
 
     #[test]
@@ -1372,7 +1442,7 @@ mod tests {
         data.loading = true;
         for _ in 0..30 {
             state.advance(16.67, data, &mut viewport.view);
-            // Held as drawn: no placeholder range, no loading wave, no reveal.
+            // Held as drawn: no placeholder range or marks.
             assert_eq!(shapes(&state.candles), before);
             assert_eq!(range(&state), old_range);
             assert_eq!((state.reveal, state.loading), (1.0, 0.0));
@@ -1393,7 +1463,7 @@ mod tests {
     }
 
     #[test]
-    fn a_history_that_takes_too_long_lets_the_picture_sink_into_the_loading_wave() {
+    fn a_stalled_history_fades_to_a_static_wait_without_scheduling_more_frames() {
         let minutes = history(60.0, 120, |i| 100.0 + f64::from(i % 7));
         let mut state = State::default();
         let mut viewport = Viewport::new(3600.0, 60.0, 60.0);
@@ -1414,11 +1484,13 @@ mod tests {
             state.advance(16.67, data, &mut viewport.view);
             match state.frame {
                 // On its way down, the picture keeps the range it was drawn in.
-                Some(frame) => assert_eq!((frame.min, frame.max), old_range),
+                Some(frame) => assert_eq!(frame.axis.limits(), old_range),
                 None => sunk = true,
             }
         }
-        assert!(sunk && state.loading == 1.0, "the loading wave takes over");
+        assert!(sunk && state.loading == 1.0);
+        assert!(!state.moving);
+        assert!(state.points.is_empty());
     }
 
     #[test]
@@ -1481,19 +1553,20 @@ mod tests {
     }
 
     #[test]
-    fn another_feed_sinks_the_picture_instead_of_re_forming_it() {
+    fn another_feed_immediately_invalidates_the_previous_picture() {
         let minutes = history(60.0, 120, |i| 100.0 + f64::from(i % 7));
         let mut state = State::default();
         let mut viewport = Viewport::new(3600.0, 60.0, 60.0);
         let mut data = input(&minutes);
         settle(&mut state, data, &mut viewport.view);
-        let old_range = range(&state);
+        assert!(state.frame.is_some());
         data.series = 1;
         data.candles = &[];
         data.loading = true;
         state.advance(16.67, data, &mut viewport.view);
-        assert!(matches!(state.scene, Scene::Fade(_)));
-        assert!(state.reveal < 1.0);
-        assert_eq!(range(&state), old_range);
+        assert!(matches!(state.scene, Scene::Live));
+        assert!(state.frame.is_none());
+        assert!(state.points.is_empty() && state.grid.is_empty());
+        assert_eq!(state.reveal, 0.);
     }
 }

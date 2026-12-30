@@ -13,7 +13,7 @@ use serde::{
 };
 
 use super::{
-    Candle, Error, ProviderId, Stats, Trade,
+    Candle, Error, ProviderId, Stats, Trade, Turnover,
     crypto::{self, Exchange, Interval, Pair, Tick},
 };
 use crate::{i18n, model::Instrument, net};
@@ -101,10 +101,15 @@ impl Exchange for Binance {
             let path =
                 format!("/api/v3/ticker/24hr?symbols={encoded}&type=MINI&symbolStatus=TRADING");
             let Ok(rows) = get::<Vec<RestTicker>>(&path).await else { break };
-            ticks.extend(rows.into_iter().map(|row| Tick {
-                symbol: Cow::Owned(row.symbol),
-                last: crypto::num(&row.last_price),
-                open: crypto::num(&row.open_price),
+            ticks.extend(rows.into_iter().map(|row| {
+                Tick::spot(
+                    Cow::Owned(row.symbol),
+                    &row.last_price,
+                    &row.open_price,
+                    &row.low_price,
+                    &row.high_price,
+                    row.close_time,
+                )
             }));
         }
         ticks
@@ -126,11 +131,7 @@ impl Exchange for Binance {
 
     fn quote(text: &str) -> Option<Tick<'_>> {
         let Envelope { data } = serde_json::from_str::<Envelope<MiniTicker>>(text).ok()?;
-        Some(Tick {
-            symbol: data.symbol,
-            last: crypto::num(&data.last),
-            open: crypto::num(&data.open),
-        })
+        Some(Tick::spot(data.symbol, &data.last, &data.open, &data.low, &data.high, data.time))
     }
 
     fn live(instrument: &Instrument) -> live::Live {
@@ -190,12 +191,18 @@ struct Envelope<T> {
 /// The `<symbol>@miniTicker` stream.
 #[derive(Deserialize)]
 struct MiniTicker<'a> {
+    #[serde(rename = "E")]
+    time: Option<u64>,
     #[serde(rename = "s", borrow)]
     symbol: Cow<'a, str>,
     #[serde(rename = "c", borrow)]
     last: Cow<'a, str>,
     #[serde(rename = "o", borrow)]
     open: Cow<'a, str>,
+    #[serde(rename = "l", default, borrow)]
+    low: Cow<'a, str>,
+    #[serde(rename = "h", default, borrow)]
+    high: Cow<'a, str>,
 }
 
 /// `[openTime, "open", "high", "low", "close", …]`
@@ -220,8 +227,27 @@ impl<'de> Deserialize<'de> for Kline {
                     text.parse().map_err(de::Error::custom)
                 };
                 let (open, high, low, close) = (price()?, price()?, price()?, price()?);
+                // Base and quote totals, followed by both sides of the
+                // taker-buy measurement. Neither is a count of trades.
+                let quantity = |seq: &mut A| -> Result<Option<f64>, A::Error> {
+                    Ok(seq.next_element::<Option<String>>()?.flatten().and_then(|s| s.parse().ok()))
+                };
+                let volume = quantity(&mut seq)?;
+                seq.next_element::<IgnoredAny>()?; // close time
+                let amount = quantity(&mut seq)?;
+                seq.next_element::<IgnoredAny>()?; // trade count
+                let buy = quantity(&mut seq)?.zip(quantity(&mut seq)?);
+                let turnover = Turnover::spot(volume, amount, buy);
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(Kline(Candle { time: open_ms as f64 / 1000.0, open, high, low, close }))
+                Ok(Kline(Candle {
+                    time: open_ms as f64 / 1000.0,
+                    open,
+                    high,
+                    low,
+                    close,
+                    turnover,
+                    origin: Default::default(),
+                }))
             }
         }
 
@@ -252,7 +278,7 @@ impl RawTrade {
             price: crypto::num(&self.price),
             qty: crypto::num(&self.qty),
             time: self.time as f64,
-            sell: self.buyer_maker,
+            direction: crate::market::TradeDirection::from_sell(self.buyer_maker),
             extended: false,
         }
     }
@@ -262,6 +288,7 @@ impl RawTrade {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RestTicker {
+    close_time: Option<u64>,
     symbol: String,
     last_price: String,
     open_price: String,
@@ -280,6 +307,7 @@ impl RestTicker {
             crypto::num(&self.low_price),
             crypto::num(&self.volume),
             crypto::num(&self.quote_volume),
+            crypto::ticker_time(self.close_time),
         )
     }
 }
@@ -287,6 +315,8 @@ impl RestTicker {
 /// The `<symbol>@ticker` stream.
 #[derive(Deserialize)]
 struct WsTicker {
+    #[serde(rename = "E")]
+    time: Option<u64>,
     c: String,
     o: String,
     h: String,
@@ -299,7 +329,7 @@ impl WsTicker {
     fn stats(&self) -> Stats {
         let [last, open, high, low, volume, turnover] =
             [&self.c, &self.o, &self.h, &self.l, &self.v, &self.q].map(|s| crypto::num(s));
-        crypto::stats(last, open, high, low, volume, turnover)
+        crypto::stats(last, open, high, low, volume, turnover, crypto::ticker_time(self.time))
     }
 }
 
@@ -308,11 +338,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn klines_keep_the_first_five_fields() {
+    fn klines_keep_both_currencies_and_native_taker_side() {
         let json =
             r#"[[1700000000000,"1.5","2","1","1.75","100",1700000059999,"150",3,"50","75","0"]]"#;
         let klines: Vec<Kline> = serde_json::from_str(json).unwrap();
         let c = klines[0].0;
+        assert_eq!(c.turnover, Turnover::spot(Some(100.), Some(150.), Some((50., 75.))));
+        assert_eq!(serde_json::to_value(c).unwrap().as_object().unwrap().len(), 5);
+        let short: Kline = serde_json::from_str(r#"[1,"4","4","4","4"]"#).unwrap();
+        assert_eq!(short.0.turnover, Turnover::Unknown);
         assert_eq!(
             (c.time, c.open, c.high, c.low, c.close),
             (1_700_000_000.0, 1.5, 2.0, 1.0, 1.75)
@@ -325,8 +359,27 @@ mod tests {
             Binance::quotes_path(&["BTCUSDT".into(), "币安人生USDT".into()]),
             "/stream?streams=btcusdt@miniTicker/%E5%B8%81%E5%AE%89%E4%BA%BA%E7%94%9Fusdt@miniTicker"
         );
-        let frame = r#"{"stream":"btcusdt@miniTicker","data":{"e":"24hrMiniTicker","s":"BTCUSDT","c":"84000.5","o":"83000"}}"#;
+        let frame = r#"{"stream":"btcusdt@miniTicker","data":{"e":"24hrMiniTicker","E":1790827843818,"s":"BTCUSDT","c":"84000.5","o":"83000"}}"#;
         let tick = Binance::quote(frame).unwrap();
+        assert!(tick.range.is_none());
+        let full = frame.replace(r#""o":"83000""#, r#""o":"83000","h":"84500","l":"80500""#);
+        let span = Binance::quote(&full).unwrap().range.unwrap();
+        assert_eq!((span.low, span.high), (80_500., 84_500.));
+        assert_eq!(tick.source_time, Some(1_790_827_843_818.));
         assert_eq!((&*tick.symbol, tick.last, tick.open), ("BTCUSDT", 84_000.5, 83_000.0));
+    }
+
+    #[test]
+    fn ticker_clocks_follow_the_snapshot_or_event() {
+        let rest: RestTicker = serde_json::from_str(r#"{"symbol":"ETHBTC","lastPrice":"1","openPrice":"2","highPrice":"2","lowPrice":"1","volume":"8","quoteVolume":"10","closeTime":1790827843017}"#).unwrap();
+        let streamed: WsTicker = serde_json::from_str(
+            r#"{"c":"1","o":"2","h":"2","l":"1","v":"8","q":"10","E":1790827843818}"#,
+        )
+        .unwrap();
+        assert_eq!(rest.stats().source_time, Some(1_790_827_843_017.));
+        assert_eq!(streamed.stats().source_time, Some(1_790_827_843_818.));
+        for time in [None, Some(0), Some(1_790_827_843), Some(u64::MAX)] {
+            assert_eq!(crypto::ticker_time(time), None);
+        }
     }
 }

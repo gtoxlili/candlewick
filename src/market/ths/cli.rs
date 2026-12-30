@@ -218,6 +218,9 @@ fn decode<T: DeserializeOwned>(
 }
 
 async fn execute<T: DeserializeOwned>(args: &[&str]) -> Result<Option<T>, Error> {
+    if crate::app::offscreen() {
+        return Err(missing());
+    }
     let mut command = command_in(&search_dirs()).ok_or_else(missing)?;
     let login = args.starts_with(&["auth", "login"]);
     command.args(args).args(["--format", "ndjson", "--no-input", "--no-color"]);

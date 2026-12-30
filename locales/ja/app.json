@@ -20,8 +20,7 @@
       "long": "ロング",
       "short": "ショート",
       "updated": "%{time} 更新",
-      "reading": "読み込み中…",
-      "readFailed": "%{exchange} を読み込めません"
+      "reading": "読み込み中…"
     },
     "quantity": {
       "tokens": "トークン",
@@ -44,7 +43,10 @@
     "update": "%{version} にアップデートして再起動",
     "settings": "設定…",
     "quit": "Candlewick を終了",
-    "search": "銘柄を検索…"
+    "search": "銘柄を検索…",
+    "wickStart": "クイックビューを開いて閉じると記録を開始します",
+    "wickView": "%{time} 以降 · %{seen}/%{total} 更新 · %{scale}",
+    "wickPeak": "最大変動 · %{name} 一時 %{pct}"
   },
   "alerts": {
     "invalidPrice": "0 より大きい価格を入力してください。",
@@ -54,21 +56,35 @@
     "notFound": "この価格アラートはすでに削除されています。",
     "loadFailed": "価格アラートを読み込めませんでした：%{error}",
     "saveFailed": "価格アラートを保存できませんでした：%{error}",
-    "roseTo": "%{instrument} が %{price} に上昇",
-    "fellTo": "%{instrument} が %{price} に下落",
-    "quoteTime": "最新価格：%{price} · 価格時刻：%{time}",
-    "receivedTime": "最新価格：%{price} · 受信時刻：%{time}"
+    "roseTo": "%{instrument} が %{price} 以上に",
+    "fellTo": "%{instrument} が %{price} 以下に",
+    "quoteTime": "到達時の価格 %{price} · 価格時刻 %{time}",
+    "receivedTime": "到達時の価格 %{price} · 受信 %{time}",
+    "navDate": "基準価額 %{price} · 基準日 %{date}",
+    "changedSide": "現在値が目標を通過しました。通知の方向を確認し、もう一度設定してください。"
   },
   "session": {
     "pre": "プレ",
     "post": "アフター",
-    "overnight": "夜間"
+    "overnight": "夜間",
+    "regular": "通常",
+    "reference": "基準値",
+    "waiting": "基準値を待機中",
+    "inspect": "時間帯の詳細 · S",
+    "resume": "全時間帯を表示",
+    "clock": "ニューヨーク時間",
+    "range": "4 つの時間帯を同じ価格目盛りで表示。点は各時間帯の最終値です。",
+    "volume": "出来高",
+    "turnover": "売買代金",
+    "local": "端末時刻"
   },
   "status": {
     "paused": "一時停止中",
     "connecting": "%{source} に接続中…",
     "retrying": "%{source} に接続できません · %{seconds} 秒後に再試行",
-    "noCredentials": "設定で %{source} に接続してください"
+    "noCredentials": "設定で %{source} に接続してください",
+    "partial": "%{source} · %{count} 件の価格が未更新 · %{seconds}秒後に再試行",
+    "preview": "プレビュー版では%{source}は利用できません"
   },
   "window": {
     "settings": "Candlewick 設定",
@@ -159,6 +175,7 @@
     "noConfigDir": "設定フォルダが見つかりません",
     "agentServer": "ローカル API を起動できません：%{error}",
     "agentSkill": "スキルを書き込めません：%{error}",
-    "otherExchange": "ウォッチリストには %{exchange} のペアだけを入れられます。追加するには「設定 → 市場データ」で取引所を切り替えてください。"
+    "otherExchange": "ウォッチリストには %{exchange} のペアだけを入れられます。追加するには「設定 → 市場データ」で取引所を切り替えてください。",
+    "originalProtected": "既存ファイルを読み取れないため、元のまま保持しました。"
   }
 }

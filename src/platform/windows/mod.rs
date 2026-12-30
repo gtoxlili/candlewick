@@ -44,11 +44,6 @@ use windows::{
 
 use super::Pause;
 
-/// Whether the first launch from an install location opens a workspace
-/// window. Windows 11 puts a new app's tray icon in the overflow, so that
-/// launch shows the app is running.
-pub const OPEN_ON_FIRST_RUN: bool = true;
-
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// Where Task Manager and Settings → Apps → Startup record a user's choice.
 const APPROVED_KEY: PCWSTR =
@@ -59,7 +54,12 @@ const RUN_VALUE: PCWSTR = w!("Candlewick");
 /// macOS does on a Dock click) and exits. Call before anything else.
 pub fn claim_single_instance() {
     // SAFETY: a named mutex, kept for the life of the process.
-    let claimed = unsafe { CreateMutexW(None, false, w!("Local\\com.influo.candlewick")) };
+    let name = if crate::app::PREVIEW {
+        w!("Local\\com.influo.candlewick.preview")
+    } else {
+        w!("Local\\com.influo.candlewick")
+    };
+    let claimed = unsafe { CreateMutexW(None, false, name) };
     // SAFETY: reads the calling thread's last error, set by CreateMutexW.
     let running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     match claimed {
@@ -97,7 +97,7 @@ pub fn observe_pauses(on_change: impl Fn(Pause, bool) + Send + Sync + 'static) {
     shell::on_pause(Box::new(on_change));
 }
 
-pub fn open_url(url: &str) {
+pub(super) fn launch_url(url: &str) {
     // SAFETY: a plain shell call; the URL is an https address checked by the caller.
     let result = unsafe {
         ShellExecuteW(
@@ -111,7 +111,7 @@ pub fn open_url(url: &str) {
     };
     // ShellExecute reports success as a value above 32.
     if result.0 as usize <= 32 {
-        log::warn!("cannot open {url}: ShellExecute returned {}", result.0 as usize);
+        log::warn!("cannot open link: ShellExecute returned {}", result.0 as usize);
     }
 }
 

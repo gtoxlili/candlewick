@@ -10,14 +10,12 @@ use crate::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Window,
+    IntoElement, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled, Subscription, Task, Window,
     component::{
-        Sizable as _,
         input::{Input, InputEvent, InputState},
         list::ListItem,
         popover::Popover,
-        scroll::ScrollableElement as _,
-        tag::Tag,
     },
     div, px,
 };
@@ -51,8 +49,10 @@ pub struct InstrumentPicker {
     query: String,
     selected: Option<Instrument>,
     results: Option<Search>,
+    excludes_index: bool,
     loading: bool,
     active: Option<usize>,
+    scroll: ScrollHandle,
     generation: SearchGeneration,
     search_task: Option<Task<()>>,
     shown_exchange: crate::market::ProviderId,
@@ -71,24 +71,28 @@ impl InstrumentPicker {
     pub fn new(
         app: App,
         prefix: &'static str,
-        placeholder: String,
+        placeholder: fn() -> &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder()));
         let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
                 if this.selected.as_ref().is_some_and(|item| item.pair_label() == query) {
                     return;
                 }
-                this.selected = None;
+                if this.selected.take().is_some() {
+                    cx.emit(Selected);
+                }
                 this.query = query;
                 this.search(Duration::from_millis(200), cx);
             }
         });
         let observers = vec![
-            ui::observe(&app, Topic::Locale, cx, |_, _| {}),
+            ui::observe_in(&app, Topic::Locale, window, cx, move |this: &mut Self, w, cx| {
+                this.input.update(cx, |input, cx| input.set_placeholder(placeholder(), w, cx));
+            }),
             ui::observe(&app, Topic::Settings, cx, |this, cx| {
                 let exchange = api::get_settings(&this.app).exchange;
                 if exchange != this.shown_exchange {
@@ -107,8 +111,10 @@ impl InstrumentPicker {
             query: String::new(),
             selected: None,
             results: None,
+            excludes_index: false,
             loading: false,
             active: None,
+            scroll: ScrollHandle::new(),
             generation: SearchGeneration::default(),
             search_task: None,
             _subscriptions: vec![subscription],
@@ -127,18 +133,24 @@ impl InstrumentPicker {
         cx: &mut Context<Self>,
     ) {
         self.generation.invalidate();
+        self.excludes_index = false;
         self.search_task = None;
         self.results = None;
         self.loading = false;
         self.active = None;
         self.query = selected.as_ref().map(Instrument::pair_label).unwrap_or_default();
+        let lost = self.selected.is_some() && selected.is_none();
         self.selected = selected;
+        if lost {
+            cx.emit(Selected);
+        }
         self.input.update(cx, |input, cx| input.set_value(self.query.clone(), window, cx));
         cx.notify();
     }
 
     fn search(&mut self, delay: Duration, cx: &mut Context<Self>) {
         let request = self.generation.start();
+        self.excludes_index = false;
         self.search_task = None;
         self.results = None;
         self.active = None;
@@ -148,31 +160,59 @@ impl InstrumentPicker {
             return;
         }
         let app = self.app.clone();
-        let io = app.clone();
-        let query = self.query.clone();
+        let exchange = self.shown_exchange;
+        let query = self.query.trim().to_owned();
+        self.scroll.set_offset(Default::default());
+        let mut candidates = ui::discovery::local(&app.shared().model(), &query, true);
+        self.filter(&mut candidates);
+        self.results = Some(Search { candidates, ..Default::default() });
         let timer = cx.background_executor().timer(delay);
         self.search_task = Some(cx.spawn(async move |view, cx| {
             timer.await;
-            let result =
-                ui::run(&app, async move { api::search_instruments(&io, query).await }).await;
-            let _ = view.update(cx, |this, cx| {
-                if !this.generation.accepts(request) {
-                    return;
+            let mut sources = ui::discovery::Sources::query(&app, exchange, query);
+            while let Some((mut result, done)) = sources.next().await {
+                if view
+                    .update(cx, |this, cx| {
+                        if !this.generation.accepts(request) {
+                            return false;
+                        }
+                        this.loading = !done;
+                        this.filter(&mut result.candidates);
+                        let results = this.results.get_or_insert_with(Search::default);
+                        let mut seen = results
+                            .candidates
+                            .iter()
+                            .map(|c| c.instrument.id())
+                            .collect::<std::collections::HashSet<_>>();
+                        results.candidates.extend(
+                            result
+                                .candidates
+                                .into_iter()
+                                .filter(|c| seen.insert(c.instrument.id())),
+                        );
+                        results.notes.append(&mut result.notes);
+                        cx.notify();
+                        true
+                    })
+                    .ok()
+                    != Some(true)
+                {
+                    break;
                 }
-                this.loading = false;
-                this.results = Some(result.unwrap_or_else(|error| Search {
-                    candidates: Vec::new(),
-                    notes: vec![error.to_string()],
-                }));
-                cx.notify();
-            });
+            }
         }));
         cx.notify();
     }
 
-    fn choose(&mut self, instrument: Instrument, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn choose(&mut self, instrument: Instrument, window: &mut Window, cx: &mut Context<Self>) {
         self.set_selection(Some(instrument), window, cx);
         cx.emit(Selected);
+    }
+
+    fn filter(&mut self, items: &mut Vec<crate::market::Candidate>) {
+        let original = items.len();
+        items.retain(|c| ui::holdings::registration::eligible(&c.instrument));
+        self.excludes_index |= original != items.len();
     }
 
     fn active(&self) -> Option<usize> {
@@ -217,6 +257,7 @@ impl InstrumentPicker {
                 } else {
                     at.saturating_sub(1)
                 });
+                self.scroll.scroll_to_item(self.active.unwrap_or(0));
                 cx.notify();
             }
             _ => return,
@@ -228,7 +269,8 @@ impl InstrumentPicker {
         let mut list = div()
             .id(SharedString::from(format!("{}-search-results", self.prefix)))
             .max_h(px(260.))
-            .overflow_y_scrollbar()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p(px(4.))
             .flex()
             .flex_col()
@@ -245,19 +287,28 @@ impl InstrumentPicker {
         if let Some(results) = results {
             for (index, candidate) in results.candidates.iter().enumerate() {
                 let item = candidate.instrument.clone();
-                let id = item.id();
-                let detail = if candidate.manual {
-                    Some(t!("settings.watchlist.manual").to_owned())
-                } else {
-                    candidate.liquidity.map(|value| {
-                        t!("settings.watchlist.liquidity", value = crate::format::compact(value))
-                    })
-                };
                 let (name, sub) = candidate_labels(&item);
-                list = list.child(
-                    ListItem::new(SharedString::from(format!("{}-pick-{id}", self.prefix)))
+                let source = if candidate.manual {
+                    format!("{}  ·  {}", item.provider.name(), t!("settings.watchlist.manual"))
+                } else if let Some(usd) = candidate.liquidity {
+                    format!(
+                        "{}  ·  {}",
+                        item.provider.name(),
+                        t!("settings.watchlist.liquidity", value = crate::format::compact(usd))
+                    )
+                } else {
+                    item.provider.name().to_owned()
+                };
+                list =
+                    list.child(
+                        ListItem::new(SharedString::from(format!(
+                            "{}-pick-{}",
+                            self.prefix,
+                            item.id()
+                        )))
                         .selected(self.active() == Some(index))
-                        .px(px(8.))
+                        .flex_shrink_0()
+                        .px(px(9.))
                         .py(px(6.))
                         .rounded(px(6.))
                         .child(
@@ -266,49 +317,77 @@ impl InstrumentPicker {
                                 .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap_2()
+                                .gap(px(10.))
+                                .child(
+                                    ui::optics::emblem(crate::ui::prism::identity(&item), p, 23.)
+                                        .flex_shrink_0(),
+                                )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .flex()
-                                        .items_baseline()
-                                        .gap(px(6.))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
+                                        .flex_col()
                                         .child(
                                             div()
-                                                .text_size(px(13.))
-                                                .text_color(p.foreground)
-                                                .child(name),
+                                                .flex()
+                                                .items_baseline()
+                                                .gap(px(6.))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(13.))
+                                                        .text_color(p.foreground)
+                                                        .child(name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.))
+                                                        .text_color(p.muted)
+                                                        .child(sub),
+                                                ),
                                         )
-                                        .children((!sub.is_empty()).then(|| {
+                                        .child(
                                             div()
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(p.muted)
-                                                .child(sub)
-                                        })),
-                                )
-                                .children(detail.map(|text| {
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(p.muted)
-                                        .whitespace_nowrap()
-                                        .child(text)
-                                }))
-                                .child(
-                                    div().flex_shrink_0().child(
-                                        Tag::secondary()
-                                            .small()
-                                            .child(candidate.instrument.provider.name()),
-                                    ),
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(if candidate.manual {
+                                                    p.amber
+                                                } else {
+                                                    p.muted
+                                                })
+                                                .child(source),
+                                        ),
                                 ),
                         )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose(item.clone(), window, cx)
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.choose(item.clone(), window, cx),
+                        )),
+                    );
+            }
+            if self.loading && !results.candidates.is_empty() {
+                list = list.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(t!("settings.watchlist.searching")),
+                );
+            }
+            if self.excludes_index {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .whitespace_normal()
+                        .child(t!("capital.indexHint")),
                 );
             }
             for note in &results.notes {
@@ -389,7 +468,7 @@ impl Render for InstrumentPicker {
 }
 
 /// Install source results after input events settle, so render checks stay offline.
-#[cfg(all(target_os = "macos", feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub(crate) fn sample_results(
     cx: &mut gpui_kit::HeadlessAppContext,
     window: gpui_kit::AnyWindowHandle,
@@ -408,6 +487,8 @@ pub(crate) fn sample_results(
             picker.generation.invalidate();
             picker.search_task = None;
             picker.query = query.to_owned();
+            let mut results = results;
+            picker.filter(&mut results.candidates);
             picker.results = Some(results);
             picker.loading = false;
             cx.notify();
@@ -449,9 +530,7 @@ mod tests {
                 div().size_full().p_4().child(self.picker.clone())
             }
         }
-        let dir =
-            tempfile::tempdir_in(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
-                .unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let cx = TestAppContext::single();
         cx.update(gpui_kit::init);
@@ -475,13 +554,7 @@ mod tests {
                     cx,
                     move |window, cx| {
                         let picker = cx.new(|cx| {
-                            InstrumentPicker::new(
-                                app.clone(),
-                                "sample",
-                                "Search".into(),
-                                window,
-                                cx,
-                            )
+                            InstrumentPicker::new(app.clone(), "sample", || "Search", window, cx)
                         });
                         cx.new(|cx| {
                             let subscription = cx.subscribe(

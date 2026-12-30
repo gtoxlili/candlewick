@@ -1,10 +1,10 @@
 //! Candlewick: live market prices in the macOS menu bar and the Windows
 //! taskbar.
 //!
-//! Idle footprint is one Rust process: the bar item and its dropdown are
-//! native (AppKit on macOS; on Windows a tray icon and a ticker drawn into
-//! the taskbar), prices arrive over one websocket per market-data provider,
-//! and native windows exist only while open. The binary only calls [`run`].
+//! One resident process owns the feeds, the native bar and its context
+//! menu. The primary action opens a GPUI glance. Workspaces, floating
+//! instruments and settings share the model and exist only while open.
+//! The binary only calls [`run`].
 
 // First, so `t!` reaches every module after it.
 #[macro_use]
@@ -28,8 +28,10 @@ mod net;
 mod platform;
 mod portfolio;
 mod sign;
+mod tape;
 mod ui;
 mod update;
+mod valuation;
 mod window;
 
 #[cfg(feature = "test-support")]
@@ -66,24 +68,23 @@ pub fn run() {
         let config_dir = app::config_dir();
         let settings_path = config_dir.join("settings.json");
         let credentials_path = config_dir.join("credentials.json");
-        let settings = model::load(&settings_path);
+        let (settings, credentials) = app::load_profile(&settings_path, &credentials_path);
         i18n::set(settings.language.locale());
         market::ths::configure(settings.ths_enabled);
-        let (shared, control) = Shared::new(
-            settings,
-            settings_path,
-            credentials::load(&credentials_path),
-            credentials_path,
-        );
+        let (shared, control) = Shared::new(settings, settings_path, credentials, credentials_path);
         let handle = app::App::new(cx, runtime_handle, shared);
         cx.set_global(AppGlobal(handle.clone()));
         alerts::init(&handle, cx);
         window::init(&handle, cx);
         platform::window::init(&handle, cx);
-        agent::sync(&handle);
+        if !app::PREVIEW {
+            agent::sync(&handle);
+        }
         let cleanup = handle.clone();
         cx.on_app_quit(move |_| {
-            agent::shutdown(&cleanup);
+            if !app::PREVIEW {
+                agent::shutdown(&cleanup);
+            }
             platform::bar::shutdown();
             async {}
         })
@@ -92,6 +93,11 @@ pub fn run() {
         let pause_handle = handle.clone();
         platform::observe_pauses(move |reason, paused| {
             pause_handle.shared().set_paused(reason as u8, paused);
+            if !paused && pause_handle.shared().control.borrow().paused == 0 {
+                pause_handle.notify(app::Topic::Portfolio);
+                pause_handle.notify(app::Topic::Quotes);
+                bar::request_render(&pause_handle);
+            }
         });
 
         #[cfg(target_os = "macos")]
@@ -103,6 +109,12 @@ pub fn run() {
         }
         market::watch_accounts(&handle, &control);
         handle.spawn(currency::watch(handle.clone(), control.clone()));
+        if app::PREVIEW {
+            if let Err(error) = window::reopen(&handle) {
+                log::error!("cannot open preview: {error}");
+            }
+            return;
+        }
         update::start(&handle);
 
         let marker = config_dir.join("login-item-registered");
@@ -115,9 +127,9 @@ pub fn run() {
             {
                 log::warn!("cannot write {}: {e}", marker.display());
             }
-            if platform::OPEN_ON_FIRST_RUN
-                && let Err(e) = window::reopen(&handle)
-            {
+            // Show the market once on installation. Subsequent logins
+            // leave the desktop alone on both platforms.
+            if let Err(e) = window::reopen(&handle) {
                 log::error!("cannot open a window: {e}");
             }
         }

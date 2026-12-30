@@ -57,9 +57,10 @@ impl ExchangeRow {
             window,
             |this, _, event: &SelectEvent<Vec<ExchangeChoice>>, window, cx| {
                 if let SelectEvent::Confirm(Some(exchange)) = event {
-                    this.error =
-                        parts::update_settings(&this.app, |settings| settings.exchange = *exchange)
-                            .err();
+                    this.error = parts::update_settings(&this.app, |settings| {
+                        settings.switch_exchange(*exchange)
+                    })
+                    .err();
                     this.sync(window, cx);
                     cx.notify();
                 }
@@ -84,6 +85,26 @@ impl Render for ExchangeRow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let label = t!("settings.crypto.exchange");
         let p = Palette::current(&self.app, cx);
+        let settings = api::get_settings(&self.app);
+        let lists = div().flex().px_3().pb_2().gap(px(16.)).text_size(px(11.)).children(
+            ProviderId::EXCHANGES.map(|id| {
+                let selected = id == settings.exchange;
+                let ink = if selected { p.glow } else { p.muted };
+                let n = settings.pair_count(id);
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_color(ink)
+                    .child(div().size(px(5.)).rounded_full().bg(if selected {
+                        p.glow
+                    } else {
+                        p.input
+                    }))
+                    .child(id.name())
+                    .child(ui::tabular(div().child(n.to_string())))
+            }),
+        );
         div()
             .flex()
             .flex_col()
@@ -97,6 +118,7 @@ impl Render for ExchangeRow {
                             .accessibility_label(label)
                             .w(px(170.)),
                     ))
+                    .child(lists)
                     .children(self.error.as_ref().map(|error| {
                         div().px_3().pb_2().child(parts::problem("exchange-error", error.clone()))
                     })),

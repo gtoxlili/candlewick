@@ -3,7 +3,11 @@
 //! the view reports what it shows: whether it follows the live edge, a request
 //! to page in older candles, and the zoom to remember.
 
+use super::dates::Dates;
+
 pub const DEFAULT_BARS: f64 = 60.0;
+/// Clear space following the last observation, as a fraction of plot width.
+pub(super) const BUFFER: f64 = 0.015;
 const MIN_BARS: f64 = 15.0;
 const MAX_BARS: f64 = 360.0;
 /// How quickly a flung drag slows down (time constant).
@@ -67,7 +71,7 @@ pub struct Viewport {
     /// Epoch seconds of the oldest loaded candle; infinite while unknown.
     oldest: f64,
     exhausted: bool,
-    drag_from: Option<f64>,
+    drag_from: Option<(f64, f64)>,
     glide: Option<Glide>,
     events: Vec<ViewportEvent>,
 }
@@ -147,13 +151,14 @@ impl Viewport {
 
     pub fn drag_start(&mut self) {
         self.stop_glide();
-        self.drag_from = Some(self.view.right.unwrap_or_else(|| self.target_end()));
+        let right = self.view.right.unwrap_or_else(|| self.target_end());
+        self.drag_from = Some((self.view.left.unwrap_or(right - self.view.span), right));
     }
 
     /// `dx`: pixels moved since `drag_start`; content follows the pointer.
-    pub fn drag_to(&mut self, dx: f64) {
-        let Some(from) = self.drag_from else { return };
-        self.move_to(from - dx * self.secs_per_px(), true);
+    pub(super) fn drag_to(&mut self, dx: f64, dates: Dates<'_>) {
+        let Some((left, right)) = self.drag_from else { return };
+        self.translate(left, right, -dx, dates);
     }
 
     /// `velocity`: pixels per millisecond at release. Returns whether the view
@@ -169,15 +174,18 @@ impl Viewport {
 
     /// Advances a released fling by the time since the frame before. Call once
     /// per frame after [`Self::set_time`]; true while another frame is needed.
-    pub fn glide_tick(&mut self) -> bool {
+    pub(super) fn glide_tick(&mut self, dates: Dates<'_>) -> bool {
         let Some(mut glide) = self.glide else { return false };
         let dt_ms = ((self.clock - glide.last) * 1000.0).max(0.0);
         glide.last = self.clock;
         glide.velocity *= (-dt_ms / GLIDE_MS).exp();
         let before = self.view.end;
         if glide.velocity.abs() >= GLIDE_MIN / 4.0 && before.is_some() {
-            let end = self.target_end() - glide.velocity * dt_ms * self.secs_per_px();
-            self.move_to(end, true);
+            if dt_ms == 0.0 {
+                return true;
+            }
+            let end = self.target_end();
+            self.translate(end - self.view.span, end, -glide.velocity * dt_ms, dates);
             // Stopped by the edge of history or reached the present.
             if self.view.end != before && self.view.end.is_some() {
                 self.glide = Some(glide);
@@ -189,36 +197,71 @@ impl Viewport {
     }
 
     /// Horizontal scroll (trackpad swipe); positive moves toward the present.
-    pub fn scroll_by(&mut self, dx: f64) {
+    pub(super) fn scroll_by(&mut self, dx: f64, dates: Dates<'_>) {
         self.stop_glide();
-        self.move_to(self.target_end() + dx * self.secs_per_px(), true);
+        let end = self.target_end();
+        self.translate(end - self.view.span, end, dx, dates);
+    }
+
+    /// Translate both edges in *display* space. The same number of
+    /// observations may occupy a different number of days after a pan.
+    fn translate(&mut self, left: f64, right: f64, dx: f64, dates: Dates<'_>) {
+        let w = self.view.plot_w.filter(|w| *w > 0. && w.is_finite()).unwrap_or(600.);
+        let (l, r) = (dates.project(left), dates.project(right));
+        let shift = dx * ((r - l) / w);
+        let end = dates.time(r + shift);
+        self.view.span = end - dates.time(l + shift);
+        self.move_to(end, true);
     }
 
     /// `factor` above 1 shows more time. At the live edge the newest candle stays
     /// put; in history the time under `x` (logical pixels in the chart) does.
-    pub fn zoom(&mut self, factor: f64, x: f64) {
+    pub(super) fn zoom(&mut self, factor: f64, x: f64, dates: Dates<'_>) {
         self.stop_glide();
-        let span = clamp_bars(self.view.span * factor / self.secs) * self.secs;
-        if span == self.view.span {
+        let end = self.target_end();
+        let width = dates.project(end) - dates.project(end - self.view.span);
+        let span = clamp_bars(width * factor / self.secs) * self.secs;
+        if (width - span).abs() < 1e-6 || !span.is_finite() {
             return;
         }
         match self.anchor_geometry() {
             Some((left, right, plot_x, plot_w)) if !self.live() => {
                 let u = ((x - plot_x) / plot_w).clamp(0.0, 1.0);
-                let anchor = left + u * (right - left);
-                self.view.span = span;
-                self.move_to(anchor + (1.0 - u) * span, false);
+                let (l, r) = (dates.project(left), dates.project(right));
+                let anchor = l + u * (r - l);
+                let end = dates.time(anchor + (1.0 - u) * span);
+                self.view.span = end - dates.time(anchor - u * span);
+                self.move_to(end, false);
             }
-            _ => self.view.span = span,
+            _ => {
+                let now = self.view.now;
+                let from = dates.time(dates.project(now) - span * (1. - self.view.buffer));
+                self.view.span = (now - from) / (1. - self.view.buffer);
+            }
         }
         self.events.push(ViewportEvent::Zoom(span / self.secs));
         self.want_older();
     }
 
+    /// Frame whole bars chosen on another projection. Leave some context
+    /// on both sides. A temporary inspection does not change the default
+    /// zoom for subsequently opened charts.
+    pub(super) fn locate(&mut self, first: f64, last: f64, dates: Dates<'_>) {
+        self.stop_glide();
+        self.drag_from = None;
+        let left = dates.project(first + self.secs * 0.5);
+        let right = dates.project(last + self.secs * 0.5);
+        let mid = (left + right) * 0.5;
+        let span = ((right - left + self.secs) * 1.24).max(MIN_BARS * self.secs);
+        let end = dates.time(mid + span * 0.5);
+        self.view.span = end - dates.time(mid - span * 0.5);
+        self.move_to(end, false);
+    }
+
     /// A calendar range for a valuation/commodity overview, independent of trading zoom.
     pub fn show_span(&mut self, span: f64) {
         self.stop_glide();
-        self.view.span = span;
+        self.view.span = span / (1. - BUFFER);
         self.set_end(None, true);
         self.want_older();
     }
@@ -240,19 +283,6 @@ impl Viewport {
 
     fn live_end(&self, span: f64) -> f64 {
         self.view.now + span * self.view.buffer
-    }
-
-    fn secs_per_px(&self) -> f64 {
-        let fallback = self.view.span / 600.0;
-        let (Some(left), Some(right), Some(plot_w)) =
-            (self.view.left, self.view.right, self.view.plot_w)
-        else {
-            return fallback;
-        };
-        if plot_w == 0.0 || plot_w.is_nan() {
-            return fallback;
-        }
-        (right - left) / plot_w
     }
 
     /// The edges the last frame drew, when zoom has a point to anchor on.
@@ -345,7 +375,7 @@ mod tests {
     #[test]
     fn zooming_out_at_the_live_edge_keeps_the_newest_candle_in_place() {
         let mut vp = viewport();
-        vp.zoom(2.0, 300.0);
+        vp.zoom(2.0, 300.0, Dates::default());
         assert_eq!(vp.view.span, 7200.0);
         assert_eq!(vp.view.end, None);
         assert_eq!(vp.take_events(), vec![ViewportEvent::Zoom(120.0)]);
@@ -358,7 +388,7 @@ mod tests {
         vp.view.end = Some(NOW - 600.0);
         drawn(&mut vp, 3600.0, NOW - 600.0);
         vp.take_events();
-        vp.zoom(0.5, 340.0);
+        vp.zoom(0.5, 340.0, Dates::default());
         assert_eq!(vp.view.span, 1800.0);
         assert_eq!(vp.view.end, Some(NOW - 1500.0));
         assert!(!vp.live());
@@ -369,12 +399,59 @@ mod tests {
     }
 
     #[test]
+    fn drag_and_zoom_keep_the_exact_observation_across_long_breaks() {
+        use crate::market::Candle;
+        const DAY: f64 = 86_400.;
+        let bars = (0..100i32)
+            .map(|i| {
+                let day = i + (i / 5) * 2 + if i >= 32 { 9 } else { 0 };
+                Candle {
+                    time: f64::from(day) * DAY,
+                    open: 1.,
+                    high: 1.,
+                    low: 1.,
+                    close: 1.,
+                    turnover: Default::default(),
+                    origin: Default::default(),
+                }
+            })
+            .collect::<Vec<_>>();
+        for mix in [0., 0.41, 1.] {
+            let dates = Dates::new(&bars, DAY, mix);
+            let mut vp = Viewport::new(bars.last().unwrap().time, DAY, 60.);
+            let left = bars[20].time;
+            let right = bars[61].time;
+            vp.set_history(Some(0.), true);
+            vp.view.span = right - left;
+            vp.view.end = Some(right);
+            drawn(&mut vp, right - left, right);
+            let hovered = bars[31].time + DAY * 0.5;
+            let x = |l, r| {
+                40. + (dates.project(hovered) - dates.project(l))
+                    / (dates.project(r) - dates.project(l))
+                    * 600.
+            };
+            let before = x(left, right);
+            vp.drag_start();
+            vp.drag_to(77., dates);
+            let end = vp.target_end();
+            assert!((x(end - vp.view.span, end) - before - 77.).abs() < 1e-8);
+            vp.drag_end(0.);
+            let span = vp.view.span;
+            drawn(&mut vp, span, end);
+            vp.zoom(0.6, before + 77., dates);
+            let end = vp.target_end();
+            assert!((x(end - vp.view.span, end) - before - 77.).abs() < 1e-8);
+        }
+    }
+
+    #[test]
     fn a_zoom_that_cannot_change_the_span_does_nothing() {
         let mut vp = viewport();
         vp.view.span = 360.0 * 60.0;
         vp.view.end = Some(NOW - 1800.0);
         drawn(&mut vp, 360.0 * 60.0, NOW - 1800.0);
-        vp.zoom(2.0, 340.0);
+        vp.zoom(2.0, 340.0, Dates::default());
         assert_eq!(vp.view.span, 360.0 * 60.0);
         assert_eq!(vp.view.end, Some(NOW - 1800.0));
         assert!(vp.take_events().is_empty());
@@ -388,17 +465,17 @@ mod tests {
         assert_eq!(vp.take_events(), vec![ViewportEvent::Older]);
 
         vp.drag_start();
-        vp.drag_to(100.0);
+        vp.drag_to(100.0, Dates::default());
         assert_eq!(vp.view.end, Some(NOW - 600.0));
         assert!(vp.view.snap);
         assert_eq!(vp.take_events(), vec![ViewportEvent::Live(false), ViewportEvent::Older]);
 
         // A quarter of the view stays on candles: 900 seconds here.
-        vp.drag_to(1000.0);
+        vp.drag_to(1000.0, Dates::default());
         assert_eq!(vp.view.end, Some(NOW - 2700.0));
         assert_eq!(vp.take_events(), vec![ViewportEvent::Older]);
 
-        vp.drag_to(-100.0);
+        vp.drag_to(-100.0, Dates::default());
         assert_eq!(vp.view.end, None);
         assert_eq!(vp.take_events(), vec![ViewportEvent::Live(true)]);
     }
@@ -410,7 +487,7 @@ mod tests {
         vp.view.end = Some(NOW - 600.0);
         drawn(&mut vp, 3600.0, NOW - 600.0);
         vp.take_events();
-        vp.scroll_by(100.0);
+        vp.scroll_by(100.0, Dates::default());
         assert!(vp.live());
         assert_eq!(vp.take_events(), vec![ViewportEvent::Live(true)]);
     }
@@ -424,14 +501,14 @@ mod tests {
         vp.take_events();
 
         vp.drag_start();
-        vp.drag_to(0.0);
+        vp.drag_to(0.0, Dates::default());
         assert!(vp.drag_end(0.5));
         // Six seconds per pixel: 3600 / 600.
         vp.set_time(NOW + 0.016, NOW + 0.016);
-        assert!(vp.glide_tick());
+        assert!(vp.glide_tick(Dates::default()));
         assert!((vp.view.end.unwrap() - 1_699_999_354.305_851_7).abs() < 1e-3);
         vp.set_time(NOW + 0.032, NOW + 0.032);
-        assert!(vp.glide_tick());
+        assert!(vp.glide_tick(Dates::default()));
         assert!((vp.view.end.unwrap() - 1_699_999_310.806_785_3).abs() < 1e-3);
     }
 
@@ -443,11 +520,11 @@ mod tests {
         drawn(&mut vp, 3600., NOW - 600.);
         vp.view.end = Some(NOW - 600.);
         vp.drag_start();
-        vp.drag_to(0.);
+        vp.drag_to(0., Dates::default());
         assert!(vp.drag_end(0.5));
         let before = vp.view.end.unwrap();
         vp.set_time(NOW + 0.016, NOW);
-        assert!(vp.glide_tick());
+        assert!(vp.glide_tick(Dates::default()));
         assert!(vp.view.end.unwrap() < before);
         assert_eq!(vp.view.now, NOW);
     }
@@ -458,7 +535,7 @@ mod tests {
         vp.drag_start();
         assert!(!vp.drag_end(GLIDE_MIN / 2.0));
         vp.set_time(NOW + 0.016, NOW + 0.016);
-        assert!(!vp.glide_tick());
+        assert!(!vp.glide_tick(Dates::default()));
     }
 
     #[test]
@@ -469,10 +546,10 @@ mod tests {
         vp.view.end = Some(NOW - 100.0);
         vp.take_events();
         vp.drag_start();
-        vp.drag_to(0.0);
+        vp.drag_to(0.0, Dates::default());
         assert!(vp.drag_end(-5.0));
         vp.set_time(NOW + 0.016, NOW + 0.016);
-        assert!(!vp.glide_tick());
+        assert!(!vp.glide_tick(Dates::default()));
         assert!(vp.live());
         assert_eq!(vp.take_events(), vec![ViewportEvent::Live(true)]);
     }
@@ -497,7 +574,7 @@ mod tests {
         let mut vp = viewport();
         vp.set_history(Some(NOW - 3600.0), true);
         vp.view.end = Some(NOW - 600.0);
-        vp.zoom(0.5, 340.0);
+        vp.zoom(0.5, 340.0, Dates::default());
         vp.take_events();
         vp.reset();
         assert_eq!(vp.view.span, 3600.0);
@@ -520,7 +597,7 @@ mod tests {
         assert_eq!(vp.take_events(), vec![ViewportEvent::Live(true)]);
         // History is unknown again: panning cannot move yet.
         vp.drag_start();
-        vp.drag_to(100.0);
+        vp.drag_to(100.0, Dates::default());
         assert!(vp.live());
     }
 
@@ -528,7 +605,7 @@ mod tests {
     fn the_chart_reads_the_snap_flag_once() {
         let mut vp = viewport();
         vp.drag_start();
-        vp.drag_to(100.0);
+        vp.drag_to(100.0, Dates::default());
         assert!(vp.take_snap());
         assert!(!vp.take_snap());
     }

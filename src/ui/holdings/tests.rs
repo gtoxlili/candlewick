@@ -6,7 +6,7 @@ use crate::{
     portfolio::{Asset, Holding, Wallet},
 };
 
-use super::{assets, hero, tiles};
+use super::{assets, hero};
 
 fn asset(name: &str, held: &[(ProviderId, Wallet, f64)]) -> Asset {
     Asset {
@@ -58,8 +58,8 @@ fn the_day_is_a_percent_of_yesterdays_worth() {
 }
 
 #[test]
-fn tile_shares_round_to_whole_percent() {
-    assert_eq!(tiles::share(26.0, Some(100.0)), "26%");
-    assert_eq!(tiles::share(0.5, Some(0.0)), "");
-    assert_eq!(tiles::share(1.0, None), "");
+fn current_quantity_percentage_is_independent_of_display_currency() {
+    for fx in [1., 7.11, 144.62] {
+        assert!((hero::day_pct(Some(110. * fx), Some(10. * fx)).unwrap() - 10.).abs() < 1e-9);
+    }
 }

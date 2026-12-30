@@ -76,7 +76,8 @@ use crate::{
     platform::Pause,
 };
 
-pub const CLASS: PCWSTR = w!("Candlewick.Shell");
+pub const CLASS: PCWSTR =
+    if crate::app::PREVIEW { w!("Candlewick.Preview.Shell") } else { w!("Candlewick.Shell") };
 /// A second launch asks the running instance to reopen.
 pub const WM_REOPEN: u32 = WM_APP + 1;
 /// The tray icon's callback message.
@@ -286,7 +287,7 @@ unsafe extern "system" fn procedure(
             }
         }
         WM_TICKER => {
-            if !ticker_event(wparam.0) {
+            if !ticker_event(wparam.0, lparam) {
                 retry(message, wparam, lparam);
             }
         }
@@ -382,28 +383,69 @@ fn icon_event(wparam: WPARAM, lparam: LPARAM) -> bool {
     let Some(exclude) = with_shell(|shell| shell.notify.rect()) else {
         return false;
     };
+    if event == NIN_SELECT {
+        return open_glance(anchor, exclude, None);
+    }
     open_menu(anchor, exclude, false)
 }
 
 /// False when the state was busy.
-fn ticker_event(event: usize) -> bool {
-    if event != ticker::input::CLICK {
+fn ticker_event(event: usize, point: LPARAM) -> bool {
+    if !matches!(event, ticker::input::CLICK | ticker::input::MENU) {
         return with_shell(|shell| {
             shell.ticker.input(event);
             shell.refresh_ticker();
         })
         .is_some();
     }
-    let Some(bounds) = with_shell(|shell| {
+    let Some((bounds, watch)) = with_shell(|shell| {
+        let watch = shell.ticker.watch_at(point);
         shell.ticker.input(event);
-        shell.ticker.screen_rect()
+        shell.refresh_ticker();
+        (shell.ticker.screen_rect(), watch)
     }) else {
         return false;
     };
     match bounds {
+        Some(bounds) if event == ticker::input::CLICK => {
+            open_glance(POINT { x: bounds.left, y: bounds.top }, Some(bounds), watch)
+        }
         Some(bounds) => open_menu(POINT { x: bounds.left, y: bounds.top }, Some(bounds), true),
         None => true,
     }
+}
+
+fn open_glance(at: POINT, icon: Option<RECT>, watch: Option<String>) -> bool {
+    use windows::Win32::{
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
+        UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+    };
+    let Some(app) = with_shell(|shell| shell.app.clone()) else { return false };
+    let middle =
+        icon.map_or(at, |r| POINT { x: r.left.midpoint(r.right), y: r.top.midpoint(r.bottom) });
+    // GPUI represents a Windows monitor by its HMONITOR, with both the
+    // work area and origin expressed at that monitor's effective DPI.
+    // SAFETY: value input, valid local outputs, no pointer is retained.
+    let (display, scale) = unsafe {
+        let monitor = MonitorFromPoint(middle, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (0, 0);
+        let dpi =
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+                dx
+            } else {
+                GetDpiForSystem()
+            };
+        (gpui_kit::DisplayId::new(monitor.0 as u64), dpi.max(1) as f32 / 96.)
+    };
+    let center = gpui_kit::point(
+        gpui_kit::px(middle.x as f32 / scale),
+        gpui_kit::px(middle.y as f32 / scale),
+    );
+    let anchor = crate::window::BarAnchor { display: Some(display), center, watch };
+    if let Err(error) = crate::window::glance(&app, anchor) {
+        log::error!("cannot open glance: {error}");
+    }
+    true
 }
 
 /// Shows the dropdown with its bottom-left corner at `at`, clear of
@@ -522,14 +564,14 @@ impl Shell {
         let palette = self.look.taskbar_palette();
         if let Some(view) = &self.view {
             let glyph = view.ticker.as_ref().map_or(Glyph::Quote, |t| t.indicator.glyph);
-            let dot = view
+            let wick = view
                 .ticker
                 .as_ref()
                 .filter(|_| glyph == Glyph::Quote)
                 .and_then(|t| t.change.as_ref())
                 .and_then(|(_, direction)| bar::hue(*direction, view.scheme))
                 .map_or(palette.text, |hue| palette.hue(hue));
-            let look = notify::Look { size: self.icon_size(), ink: palette.text, dot, glyph };
+            let look = notify::Look { size: self.icon_size(), ink: palette.text, wick, glyph };
             self.notify.update(look, &tooltip(view));
         }
         self.refresh_ticker();
@@ -593,6 +635,9 @@ impl Shell {
             dark::refresh();
         }
         self.look = Look::current();
+        let handle = self.app.clone();
+        let display = super::theme::display_options();
+        self.app.on_gpui(move |cx| display.install(&handle, cx));
         self.redraw();
     }
 
@@ -655,7 +700,7 @@ impl Shell {
 
 /// `Candlewick`, then the pinned entry and a feed's trouble, if any.
 fn tooltip(view: &View) -> String {
-    let mut lines = vec!["Candlewick".to_owned()];
+    let mut lines = vec![crate::app::NAME.to_owned()];
     if let Some(ticker) = &view.ticker {
         lines.push(ticker.spoken());
     }

@@ -10,8 +10,14 @@
 //! holdings window is open, a socket follows the held assets' tickers
 //! instead, so the total moves with the market between refreshes.
 
+mod catalog;
+mod ledger;
+pub use catalog::{Catalog, Contract, Contracts};
+use ledger::Ledger;
+pub use ledger::Read;
+
 use std::{
-    collections::{BTreeMap, HashMap, btree_map::Entry},
+    collections::HashMap,
     future::Future,
     sync::atomic::{AtomicI64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -32,7 +38,7 @@ use crate::{
     credentials::ApiKey,
     http,
     market::{Error, ProviderId},
-    model::FeedControl,
+    model::{AccountEpoch, FeedControl},
     net,
     portfolio::{self, Balance, Position, Price, now_ms},
 };
@@ -44,12 +50,10 @@ pub trait Account: Exchange {
 
     /// The balances trading moves (spot, trading and futures wallets) and the
     /// open positions.
-    fn trading(
-        key: &ApiKey,
-    ) -> impl Future<Output = Result<(Vec<Balance>, Vec<Position>), Error>> + Send;
+    fn trading(key: &ApiKey, catalog: &mut Catalog) -> impl Future<Output = Vec<Read>> + Send;
 
     /// The balances that change rarely: funding and earn.
-    fn savings(key: &ApiKey) -> impl Future<Output = Result<Vec<Balance>, Error>> + Send;
+    fn savings(key: &ApiKey) -> impl Future<Output = Vec<Read>> + Send;
 }
 
 const BACKGROUND: Duration = Duration::from_secs(120);
@@ -69,48 +73,36 @@ const LIVE_FLUSH: Duration = Duration::from_secs(1);
 /// This long without a frame means the live socket is dead.
 const LIVE_SILENCE: Duration = Duration::from_secs(45);
 
-/// This exchange's part of the feed control.
-#[derive(Clone, PartialEq)]
-struct Wanted {
-    key: Option<ApiKey>,
-    paused: bool,
-    window_open: bool,
-}
-
-impl Wanted {
-    fn of<E: Account>(control: &FeedControl) -> Self {
-        Self {
-            key: control.credentials.exchanges.get(&E::ID).cloned(),
-            paused: control.paused != 0,
-            window_open: control.holdings_open,
-        }
-    }
-}
-
 /// What a refresh keeps for the next one, and for revaluing between them.
 #[derive(Default)]
 struct Kept {
-    savings: Option<(Instant, Vec<Balance>)>,
+    savings_checked: Option<Instant>,
+    ledger: Ledger,
+    catalog: Catalog,
     unlisted: HashMap<String, Instant>,
     /// Snapshots in a row each pair has kept quiet through, counting toward
     /// [`QUIET_STRIKES`].
     quiet: HashMap<String, u8>,
-    balances: Vec<Balance>,
-    positions: Vec<Position>,
     /// By asset, as last seen.
     prices: HashMap<String, Price>,
+    marks: HashMap<String, portfolio::PriceReceipt>,
 }
 
 impl Kept {
     /// The assets whose prices the holdings need, and their USDT pairs.
     fn needed<E: Exchange>(&self) -> (Vec<String>, Vec<String>) {
         let mut assets: Vec<&str> = self
-            .balances
-            .iter()
+            .ledger
+            .balances()
             .filter(|b| b.amount != 0.0)
             .map(|b| b.asset.as_str())
-            .chain(self.positions.iter().map(|p| p.pnl_asset.as_str()))
-            .filter(|&asset| asset != "USDT")
+            .chain(
+                self.ledger
+                    .positions()
+                    .map(|p| p.pnl_asset.as_str())
+                    .filter(|asset| !asset.is_empty()),
+            )
+            .filter(|&asset| !matches!(asset, "USD" | "USDT"))
             .collect();
         assets.sort_unstable();
         assets.dedup();
@@ -120,6 +112,16 @@ impl Kept {
             .filter(|symbol| !self.unlisted.contains_key(symbol))
             .collect();
         (assets.into_iter().map(str::to_owned).collect(), symbols)
+    }
+
+    /// A successful disposal removes the price even when the remaining
+    /// portfolio is already covered by the live socket. Re-entering that
+    /// asset later must not resurrect the old mark.
+    fn prune<E: Exchange>(&mut self, assets: &[String]) {
+        self.prices.retain(|asset, _| {
+            assets.contains(asset) && !self.unlisted.contains_key(&E::symbol(asset, "USDT"))
+        });
+        self.marks.retain(|asset, _| self.prices.contains_key(asset));
     }
 
     /// Takes in a snapshot of `symbols`, the pairs [`Kept::needed`] gave for
@@ -147,19 +149,103 @@ impl Kept {
                 }
             }
         }
-        self.prices.retain(|asset, _| {
-            assets.contains(asset) && !self.unlisted.contains_key(&E::symbol(asset, "USDT"))
-        });
+        self.prune::<E>(assets);
         for asset in assets {
-            if let Some(&(last, open)) = snapshot.prices.get(&E::symbol(asset, "USDT")) {
-                self.prices.insert(asset.clone(), Price { last, open });
+            let symbol = E::symbol(asset, "USDT");
+            if let Some(&(last, open)) = snapshot.prices.get(&symbol)
+                && last.is_finite()
+                && last > 0.
+            {
+                self.quote(asset.clone(), Price { last, open }, false);
+            } else if let Some(receipt) = self.marks.get_mut(asset) {
+                receipt.cached = true;
             }
         }
+    }
+
+    fn quote(&mut self, asset: String, price: Price, live: bool) -> bool {
+        let mark = portfolio::PriceReceipt { at: now_ms() as u64, live, cached: false };
+        let prior = self.marks.insert(asset.clone(), mark);
+        self.prices.insert(asset, price) != Some(price)
+            || prior.is_none_or(|time| {
+                time.cached || time.live != live || mark.at.saturating_sub(time.at) >= 10_000
+            })
+    }
+
+    fn priced<E: Exchange>(&self) -> portfolio::Holdings {
+        let mut h =
+            portfolio::value(E::ID, self.ledger.balances(), self.ledger.positions(), &self.prices);
+        for (asset, source) in &mut h.pricing {
+            if let portfolio::Pricing::Market { receipt, .. } = source {
+                *receipt = self.marks.get(asset).copied();
+            }
+        }
+        for row in &mut h.positions {
+            row.settlement_stamp = self.marks.get(&row.position.pnl_asset).copied();
+        }
+        h.receipts = self.ledger.receipts();
+        h
+    }
+
+    fn fresh<E: Exchange>(&self, assets: &[String], live: &Live) -> bool {
+        let now = now_ms() as u64;
+        assets.iter().all(|asset| {
+            let symbol = E::symbol(asset, "USDT");
+            self.unlisted.contains_key(&symbol)
+                || (live.pairs.contains_key(&symbol)
+                    && self.marks.get(asset).is_some_and(|stamp| {
+                        !stamp.cached
+                            && stamp.at <= now
+                            && now - stamp.at <= LIVE_SILENCE.as_millis() as u64
+                    }))
+        })
     }
 }
 
 pub async fn run<E: Account>(app: App, mut control: watch::Receiver<FeedControl>) {
     let mut kept = Kept::default();
+    let mut owner = None;
+    loop {
+        let (epoch, key) = {
+            let current = control.borrow_and_update();
+            (current.account_epoch(E::ID), current.credentials.exchanges.get(&E::ID).cloned())
+        };
+        // Credentials own cached amounts. A connection owns only its
+        // requests, socket and pending flush. A coalesced watch update
+        // cannot let a pre-sleep or pre-removal reply cross either boundary.
+        if owner != Some(epoch.identity) {
+            kept = Kept::default();
+            owner = Some(epoch.identity);
+        } else {
+            for mark in kept.marks.values_mut() {
+                mark.cached = true;
+            }
+        }
+        let mut monitor = control.clone();
+        let replaced = monitor.wait_for(|next| next.account_epoch(E::ID) != epoch);
+        if let Some(key) = key {
+            tokio::select! {
+                biased;
+                result=replaced=>if result.is_err(){return;},
+                // A connection can change between polling the monitor and
+                // polling the session. Restart unless the channel was closed.
+                ()=session::<E>(&app,control.clone(),key,epoch,&mut kept)=>{
+                    if control.has_changed().is_err() {return;}
+                },
+            }
+        } else if replaced.await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn session<E: Account>(
+    app: &App,
+    mut control: watch::Receiver<FeedControl>,
+    key: ApiKey,
+    epoch: AccountEpoch,
+    kept: &mut Kept,
+) {
     let mut refreshed: Option<Instant> = None;
     let mut nudged = control.borrow().holdings_wanted;
     let mut live: Option<Live> = None;
@@ -167,155 +253,134 @@ pub async fn run<E: Account>(app: App, mut control: watch::Receiver<FeedControl>
     tokio::pin!(flush);
     let mut dirty = false;
     loop {
-        let wanted = Wanted::of::<E>(&control.borrow_and_update());
-        let Some(key) = wanted.key.clone() else {
-            kept = Kept::default();
-            refreshed = None;
-            live = None;
-            portfolio_changed(&app, |accounts| accounts.remove(&E::ID).is_some());
-            if control.changed().await.is_err() {
+        let (paused, window_open, nudge) = {
+            let current = control.borrow_and_update();
+            if current.account_epoch(E::ID) != epoch {
                 return;
             }
-            continue;
+            (current.paused != 0, current.holdings_open, current.holdings_wanted)
         };
-        // The total shows as pending until the first refresh.
-        portfolio_changed(&app, |accounts| match accounts.entry(E::ID) {
-            Entry::Vacant(slot) => {
-                slot.insert(portfolio::Account::new(E::ID));
-                true
-            }
-            Entry::Occupied(_) => false,
-        });
-        if !wanted.window_open || wanted.paused {
+        if !window_open || paused {
             live = None;
         }
-        let interval = if wanted.window_open { WINDOW_OPEN } else { BACKGROUND };
+        if paused {
+            dirty = false;
+            refreshed = None;
+        }
+        if nudge != nudged {
+            nudged = nudge;
+            if refreshed.is_some_and(|last| last.elapsed() >= FRESH) {
+                refreshed = None;
+            }
+        }
+        let interval = if window_open { WINDOW_OPEN } else { BACKGROUND };
         let due = refreshed.map_or_else(Instant::now, |at| at + interval);
-        if !wanted.paused && Instant::now() >= due {
-            refresh::<E>(&app, &key, &mut kept, live.as_ref()).await;
+        if !paused && Instant::now() >= due {
+            refresh::<E>(app, &key, kept, live.as_ref(), epoch).await;
             refreshed = Some(Instant::now());
             // The window is open: follow the held assets between refreshes.
             // Connecting is quick; a failure just leaves the snapshots.
-            let symbols = kept.needed::<E>().1;
-            if wanted.window_open && live.as_ref().is_none_or(|l| l.symbols != symbols) {
-                live = Live::open::<E>(symbols).await;
+            let (assets, symbols) = kept.needed::<E>();
+            let needed = {
+                let next = control.borrow();
+                next.account_epoch(E::ID) == epoch && next.holdings_open && next.paused == 0
+            };
+            if needed && live.as_ref().is_none_or(|l| l.symbols != symbols) {
+                live = Live::open::<E>(symbols, &assets).await;
             }
             continue;
         }
         tokio::select! {
-            () = sleep_until(due), if !wanted.paused => {}
-            changed = control.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-                let now = control.borrow().clone();
-                let fresh = refreshed.is_some_and(|at| at.elapsed() < FRESH);
-                if now.holdings_wanted != nudged {
-                    nudged = now.holdings_wanted;
-                    if !fresh {
-                        refreshed = None;
-                    }
-                }
-                let next = Wanted::of::<E>(&now);
-                if next.key != wanted.key {
-                    kept = Kept::default();
-                    refreshed = None;
-                } else if next.window_open && !wanted.window_open && !fresh {
-                    refreshed = None;
-                }
-            }
+            ()=sleep_until(due),if !paused=>{}
+            changed = control.changed() => if changed.is_err() {return;},
             tick = Live::next::<E>(&mut live) => match tick {
                 Some((asset, price)) => {
-                    if kept.prices.get(&asset) != Some(&price) {
-                        kept.prices.insert(asset, price);
-                        if !dirty {
-                            dirty = true;
-                            flush.as_mut().reset(Instant::now() + LIVE_FLUSH);
-                        }
+                    if kept.quote(asset,price,true) && !dirty {
+                        dirty = true;
+                        flush.as_mut().reset(Instant::now() + LIVE_FLUSH);
                     }
                 }
                 None => live = None,
             },
             () = &mut flush, if dirty => {
                 dirty = false;
-                revalue::<E>(&app, &kept);
+                revalue::<E>(app, kept,epoch);
             }
         }
     }
 }
 
-async fn refresh<E: Account>(app: &App, key: &ApiKey, kept: &mut Kept, live: Option<&Live>) {
-    let savings_due = kept.savings.as_ref().is_none_or(|(at, _)| at.elapsed() >= SAVINGS);
-    let savings = async { if savings_due { Some(E::savings(key).await) } else { None } };
-    let (trading, savings) = tokio::join!(E::trading(key), savings);
-    // Why the total misses the funding and earn balances, when it does.
-    let mut partial = None;
-    match savings {
-        Some(Ok(balances)) => kept.savings = Some((Instant::now(), balances)),
-        Some(Err(e)) => {
-            log::warn!("{} savings: {e}", E::ID.key());
-            // The last read stands in while there is one; a refusal (a key
-            // without the permission) leaves them out without a word.
-            if kept.savings.is_none() && e.transient() {
-                partial = Some(e.to_string());
-            }
-        }
-        None => {}
+async fn refresh<E: Account>(
+    app: &App,
+    key: &ApiKey,
+    kept: &mut Kept,
+    live: Option<&Live>,
+    epoch: AccountEpoch,
+) {
+    let savings_due = kept.savings_checked.is_none_or(|at| at.elapsed() >= SAVINGS);
+    let savings = async { if savings_due { E::savings(key).await } else { Vec::new() } };
+    let (trading, savings) = tokio::join!(E::trading(key, &mut kept.catalog), savings);
+    if savings_due {
+        kept.savings_checked = Some(Instant::now());
     }
-    let (mut balances, positions) = match trading {
-        Ok(trading) => trading,
-        Err(e) => {
-            log::warn!("{} holdings: {e}", E::ID.key());
-            let error = e.to_string();
-            portfolio_changed(app, |accounts| {
-                let account =
-                    accounts.entry(E::ID).or_insert_with(|| portfolio::Account::new(E::ID));
-                let changed = account.error.as_ref() != Some(&error);
-                account.error = Some(error);
-                account.checked = Some(now_ms());
-                changed
-            });
-            return;
-        }
-    };
-    if let Some((_, savings)) = &kept.savings {
-        balances.extend(savings.iter().cloned());
-    }
-    kept.balances = balances;
-    kept.positions = positions;
+    let checked = now_ms() as u64;
+    kept.ledger.apply(trading.into_iter().chain(savings), checked);
     kept.unlisted.retain(|_, since| since.elapsed() < UNLISTED);
     let (assets, symbols) = kept.needed::<E>();
+    kept.prune::<E>(&assets);
     // A live socket already carrying every needed pair has fresher prices
     // than a snapshot would.
-    let covered = live.is_some_and(|l| symbols.iter().all(|s| l.symbols.contains(s)));
+    let covered = live.is_some_and(|l| kept.fresh::<E>(&assets, l));
     if !covered {
         match quotes::snapshot::<E>(&symbols).await {
             Ok(snapshot) => kept.take::<E>(&assets, &symbols, &snapshot),
-            Err(e) => log::warn!("{} prices: {e}", E::ID.key()),
+            Err(e) => {
+                log::warn!("{} prices: {e}", E::ID.key());
+                for mark in kept.marks.values_mut() {
+                    mark.cached = true;
+                }
+            }
         }
     }
-    let holdings = portfolio::value(E::ID, &kept.balances, &kept.positions, &kept.prices);
-    let updated = now_ms();
-    portfolio_changed(app, |accounts| {
-        let account = accounts.entry(E::ID).or_insert_with(|| portfolio::Account::new(E::ID));
+    let holdings = kept.priced::<E>();
+    portfolio_changed(app, E::ID, epoch, |account| {
         account.holdings = Some(holdings);
-        account.updated = Some(updated);
-        account.checked = Some(updated);
-        account.error = partial;
+        account.updated = kept.ledger.updated;
+        account.checked = Some(checked as f64);
+        account.error = kept.ledger.error.clone();
         true
     });
 }
 
 /// Prices moved: the same balances, valued again.
-fn revalue<E: Account>(app: &App, kept: &Kept) {
-    let holdings = portfolio::value(E::ID, &kept.balances, &kept.positions, &kept.prices);
-    portfolio_changed(app, |accounts| match accounts.get_mut(&E::ID) {
-        Some(account) if account.holdings.is_some() => {
-            account.holdings = Some(holdings);
-            true
+fn revalue<E: Account>(app: &App, kept: &Kept, epoch: AccountEpoch) {
+    let holdings = kept.priced::<E>();
+    portfolio_changed(app, E::ID, epoch, |account| {
+        if account.holdings.is_none() {
+            return false;
         }
-        _ => false,
+        account.holdings = Some(holdings);
+        true
     });
+}
+
+// Decode the exact instrument id subscribed by the provider. In
+// particular BTC-USDT on OKX and BTCUSDT on Binance both value BTC.
+fn targets<E: Exchange>(assets: &[String], symbols: &[String]) -> HashMap<String, String> {
+    assets
+        .iter()
+        .filter_map(|asset| {
+            let symbol = E::symbol(asset, "USDT");
+            symbols.contains(&symbol).then(|| (symbol, asset.clone()))
+        })
+        .collect()
+}
+
+fn live_mark<E: Exchange>(pairs: &HashMap<String, String>, text: &str) -> Option<(String, Price)> {
+    let tick = E::quote(text)?;
+    let asset = pairs.get(tick.symbol.as_ref())?;
+    (tick.last.is_finite() && tick.last > 0.)
+        .then(|| (asset.clone(), Price { last: tick.last, open: tick.open }))
 }
 
 /// A socket following the held assets' tickers while the holdings window is
@@ -323,6 +388,7 @@ fn revalue<E: Account>(app: &App, kept: &Kept) {
 struct Live {
     /// The pairs it subscribed to.
     symbols: Vec<String>,
+    pairs: HashMap<String, String>,
     socket: net::Socket,
     keepalive: Interval,
     /// When the last frame arrived.
@@ -330,7 +396,7 @@ struct Live {
 }
 
 impl Live {
-    async fn open<E: Exchange>(symbols: Vec<String>) -> Option<Self> {
+    async fn open<E: Exchange>(symbols: Vec<String>, assets: &[String]) -> Option<Self> {
         if symbols.is_empty() {
             return None;
         }
@@ -339,7 +405,8 @@ impl Live {
                 log::debug!("{} holdings follow {} pairs live", E::ID.key(), symbols.len());
                 let mut keepalive = interval_at(Instant::now() + KEEPALIVE, KEEPALIVE);
                 keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                Some(Self { symbols, socket, keepalive, heard: Instant::now() })
+                let pairs = targets::<E>(assets, &symbols);
+                Some(Self { symbols, pairs, socket, keepalive, heard: Instant::now() })
             }
             Err(e) => {
                 log::warn!("{} live prices: {e}", E::ID.key());
@@ -362,12 +429,8 @@ impl Live {
                     this.heard = Instant::now();
                     match message {
                         Some(Ok(Message::Text(text))) => {
-                            if let Some(tick) = E::quote(&text)
-                                && tick.last.is_finite()
-                                && let Some(asset) = tick.symbol.strip_suffix("USDT").map(str::to_owned)
-                                    .or_else(|| tick.symbol.strip_suffix("-USDT").map(str::to_owned))
-                            {
-                                return Some((asset, Price { last: tick.last, open: tick.open }));
+                            if let Some(mark)=live_mark::<E>(&this.pairs,&text) {
+                                return Some(mark);
                             }
                         }
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
@@ -387,16 +450,22 @@ impl Live {
     }
 }
 
-/// Applies `change` to the accounts; when it says something changed, the bar
-/// and the holdings window follow.
+/// Publication takes the same lock as a change to the identity. The epoch
+/// guard closes the race even if a future completed on the cancelling poll.
 fn portfolio_changed(
     app: &App,
-    change: impl FnOnce(&mut BTreeMap<ProviderId, portfolio::Account>) -> bool,
+    provider: ProviderId,
+    epoch: AccountEpoch,
+    change: impl FnOnce(&mut portfolio::Account) -> bool,
 ) {
     let shared = app.shared();
     {
         let mut model = shared.model();
-        if !change(&mut model.accounts) {
+        let control = shared.control.borrow();
+        if control.account_epoch(provider) != epoch || control.paused != 0 {
+            return;
+        }
+        if !model.accounts.get_mut(&provider).is_some_and(change) {
             return;
         }
     }
@@ -457,6 +526,118 @@ mod tests {
     fn snapshot(prices: &[(&str, f64)], whole: bool) -> quotes::Snapshot {
         let prices = prices.iter().map(|&(s, p)| (s.to_owned(), (p, p))).collect();
         quotes::Snapshot { prices, whole }
+    }
+
+    #[test]
+    fn a_late_snapshot_cannot_repopulate_a_removed_or_replaced_account() {
+        use crate::{credentials::Credentials, model::Shared};
+        use std::collections::BTreeMap;
+        let dir = tempfile::tempdir().unwrap();
+        let id = ProviderId::Okx;
+        let key = ApiKey { key: "fixture".into(), secret: "unused".into(), passphrase: None };
+        let configured =
+            Credentials { exchanges: BTreeMap::from([(id, key.clone())]), ..Default::default() };
+        let (shared, control) = Shared::new(
+            Default::default(),
+            dir.path().join("settings.json"),
+            configured,
+            dir.path().join("credentials.json"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let cx = gpui_kit::TestAppContext::single();
+        let app = cx.update(|cx| App::new(cx, runtime.handle().clone(), shared));
+        let epoch = control.borrow().account_epoch(id);
+        let publish = |version| {
+            portfolio_changed(&app, id, version, |a| {
+                a.holdings = Some(portfolio::Holdings::default());
+                true
+            })
+        };
+        publish(epoch);
+        assert!(app.shared().model().accounts[&id].holdings.is_some());
+        app.shared().edit_credentials(|c| c.exchanges.clear()).unwrap();
+        publish(epoch);
+        assert!(app.shared().model().accounts.is_empty());
+        app.shared()
+            .edit_credentials(|c| {
+                c.exchanges.insert(id, key);
+            })
+            .unwrap();
+        publish(epoch);
+        assert!(app.shared().model().accounts[&id].holdings.is_none());
+        let active = control.borrow().account_epoch(id);
+        assert_ne!(active, epoch);
+        app.shared().set_paused(1, true);
+        app.shared().set_paused(2, true);
+        app.shared().set_paused(2, false);
+        publish(control.borrow().account_epoch(id));
+        assert!(app.shared().model().accounts[&id].holdings.is_none());
+        app.shared().set_paused(1, false);
+        let awake = control.borrow().account_epoch(id);
+        assert_eq!(active.identity, awake.identity);
+        assert_ne!(active, awake);
+        publish(active);
+        assert!(app.shared().model().accounts[&id].holdings.is_none());
+        publish(awake);
+        assert!(app.shared().model().accounts[&id].holdings.is_some());
+    }
+
+    #[test]
+    fn a_closed_balance_does_not_resurrect_on_a_future_missing_quote() {
+        let mut k = Kept::default();
+        k.quote("BTC".into(), Price { last: 10., open: 8. }, true);
+        k.quote("ETH".into(), Price { last: 20., open: 19. }, true);
+        k.prune::<Binance>(&["BTC".into()]);
+        assert!(k.prices.contains_key("BTC") && k.marks.contains_key("BTC"));
+        assert!(!k.prices.contains_key("ETH") && !k.marks.contains_key("ETH"));
+    }
+
+    #[test]
+    fn a_live_mark_uses_the_subscribed_exchange_symbol_and_renews_the_same_balance() {
+        use crate::market::{bybit::Bybit, okx::Okx};
+        use crate::portfolio::{Pricing, Wallet};
+
+        fn check<E: Exchange>(text: &str) {
+            let mut kept = Kept::default();
+            kept.ledger.apply(
+                [Read::balances(
+                    portfolio::Segment::Spot,
+                    Ok(vec![Balance::new(Wallet::Spot, "BTC", 1.25)]),
+                )],
+                100,
+            );
+            let (assets, symbols) = kept.needed::<E>();
+            let id = E::symbol("BTC", "USDT");
+            let direct = E::ID.provider().usdt_pair("BTC").unwrap();
+            assert_eq!(direct.provider, E::ID);
+            assert_eq!(direct.symbol, id);
+            assert_eq!(direct.metadata().asset_id, "crypto:BTC");
+            kept.take::<E>(&assets, &symbols, &snapshot(&[(&id, 91.)], true));
+            kept.take::<E>(&assets, &symbols, &snapshot(&[], false));
+            let old = kept.priced::<E>();
+            assert_eq!(old.total, 113.75);
+            assert!(old.pricing["BTC"].receipt().unwrap().cached);
+            let routes = targets::<E>(&assets, &symbols);
+            let (asset, price) = live_mark::<E>(&routes, text).unwrap();
+            assert_eq!(asset, "BTC");
+            assert!(kept.quote(asset, price, true));
+            let next = kept.priced::<E>();
+            assert_eq!(next.total, 125.);
+            assert_eq!(next.change, 12.5);
+            assert!(matches!(next.pricing["BTC"], Pricing::Market { reference: Some(90.), .. }));
+            let mark = next.pricing["BTC"].receipt().unwrap();
+            assert!(mark.live && !mark.cached);
+            assert!(live_mark::<E>(&routes, &text.replace("BTC", "POTATO")).is_none());
+            assert!(live_mark::<E>(&routes, &text.replace("\"100\"", "\"0\"")).is_none());
+            assert!(live_mark::<E>(&routes, &text.replace("\"100\"", "\"NaN\"")).is_none());
+        }
+        check::<Okx>(
+            r#"{"arg":{"channel":"tickers","instId":"BTC-USDT"},"data":[{"instId":"BTC-USDT","last":"100","open24h":"90","high24h":"122","low24h":"83","vol24h":"42","volCcy24h":"123"}]}"#,
+        );
+        check::<Bybit>(
+            r#"{"topic":"tickers.BTCUSDT","data":{"symbol":"BTCUSDT","lastPrice":"100","prevPrice24h":"90","highPrice24h":"122","lowPrice24h":"83","volume24h":"42","turnover24h":"123"}}"#,
+        );
+        check::<Binance>(r#"{"data":{"s":"BTCUSDT","c":"100","o":"90"}}"#);
     }
 
     // repro: on a flaky link the pairs of OKX's earn balances (BTC, ETH) went

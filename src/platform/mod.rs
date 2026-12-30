@@ -31,6 +31,12 @@ mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
 
+pub fn open_url(url: &str) {
+    if !crate::app::offscreen() {
+        launch_url(url);
+    }
+}
+
 // The Windows code that makes no system calls, built for tests everywhere.
 #[cfg(all(test, not(windows)))]
 #[allow(dead_code)]

@@ -49,13 +49,18 @@ struct Painter<'a> {
     cx: &'a mut App,
     cache: &'a mut TextCache,
     origin: GpPoint<Pixels>,
+    clip: geometry::Rect,
     palette: Palette,
     decimals: usize,
     interval: f64,
     day_offset: i64,
 }
 
-pub struct PaintOptions {
+pub struct PaintOptions<'a> {
+    pub link: Option<(super::super::ruler::Reading, f32)>,
+    pub located: Option<(f64, f64)>,
+    pub decline: Option<super::super::panels::profile::Decline>,
+    pub marks: &'a [(f64, crate::alerts::Direction)],
     pub palette: Palette,
     pub interval: f64,
     pub decimals: usize,
@@ -70,6 +75,11 @@ impl Painter<'_> {
         point(self.origin.x + px(x as f32), self.origin.y + px(y as f32))
     }
     fn rect(&mut self, x: f64, y: f64, w: f64, h: f64, color: Hsla) {
+        let right = (x + w).min(self.clip.right());
+        let bottom = (y + h).min(self.clip.bottom());
+        let x = x.max(self.clip.x);
+        let y = y.max(self.clip.y);
+        let (w, h) = (right - x, bottom - y);
         if w > 0. && h > 0. {
             self.window.paint_quad(fill(
                 Bounds::new(self.p(x, y), size(px(w as f32), px(h as f32))),
@@ -78,7 +88,13 @@ impl Painter<'_> {
         }
     }
     fn rounded(&mut self, x: f64, y: f64, w: f64, h: f64, radius: f32, color: Hsla) {
-        if w > 0. && h > 0. {
+        if w > 0.
+            && h > 0.
+            && x + w >= self.clip.x
+            && x <= self.clip.right()
+            && y + h >= self.clip.y
+            && y <= self.clip.bottom()
+        {
             self.window.paint_quad(quad(
                 Bounds::new(self.p(x, y), size(px(w as f32), px(h as f32))),
                 px(radius),
@@ -90,6 +106,7 @@ impl Painter<'_> {
         }
     }
     fn line(&mut self, a: Point, b: Point, color: Hsla, width: f32, dashed: bool) {
+        let Some((a, b)) = self.clip.clip(a, b) else { return };
         let mut path = PathBuilder::stroke(px(width));
         if dashed {
             path = path.dash_array(&[px(3.), px(3.)]);
@@ -144,7 +161,8 @@ impl Painter<'_> {
             Drawing::Fib { a, b, .. } => {
                 let (pa, pb) = (pos(*a), pos(*b));
                 let (x0, x1) = geometry::fib_span(pa, pb, plot);
-                let ys = geometry::fib_values(pa.y, pb.y);
+                let prices = geometry::fib_values(a.price, b.price);
+                let ys = prices.map(|price| map.y(price));
                 for i in 1..ys.len() {
                     let mut band = color;
                     band.a = 0.035 + 0.012 * i as f32;
@@ -153,16 +171,21 @@ impl Painter<'_> {
                 let mut swing = color;
                 swing.a = 0.35;
                 self.line(pa, pb, swing, 1., true);
+                let mut previous = None;
                 for (i, level) in FIB_LEVELS.iter().enumerate() {
                     let mut c = color;
                     c.a = if i == 0 || i == 6 { 0.85 } else { 0.55 };
                     self.line(Point { x: x0, y: ys[i] }, Point { x: x1, y: ys[i] }, c, 1., false);
-                    let label = format!(
-                        "{}  {}",
-                        level,
-                        format::price(a.price + (b.price - a.price) * level, self.decimals)
-                    );
-                    self.text(label, x0 + 6., ys[i] - 15., color, 10.);
+                    if !(plot.y + 12. ..=plot.bottom()).contains(&ys[i])
+                        || previous.is_some_and(|v: f64| (ys[i] - v).abs() < 13.)
+                        || x0 > x1 - 50.
+                    {
+                        continue;
+                    }
+                    previous = Some(ys[i]);
+                    let label =
+                        format!("{}  {}", level, format::measured_value(prices[i], self.decimals));
+                    self.text(label, x0.max(plot.x) + 6., ys[i] - 15., color, 10.);
                 }
             }
             Drawing::Measure { a, b, .. } => {
@@ -182,9 +205,10 @@ impl Painter<'_> {
                     self.line(p, q, border, 1., false);
                 }
                 let change = b.price - a.price;
-                let pct = if a.price > 0. { change / a.price * 100. } else { 0. };
+                let pct = format::change_pct(b.price, a.price)
+                    .map_or_else(|| "—".into(), format::measured_pct);
                 let bars = ((b.time - a.time).abs() / self.interval).round();
-                let one = format!("{pct:+.2}%  {}", format::signed(change, self.decimals));
+                let one = format!("{pct}  {}", format::measured_delta(change, self.decimals));
                 let count = bars as u64;
                 let label = if count == 1 {
                     t!("chart.barsOne", count = count).to_string()
@@ -219,20 +243,28 @@ impl Painter<'_> {
         if dashed {
             path = path.dash_array(&[px(2.), px(4.)]);
         }
-        let mut started = false;
+        let mut previous = None;
+        let mut pen = None;
         for i in range.start..range.end.min(values.len()) {
             if !values[i].is_finite() {
+                previous = None;
                 continue;
             }
-            let p = self.p(map.x(candles[i].time + self.interval / 2.), map.y(values[i]));
-            if started {
-                path.line_to(p);
-            } else {
-                path.move_to(p);
-                started = true;
+            let next =
+                Point { x: map.x(candles[i].time + self.interval / 2.), y: map.y(values[i]) };
+            if let Some(prev) = previous.replace(next)
+                && let Some((a, b)) = self.clip.clip(prev, next)
+            {
+                if Some(a) != pen {
+                    path.move_to(self.p(a.x, a.y));
+                }
+                path.line_to(self.p(b.x, b.y));
+                pen = Some(b);
             }
         }
-        if started && let Ok(path) = path.build() {
+        if pen.is_some()
+            && let Ok(path) = path.build()
+        {
             self.window.paint_path(path, color);
         }
     }
@@ -242,13 +274,24 @@ pub fn paint(
     bounds: Bounds<Pixels>,
     frame: Frame,
     analysis: &Analysis,
-    options: PaintOptions,
+    options: PaintOptions<'_>,
     cache: &mut TextCache,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let PaintOptions { palette, interval, decimals, day_offset, panning, cost } = options;
-    let map = geometry::mapping(&frame);
+    let PaintOptions {
+        link,
+        palette,
+        interval,
+        decimals,
+        day_offset,
+        panning,
+        cost,
+        marks,
+        decline,
+        located,
+    } = options;
+    let map = geometry::dated(&frame, analysis.candles());
     let plot = map.plot();
     if plot.w <= 0. || plot.h <= 0. {
         return;
@@ -258,6 +301,7 @@ pub fn paint(
         cx,
         cache,
         origin: bounds.origin,
+        clip: geometry::Rect { x: 0., y: 0., w: frame.width, h: frame.height },
         palette,
         decimals,
         interval,
@@ -270,12 +314,29 @@ pub fn paint(
             cx: p.cx,
             cache: p.cache,
             origin: p.origin,
+            clip: plot,
             palette,
             decimals,
             interval,
             day_offset,
         };
         let candles = analysis.candles();
+        if let Some((start, end)) = located
+            && start <= frame.right
+            && end + interval >= frame.left
+            && analysis.index_of(start).is_some()
+            && analysis.index_of(end).is_some()
+        {
+            let a = map.x(start);
+            let b = map.x(end + interval);
+            let ink = palette.glow;
+            p.rect(a, plot.y, b - a, plot.h, ink.opacity(0.069));
+            p.rect(a, plot.y, b - a, 1.6, ink.opacity(0.85));
+            for x in [a, b] {
+                p.rect(x - 0.35, plot.y, 0.7, plot.h, ink.opacity(0.42));
+                p.rect(x - 0.8, plot.y, 1.6, 10., ink);
+            }
+        }
         let from = candles.partition_point(|c| c.time + interval < frame.left).saturating_sub(1);
         let to =
             (candles.partition_point(|c| c.time <= frame.right + interval) + 1).min(candles.len());
@@ -343,10 +404,88 @@ pub fn paint(
             p.drawing(&d, &map, true, true, true);
         }
     });
+    if let Some(d) = decline.filter(|d| d.percentage > 0.) {
+        let xy = |c: crate::market::Candle| Point {
+            x: map.x(c.time + interval / 2.),
+            y: map.y(c.close),
+        };
+        let a = xy(d.peak);
+        let b = xy(d.trough);
+        let end = d.recovery.map_or(plot.right(), |c| xy(c).x);
+        let cool = palette.glow;
+        let warm = palette.brass;
+        p.rect(a.x, plot.y, b.x - a.x, plot.h, warm.opacity(0.09));
+        p.rect(b.x, plot.y, end - b.x, plot.h, cool.opacity(0.045));
+        p.line(a, Point { x: end, y: a.y }, cool.opacity(0.82), 1.1, true);
+        p.line(Point { x: b.x, y: a.y }, b, warm.opacity(0.94), 1.2, true);
+        let mut highlight = |pt: Point, color: Hsla| {
+            p.rounded(pt.x - 5., pt.y - 5., 10., 10., 5., palette.background);
+            p.rounded(pt.x - 3.2, pt.y - 3.2, 6.4, 6.4, 3.2, color);
+        };
+        highlight(a, cool);
+        highlight(b, warm);
+        if let Some(c) = d.recovery {
+            highlight(xy(c), cool);
+        }
+        let label = format!("−{:.2}%", d.percentage);
+        let width = f64::from(f32::from(
+            p.cache.line(label.clone(), palette.background, 11., p.window).width,
+        )) + 12.;
+        p.tag(label, (b.x + 5.).min(plot.right() - width), (a.y + b.y) * 0.5, warm);
+    }
+    // Amber flags use the left rail. The quote and the cursor own the
+    // right axis. Nearby alerts still mark their price, but only one gets
+    // a caption. In a cluster, favour the one under the crosshair.
+    let mut previous = plot.y - 14.;
+    let hover = analysis
+        .pointer
+        .filter(|&pt| plot.contains(pt))
+        .and_then(|pt| {
+            marks
+                .iter()
+                .map(|(v, _)| (*v, (map.y(*v) - pt.y).abs()))
+                .filter(|(_, delta)| *delta < 6.)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        })
+        .map(|a| a.0);
+    for &(price, direction) in marks {
+        let y = map.y(price);
+        if !(plot.y..=plot.bottom()).contains(&y) {
+            continue;
+        }
+        let hot = hover == Some(price);
+        let up = direction == crate::alerts::Direction::Above;
+        let sign = if up { -1. } else { 1. };
+        let ink = palette.brass;
+        let x = plot.x + 1.;
+        p.line(
+            Point { x, y },
+            Point { x: plot.right(), y },
+            ink.opacity(if hot { 0.68 } else { 0.27 }),
+            0.86,
+            true,
+        );
+        p.line(Point { x: x - 5., y }, Point { x, y: y + sign * 4. }, ink, 1.1, false);
+        p.line(Point { x, y: y + sign * 4. }, Point { x: x + 5., y }, ink, 1.1, false);
+        if !hot
+            && (y - previous < 16.
+                || hover.is_some_and(|v| (map.y(v) - y).abs() < 16.)
+                || cost.is_some_and(|v| (map.y(v) - y).abs() < 19.)
+                || (!analysis.series.is_empty() && y < plot.y + 17.))
+        {
+            continue;
+        }
+        let text = format::threshold(price, u8::try_from(decimals).ok());
+        let caption = p.cache.line(text.clone(), ink, 10.5, p.window);
+        let w = f32::from(caption.width) as f64 + 8.;
+        p.rounded(x + 7., y - 8., w, 16., 3., palette.plot.alpha(if hot { 1. } else { 0.87 }));
+        p.text(text, x + 11., y - 7., ink, 10.5);
+        previous = y;
+    }
     if let Some(cost) = cost {
         let y = map.y(cost);
         if (plot.y..=plot.bottom()).contains(&y) {
-            let color = palette.amber;
+            let color = palette.mint;
             p.line(
                 Point { x: plot.x, y },
                 Point { x: plot.right(), y },
@@ -354,20 +493,8 @@ pub fn paint(
                 1.,
                 true,
             );
-            p.text(t!("chart.costBasis").to_owned(), plot.x + 6., y - 15., color, 10.);
-            p.tag(format::price(cost, decimals), plot.right() + 3., y, color);
-        }
-    }
-    for drawing in &analysis.drawings {
-        if let Drawing::Level { price, .. } = drawing {
-            let color = if analysis.selected.as_deref() == Some(drawing.id()) {
-                palette.glow
-            } else {
-                palette.violet
-            };
-            let y = map.y(*price);
-            if (plot.y..=plot.bottom()).contains(&y) {
-                p.tag(format::price(*price, decimals), plot.right() + 3., y, color);
+            if hover.is_none_or(|v| (map.y(v) - y).abs() >= 19.) {
+                p.text(t!("chart.costBasis").to_owned(), plot.x + 6., y - 15., color, 10.);
             }
         }
     }
@@ -382,7 +509,15 @@ pub fn paint(
             p.rounded(map.x(a.time) - 3., map.y(a.price) - 3., 6., 6., 3., palette.background);
         }
     }
-    if !panning
+    if let Some((reading, phase)) = link {
+        let mut plate = crate::ui::optics::Plate {
+            window: p.window,
+            bounds,
+            w: f32::from(bounds.size.width),
+            h: f32::from(bounds.size.height),
+        };
+        reading.paint(&mut plate, frame, &map, palette, phase, p.cx);
+    } else if !panning
         && !analysis.dragging()
         && let (Some(pointer), Some(snapped)) = (analysis.pointer, analysis.snapped)
         && plot.contains(pointer)
@@ -396,33 +531,42 @@ pub fn paint(
         if geometry::snapped_to_candle(&frame, snapped) {
             p.rounded(x - 3., y - 3., 6., 6., 3., palette.foreground);
         }
-        p.tag(format::price(snapped.price, decimals), plot.right() + 3., y, palette.foreground);
         if let Some(c) = frame.hover {
             let text = super::super::labels::candle_label(c.time, interval as u32, p.day_offset);
             let line = p.cache.line(text.clone(), palette.background, 11., p.window);
             let w = f32::from(line.width) as f64 + 12.;
             let left = (x - w / 2.).max(plot.x).min(plot.right() - w);
-            p.tag(text, left, plot.bottom() + 14., palette.foreground);
+            p.tag(text, left, frame.time_axis() + 14., palette.foreground);
         }
     }
-    let index = frame.hover.and_then(|c| analysis.index_of(c.time));
-    let mut x = plot.x + 8.;
-    for series in &analysis.series {
-        let color = match series.spec.id.as_str() {
-            "ma1" => palette.violet,
-            "ma2" => palette.amber,
-            "ma3" => palette.mint,
-            "boll" => palette.glow,
-            _ => palette.foreground,
-        };
-        p.rect(x, plot.y + 8., 6., 6., color);
-        x += 10.;
-        let value = index
-            .or_else(|| series.values.len().checked_sub(1))
-            .and_then(|i| series.values.get(i))
-            .filter(|v| v.is_finite())
-            .map_or_else(|| "—".to_owned(), |v| format::price(*v, decimals));
-        let text = format!("{} {}", series.spec.label(), value);
-        x += p.text(text, x, plot.y + 3., color, 11.) + 12.;
+    let index = match link {
+        Some((reading, _)) => reading.selected().and_then(|time| analysis.index_of(time)),
+        None => frame.hover.and_then(|c| analysis.index_of(c.time)),
+    };
+    if link.is_some() && index.is_none() {
+        return;
+    }
+    let mut x = plot.x + 6.;
+    let mut y = plot.y + 2.;
+    // Share the toolbar's colour assignment. Wrap readings on narrow
+    // windows before they meet the price axis.
+    if !analysis.series.is_empty() {
+        for reading in analysis.values_at(index) {
+            let color = super::super::toolbar::indicator_color(reading.spec, palette);
+            let value = reading
+                .value
+                .map_or_else(|| "—".to_owned(), |v| format::measured_value(v, decimals));
+            let text = format!("{} {}", reading.spec.label(), value);
+            let width =
+                f64::from(f32::from(p.cache.line(text.clone(), color, 11., p.window).width));
+            if x + width + 15. > plot.right() && x > plot.x + 6. {
+                x = plot.x + 6.;
+                y += 17.;
+            }
+            p.rounded(x - 3., y - 1., width + 15., 16., 4., palette.plot.alpha(0.81));
+            p.rect(x, y + 5., 5., 5., color);
+            p.text(text, x + 9., y, color, 11.);
+            x += width + 20.;
+        }
     }
 }

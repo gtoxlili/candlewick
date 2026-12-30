@@ -1,509 +1,745 @@
-//! The holdings: one number for everything synced and registered, how it
-//! splits, and the accounts, platforms and positions under it. A workspace
-//! shows it.
-
-pub mod summary;
+//! One locally valued book. The overview, allocation, contribution view,
+//! source ledger and per-asset audit all consume one snapshot per update.
 
 mod allocation;
-mod aside;
+pub(in crate::ui) use allocation::Instrument as CapitalLens;
 mod assets;
+mod detail;
 mod hero;
+use super::widgets::Ledger;
 pub mod registration;
-mod tiles;
+mod sources;
+pub mod summary;
+mod trial;
 
-#[cfg(all(target_os = "macos", feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub mod fixtures;
-
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    api,
-    app::App,
+    app::{App, Topic},
+    bar,
+    currency::{Currency, ExchangeRates},
     format,
-    portfolio::{self, Portfolio},
+    model::Instrument,
+    portfolio::{self, Asset, Portfolio},
+    ui::{
+        self,
+        optics::{self, Reveal},
+        prism::Prism,
+        theme::Palette,
+        widgets,
+    },
+    window::{self, Route},
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, Hsla, IntoElement, ParentElement, Render, SharedString,
-    Styled, Task, UniformListScrollHandle, Window,
-    component::{Sizable as _, button::Button, button::ButtonVariants as _},
+    AnyElement, ClickEvent, Context, Div, EventEmitter, FontWeight, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, KeyUpEvent, ParentElement, Pixels, Render, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, Window,
+    assets::IconName,
+    component::{
+        Icon, Sizable as _,
+        button::{Button, ButtonVariants as _},
+        scroll::ScrollableElement as _,
+        tooltip::Tooltip,
+    },
     div,
     prelude::FluentBuilder as _,
     px,
 };
+use std::{collections::HashMap, sync::Arc};
+use summary::{Series, Sort};
 
-use super::{observe, theme::Palette, widgets};
+pub enum Explore {
+    Trial(portfolio::trial::Start),
+    CloseTrial,
+    Overview,
+    Changes,
+    Asset(String),
+    Symbol(Instrument, Option<ui::chart::Bookmark>),
+}
 
-/// Numbers this recent count as live: the dot by the title and at the end of
-/// the allocation bar stays lit.
-const LIVE_MS: f64 = 20_000.;
-
-/// Which list the aside shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Assets,
     Accounts,
     Positions,
 }
 
-/// Everything the window draws that only changes when the portfolio, the
-/// language or the list controls change, laid out ahead of rendering.
-struct Derived {
-    shares: Vec<summary::Share>,
-    figures: summary::Figures,
-    insight: Option<Vec<summary::InsightPart>>,
-    rows: std::sync::Arc<Vec<assets::Row>>,
-    /// Any asset reports a cost, so the list has a cost column.
-    costed: bool,
-    small: SmallAssets,
-    several: bool,
+struct Book {
+    funds: Portfolio,
+    requested: Currency,
+    rates: ExchangeRates,
+    note: Option<String>,
+    trace: Option<detail::Trace>,
 }
 
-/// The assets folded away under the list.
-#[derive(Clone, Copy, Default)]
-struct SmallAssets {
-    count: usize,
-    value: f64,
-}
-
-/// Below this width the accounts and positions take the list's place
-/// behind a switch, instead of a column beside it.
-const ASIDE_WIDTH: f32 = 860.;
-
-pub struct HoldingsView {
-    app: App,
-    width: f32,
-    /// In a narrow layout: the accounts and positions show instead of the list.
-    accounts_shown: bool,
-    portfolio: std::sync::Arc<Portfolio>,
-    sort: summary::Sort,
-    show_small: bool,
-    tab: Tab,
-    derived: Derived,
-    assets_scroll: UniformListScrollHandle,
-    live_dot: Entity<allocation::LiveDot>,
-    /// The hero number flashes on every new total; `generation` remounts the
-    /// animation, `down` picks its color.
-    flash: (usize, Option<bool>),
-    _observers: Vec<Task<()>>,
-    stale_timer: Option<Task<()>>,
-}
-
-impl HoldingsView {
-    pub fn new(app: App, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let _ = window;
-        let mut observers = Vec::new();
-        observers.push(observe(&app, crate::app::Topic::Portfolio, cx, |view, cx| {
-            let next = api::get_portfolio(&view.app);
-            let moved = match (view.portfolio.total, next.total) {
-                _ if view.portfolio.valuation.currency != next.valuation.currency
-                    || view.portfolio.valuation.rate != next.valuation.rate =>
-                {
-                    view.flash = (view.flash.0 + 1, None);
-                    None
-                }
-                (Some(before), Some(now)) if before != now => Some(now < before),
-                _ => None,
-            };
-            if let Some(down) = moved {
-                view.flash = (view.flash.0 + 1, Some(down));
-            }
-            view.portfolio = std::sync::Arc::new(next);
-            view.recompute();
-            view.schedule_stale_check(cx);
-        }));
-        observers.push(observe(&app, crate::app::Topic::Locale, cx, |view, _| {
-            view.recompute();
-        }));
-        let dot_app = app.clone();
-        let live_dot = cx.new(|_| allocation::LiveDot::new(dot_app));
-        let portfolio = std::sync::Arc::new(api::get_portfolio(&app));
-        let mut view = Self {
-            width: f32::MAX,
-            accounts_shown: false,
-            portfolio,
-            sort: summary::Sort::Value,
-            show_small: false,
-            tab: Tab::Accounts,
-            derived: Derived {
-                shares: Vec::new(),
-                figures: summary::Figures {
-                    risk: 0.,
-                    cash: 0.,
-                    positions_pnl: None,
-                    positions_change: 0.,
-                },
-                insight: None,
-                rows: std::sync::Arc::new(Vec::new()),
-                costed: false,
-                small: SmallAssets::default(),
-                several: false,
-            },
-            assets_scroll: UniformListScrollHandle::new(),
-            live_dot,
-            flash: (0, None),
-            app,
-            _observers: observers,
-            stale_timer: None,
-        };
-        view.recompute();
-        view.schedule_stale_check(cx);
-        view
+impl Book {
+    fn read(app: &App, override_unit: Option<Currency>, asset: Option<&str>) -> Self {
+        let model = app.shared().model();
+        let requested = override_unit.unwrap_or(model.settings.currency);
+        let funds = model.portfolio_in(requested);
+        let note = bar::Indicator::portfolio(&model, &funds).note;
+        let trace = asset.map(|key| detail::Trace::of(&model, &funds, key));
+        Self { funds, requested, rates: model.exchange_rates.clone(), note, trace }
     }
+}
 
-    /// Schedules a single wake-up at `latest + LIVE_MS` so the freshness indicator
-    /// transitions from `Live` to `Stale` without a 1 Hz polling loop when idle.
-    fn schedule_stale_check(&mut self, cx: &mut Context<Self>) {
-        let now = portfolio::now_ms();
-        let latest =
-            self.portfolio.accounts.iter().filter_map(|account| account.updated).fold(0., f64::max);
-        let live = latest > 0. && now - latest < LIVE_MS;
-        if self.live_dot.read(cx).live != live {
-            self.live_dot.update(cx, |dot, cx| {
-                dot.live = live;
-                cx.notify();
-            });
-        }
-        self.stale_timer = if live {
-            let remaining_ms = (latest + LIVE_MS - now).max(50.);
-            let delay = std::time::Duration::from_secs_f64(remaining_ms / 1000.);
-            Some(cx.spawn(async move |view, cx| {
-                cx.background_executor().timer(delay).await;
-                let _ = view.update(cx, |this, cx| {
-                    this.schedule_stale_check(cx);
-                    cx.notify();
-                });
-            }))
+struct Overview {
+    shares: Vec<summary::Share>,
+    series: HashMap<String, Series>,
+    figures: summary::Figures,
+    sources: Vec<sources::Line>,
+    drivers: Vec<summary::Driver>,
+    unpriced: usize,
+    costed: bool,
+    rows: Arc<Vec<assets::Row>>,
+    dust: usize,
+    first_dust: Option<usize>,
+    dust_value: f64,
+}
+
+impl Overview {
+    fn new(funds: &Portfolio, sort: Sort, all: bool, pending: bool) -> Self {
+        let assets = &funds.assets;
+        let series: HashMap<String, Series> =
+            assets.iter().map(|a| a.id.clone()).zip(summary::series(assets)).collect();
+        let figures = summary::figures(funds);
+        let listed = summary::listed(assets, sort, all, funds.valuation.rate);
+        let several = funds.accounts.len() > 1 || !funds.manual_holdings.is_empty();
+        let stale: std::collections::HashSet<_> = funds
+            .manual_holdings
+            .iter()
+            .filter(|v| v.price_cached || v.conversion_cached)
+            .map(|v| v.metadata.asset_id.as_str())
+            .chain(funds.accounts.iter().flat_map(|a| a.cached_assets.iter().map(String::as_str)))
+            .collect();
+        let failed: std::collections::HashSet<_> =
+            funds.accounts.iter().filter(|v| v.error.is_some()).map(|v| v.exchange).collect();
+        let gross = summary::positive(assets);
+        let widest = assets.iter().filter_map(|a| a.change).map(f64::abs).fold(0., f64::max);
+        let first_dust = if all {
+            listed.shown.iter().position(|a| summary::is_small(a, funds.valuation.rate))
         } else {
             None
         };
-    }
-
-    /// Lays out what rendering only reads. Runs when the portfolio changes,
-    /// when the language does, or when the list controls move.
-    fn recompute(&mut self) {
-        let portfolio = &self.portfolio;
-        let total = portfolio.total.unwrap_or(0.);
-        let listed = summary::listed(
-            &portfolio.assets,
-            self.sort,
-            self.show_small,
-            portfolio.valuation.rate,
-        );
-        let several = portfolio.accounts.len() > 1 || !portfolio.manual_holdings.is_empty();
-        let series: std::collections::HashMap<&str, summary::Series> =
-            summary::series(&portfolio.assets)
-                .into_iter()
-                .zip(portfolio.assets.iter())
-                .map(|(series, asset)| (asset.id.as_str(), series))
-                .collect();
-        let widest_move = portfolio
-            .assets
-            .iter()
-            .map(|asset| asset.change.unwrap_or(0.).abs())
-            .fold(0., f64::max)
-            .max(1.);
-        let mut rows = Vec::with_capacity(listed.shown.len());
-        for asset in &listed.shown {
-            let series = series.get(asset.id.as_str()).copied().unwrap_or(summary::Series::Rest);
-            rows.push(assets::Row::new(
-                asset,
-                series,
-                total,
-                widest_move,
-                self.sort,
-                several,
-                portfolio.valuation.currency.decimals(),
-            ));
-        }
-        self.derived = Derived {
-            shares: summary::allocation(&portfolio.assets, total),
-            figures: summary::figures(portfolio),
-            insight: summary::insight(portfolio),
-            rows: std::sync::Arc::new(rows),
-            costed: portfolio
-                .assets
-                .iter()
-                .any(|asset| asset.cost.is_some() || asset.pnl.is_some()),
-            small: SmallAssets {
-                count: listed.small.len(),
-                value: listed.small.iter().map(|asset| asset.value.unwrap_or(0.)).sum(),
-            },
-            several,
-        };
-    }
-
-    /// The state of the numbers: fresh and moving, being read, failed, or
-    /// past their time.
-    fn freshness(
-        accounts: &[crate::portfolio::AccountView],
-        now: f64,
-    ) -> (widgets::Status, String) {
-        let failed = accounts.iter().find(|account| account.error.is_some());
-        let loading =
-            accounts.iter().any(|account| account.updated.is_none() && account.error.is_none());
-        let latest = accounts.iter().filter_map(|account| account.updated).fold(0., f64::max);
-        if let Some(failed) = failed {
-            let exchange = aside::provider_name(failed.exchange);
-            return (widgets::Status::Error, t!("common.holdings.readFailed", exchange = exchange));
-        }
-        if loading {
-            return (widgets::Status::Busy, t!("common.holdings.reading").to_owned());
-        }
-        if latest > 0. {
-            let live = now - latest < LIVE_MS;
-            (
-                if live { widgets::Status::Live } else { widgets::Status::Stale },
-                t!("common.holdings.updated", time = format::clock(latest)),
-            )
-        } else {
-            (widgets::Status::Stale, String::new())
+        let unpriced = assets.iter().filter(|a| a.partial || a.value.is_none()).count();
+        let rows = listed
+            .shown
+            .into_iter()
+            .filter(|asset| !pending || unpriced == 0 || asset.partial || asset.value.is_none())
+            .map(|asset| {
+                let old = stale.contains(asset.id.as_str())
+                    || asset.held.iter().any(|held| {
+                        if let portfolio::HoldingSource::Exchange { exchange, .. } = held.source {
+                            failed.contains(&exchange)
+                        } else {
+                            false
+                        }
+                    });
+                assets::Row::new(
+                    asset,
+                    series[&asset.id],
+                    several,
+                    old,
+                    gross,
+                    widest,
+                    funds.valuation.currency,
+                )
+            })
+            .collect();
+        Self {
+            series,
+            figures,
+            sources: sources::group(funds),
+            drivers: summary::drivers(funds, figures.positions_change),
+            shares: summary::allocation(funds),
+            rows: Arc::new(rows),
+            costed: assets.iter().any(|asset| asset.cost.is_some() || asset.pnl.is_some()),
+            unpriced,
+            first_dust,
+            dust: listed.small.len(),
+            dust_value: listed.small.iter().filter_map(|a| a.value).sum(),
         }
     }
 }
 
+/// Each workspace owns its viewpoint, temporary currency and disclosure.
+/// The only write actions here lead to the explicit registration dialog.
+pub struct HoldingsView {
+    app: App,
+    book: Book,
+    overview: Overview,
+    unit: Option<Currency>,
+    trial: Option<Box<trial::Session>>,
+    inspected: Option<String>,
+    width: f32,
+    tab: Tab,
+    sort: Sort,
+    small: bool,
+    pending: bool,
+    scroll: UniformListScrollHandle,
+    account_scroll: UniformListScrollHandle,
+    trace_scroll: UniformListScrollHandle,
+    position_scroll: UniformListScrollHandle,
+    allocation: allocation::Instrument,
+    hover: Option<String>,
+    emphasis: Option<Series>,
+    flash: Option<(Reveal, bool)>,
+    entered: Reveal,
+    emblem: Prism,
+    focus: gpui_kit::FocusHandle,
+    _activation: Subscription,
+    _portfolio: Subscription,
+    _observers: Vec<Task<()>>,
+}
+
+impl EventEmitter<Explore> for HoldingsView {}
+
+/// Keep the viewpoint when a trip to a chart releases this view. No
+/// balances, quotes, estimates or account credentials live in history.
+pub(in crate::ui) struct Position {
+    unit: Option<Currency>,
+    tab: Tab,
+    sort: Sort,
+    small: bool,
+    pending: bool,
+    allocation: (f32, bool),
+    offsets: [Pixels; 4],
+}
+
 impl HoldingsView {
-    /// The workspace laid the holdings out `width` wide.
-    pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        if (width < ASIDE_WIDTH) != (self.width < ASIDE_WIDTH) {
-            cx.notify();
-        }
-        self.width = width;
+    fn lists(&self) -> [&UniformListScrollHandle; 4] {
+        [&self.scroll, &self.trace_scroll, &self.account_scroll, &self.position_scroll]
     }
 
-    /// The freshness of the numbers and the command to register a holding,
-    /// for the title bar.
-    pub fn title_items(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::current(&self.app, cx);
-        let status = (!self.portfolio.accounts.is_empty()).then(|| {
-            let (status, text) = Self::freshness(&self.portfolio.accounts, portfolio::now_ms());
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px_2()
-                .text_size(px(12.))
-                .text_color(palette.muted)
-                .child(widgets::status_dot(status, palette))
-                .child(super::tabular(div().whitespace_nowrap().child(text)))
+    pub(in crate::ui) fn position(&self) -> Position {
+        Position {
+            unit: self.unit,
+            tab: self.tab,
+            sort: self.sort,
+            small: self.small,
+            pending: self.pending,
+            allocation: self.allocation.pose(),
+            offsets: self.lists().map(|list| list.0.borrow().base_handle.offset().y),
+        }
+    }
+
+    pub(in crate::ui) fn restore(&mut self, pos: Position, cx: &mut Context<Self>) {
+        self.tab = pos.tab;
+        self.unit = pos.unit;
+        self.sort = pos.sort;
+        self.small = pos.small;
+        self.pending = pos.pending;
+        self.allocation.restore(pos.allocation, cx);
+        self.refresh(false, cx);
+        for (list, y) in self.lists().into_iter().zip(pos.offsets) {
+            list.0.borrow().base_handle.set_offset(gpui_kit::point(px(0.), y));
+        }
+    }
+
+    pub fn new(app: App, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        let portfolio = ui::while_visible(&app, Topic::Portfolio, w, cx, |this, cx| {
+            this.refresh(true, cx);
+            cx.notify();
         });
+        let observers = [Topic::Locale, Topic::Settings].map(|topic| {
+            ui::observe(&app, topic, cx, |this: &mut Self, cx| this.refresh(false, cx))
+        });
+        let focus = cx.focus_handle();
+        w.focus(&focus, cx);
+        let activation = cx.observe_window_activation(w, |this: &mut Self, w, cx| {
+            if !w.is_window_active() {
+                this.allocation.deactivate(cx);
+                if let Some(trial) = &mut this.trial {
+                    trial.deactivate(cx);
+                }
+            }
+        });
+        let book = Book::read(&app, None, None);
+        let overview = Overview::new(&book.funds, Sort::Value, false, false);
+        Self {
+            app,
+            book,
+            overview,
+            unit: None,
+            trial: None,
+            inspected: None,
+            width: f32::from(w.viewport_size().width),
+            tab: Tab::Assets,
+            sort: Sort::Value,
+            small: false,
+            pending: false,
+            scroll: UniformListScrollHandle::new(),
+            trace_scroll: UniformListScrollHandle::new(),
+            account_scroll: UniformListScrollHandle::new(),
+            position_scroll: UniformListScrollHandle::new(),
+            allocation: allocation::Instrument::new(cx),
+            hover: None,
+            emphasis: None,
+            flash: None,
+            entered: Reveal::start(cx),
+            emblem: Prism::default(),
+            focus,
+            _activation: activation,
+            _portfolio: portfolio,
+            _observers: observers.into(),
+        }
+    }
+
+    fn refresh(&mut self, market: bool, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.trial {
+            if session.invalidated(&self.app) {
+                session.reload(&self.app, false, cx);
+            }
+            return;
+        }
+        let next = Book::read(&self.app, self.unit, self.inspected.as_deref());
+        let prior = &self.book.funds;
+        if market && prior.valuation == next.funds.valuation && prior.partial == next.funds.partial
+        {
+            if let (Some(a), Some(b)) = (prior.total, next.funds.total)
+                && (a - b).abs() >= 10_f64.powi(-(prior.valuation.currency.decimals() as i32)) * 0.5
+            {
+                self.flash = Some((Reveal::start(cx), b > a));
+            }
+        } else {
+            self.flash = None;
+        }
+        self.book = next;
+        self.rebuild();
+        cx.notify();
+    }
+
+    fn rebuild(&mut self) {
+        self.overview = Overview::new(&self.book.funds, self.sort, self.small, self.pending);
+        self.pending &= self.overview.unpriced > 0;
+        if self.hover.as_ref().is_some_and(|id| !self.overview.series.contains_key(id)) {
+            self.hover = None;
+        }
+    }
+
+    pub(in crate::ui) fn commands(&self) -> crate::ui::keymap::Deck {
+        use crate::ui::keymap::{Deck, Input::*};
+        let mut d = Deck::new(t!("workspace.holdings"));
+
+        if self.trial.is_some() {
+            return self.trial_controls();
+        }
+        if self.inspected.is_some() {
+            d.add(Tap(primary!("0")), t!("workspace.holdings"));
+        } else if !self.overview.rows.is_empty() {
+            if self.tab == Tab::Assets {
+                d.add(Pair("up", "down"), t!("map.asset"));
+                if self.hover.is_some() {
+                    d.add(Tap("enter"), t!("capital.details"));
+                } else {
+                    d.add(Gesture(t!("map.click")), t!("capital.details"));
+                }
+            }
+            if self.sort == Sort::Value {
+                d.add(Hold("space"), t!("map.straight"));
+            }
+        }
+        if !self.overview.rows.is_empty() {
+            d.add(Tap("s"), t!("trial.title"));
+        }
+        d.add(Tap("r"), t!("changes.title"));
+        d.add(Tap(primary!("k")), t!("workspace.search"));
+        d
+    }
+
+    pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.width != width {
+            self.width = width;
+            cx.notify();
+        }
+    }
+
+    pub fn show(&mut self, route: &Route, w: &mut Window, cx: &mut Context<Self>) {
+        w.focus(&self.focus, cx);
+        if let Route::Trial(start) = route {
+            self.allocation.deactivate(cx);
+            self.trial = Some(Box::new(trial::Session::new(&self.app, self.currency(), start, cx)));
+            cx.notify();
+            return;
+        }
+        let key = route.asset();
+        if self.trial.take().is_some() || self.inspected.as_deref() != key {
+            self.inspected = key.map(str::to_owned);
+            self.trace_scroll = UniformListScrollHandle::new();
+            self.allocation.deactivate(cx);
+            self.hover = None;
+            self.entered = Reveal::start(cx);
+            self.refresh(false, cx);
+        }
+    }
+
+    fn currency(&self) -> Currency {
+        self.book.funds.valuation.currency
+    }
+
+    fn amount(&self, value: Option<f64>) -> String {
+        value
+            .map(|n| format::measured_value(n, self.currency().decimals()))
+            .unwrap_or_else(|| "—".into())
+    }
+
+    fn movement(&self, value: Option<f64>) -> String {
+        value
+            .map(|n| format::measured_delta(n, self.currency().decimals()))
+            .unwrap_or_else(|| "—".into())
+    }
+
+    fn keys(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.trial.is_some() {
+            self.trial_key(e, cx);
+            return;
+        }
+        if e.keystroke.modifiers.modified() {
+            return;
+        }
+        match e.keystroke.key.as_str() {
+            "s" if !e.is_held => self.begin_trial(cx),
+            "r" if !e.is_held => cx.emit(Explore::Changes),
+            "escape" if self.inspected.is_some() => cx.emit(Explore::Overview),
+            _ if self.inspected.is_some() => return,
+            "escape" => {
+                if self.pending {
+                    self.pending = false;
+                    self.rebuild();
+                }
+                self.emphasis = None;
+                self.hover = None;
+                self.allocation.reset(cx);
+                cx.notify();
+            }
+            "space" if self.sort == Sort::Value => self.allocation.hold(true, cx),
+            "up" | "down" if self.tab == Tab::Assets => {
+                let rows = &self.overview.rows;
+                let up = e.keystroke.key == "up";
+                let current = rows.iter().position(|r| self.hover.as_ref() == Some(&r.key));
+                let next = match current {
+                    Some(i) if up => i.saturating_sub(1),
+                    Some(i) => (i + 1).min(rows.len().saturating_sub(1)),
+                    // Picking up the keyboard after scrolling should
+                    // start from the first/last complete visible row.
+                    None => self.asset_edge(up),
+                };
+                if let Some(row) = rows.get(next) {
+                    self.hover = Some(row.key.clone());
+                    self.emphasis = None;
+                    self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+                    cx.notify();
+                }
+            }
+            "enter" if let Some(key) = self.hover.clone() => cx.emit(Explore::Asset(key)),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn released(&mut self, e: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if e.keystroke.key == "space" {
+            if let Some(session) = &mut self.trial {
+                session.hold(false, cx);
+            } else {
+                self.allocation.hold(false, cx);
+            }
+        }
+    }
+
+    fn tab(&mut self, tab: Tab, w: &mut Window, cx: &mut Context<Self>) {
+        w.focus(&self.focus, cx);
+        self.tab = tab;
+        if self.pending {
+            self.pending = false;
+            self.rebuild();
+        }
+        self.hover = None;
+        self.emphasis = None;
+        cx.notify();
+    }
+
+    fn sort(&mut self, sort: Sort, w: &mut Window, cx: &mut Context<Self>) {
+        w.focus(&self.focus, cx);
+        if sort == self.sort {
+            return;
+        }
+        self.sort = sort;
+        self.hover = None;
+        self.emphasis = None;
+        self.allocation.deactivate(cx);
+        self.scroll = UniformListScrollHandle::new();
+        self.entered = Reveal::start(cx);
+        self.rebuild();
+        cx.notify();
+    }
+
+    pub fn title_items(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        if self.trial.is_some() {
+            return self.trial_title(cx);
+        }
         let app = self.app.clone();
-        div().flex().items_center().gap_1().children(status).child(
-            Button::new("register-holding")
-                .ghost()
-                .small()
-                .icon(gpui_kit::assets::IconName::Plus)
-                .label(t!("holdings.manual.title"))
-                .on_click(move |_, window, cx| {
-                    registration::open(&app, registration::Target::New, window, cx);
-                }),
-        )
+        div()
+            .flex()
+            .items_center()
+            .when(
+                !self.book.funds.assets.is_empty() || !self.book.funds.positions.is_empty(),
+                |s| {
+                    s.child(
+                        Button::new("price-trial")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Ruler)
+                            .when(self.width > 706., |b| b.label(t!("trial.title")))
+                            .accessibility_label(t!("trial.title"))
+                            .tooltip(format!("{}   S", t!("trial.title")))
+                            .on_click(cx.listener(|this, _, _, cx| this.begin_trial(cx))),
+                    )
+                },
+            )
+            .child(
+                Button::new("changes")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ChartNoAxesGantt)
+                    .label(t!("changes.title"))
+                    .tooltip(format!("{}   R", t!("changes.title")))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Explore::Changes))),
+            )
+            .child(
+                Button::new("register-holding")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label(t!("holdings.manual.title"))
+                    .accessibility_label(t!("holdings.manual.title"))
+                    .on_click(move |_, w, cx| {
+                        registration::open(&app, registration::Target::New, w, cx);
+                    }),
+            )
+    }
+
+    fn navigation(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let f = &self.book.funds;
+        let accounts = f.accounts.len()
+            + f.manual_holdings
+                .iter()
+                .map(|v| &v.holding.input.platform)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+        let mut strip = div().flex_shrink_0().h(px(43.)).mx(px(18.)).flex().items_center().gap_1();
+        for (tab, name, n, id) in [
+            (Tab::Assets, t!("common.holdings.assets"), f.assets.len(), "capital-assets"),
+            (Tab::Accounts, t!("common.holdings.accounts"), accounts, "capital-accounts"),
+            (
+                Tab::Positions,
+                t!("common.holdings.positions"),
+                f.positions.len(),
+                "capital-positions",
+            ),
+        ] {
+            let selected = self.tab == tab;
+            strip = strip.child(
+                div()
+                    .id(id)
+                    .role(Role::Tab)
+                    .aria_label(name)
+                    .aria_value(n.to_string())
+                    .aria_selected(selected)
+                    .test_support()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_color(if selected { p.glow } else { p.muted })
+                    .when(selected, |s| s.bg(p.glow.alpha(0.105)))
+                    .hover(move |s| s.bg(p.fill_strong))
+                    .child(div().font_weight(FontWeight::MEDIUM).whitespace_nowrap().child(name))
+                    .when(n > 0, |s| {
+                        s.child(ui::tabular(div().text_size(px(11.)).child(n.to_string())))
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| this.tab(tab, w, cx))),
+            );
+        }
+        strip = strip.child(div().flex_1());
+        if self.tab == Tab::Positions
+            && !f.positions.is_empty()
+            && f.accounts.iter().any(|a| a.incomplete_positions())
+        {
+            strip = strip.child(
+                div()
+                    .id("positions-coverage")
+                    .role(Role::Button)
+                    .aria_label(t!("accounts.uncertain"))
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(p.amber)
+                    .truncate()
+                    .child(t!("accounts.uncertain"))
+                    .on_click(cx.listener(|this, _, w, cx| this.tab(Tab::Accounts, w, cx))),
+            );
+        }
+        if self.tab == Tab::Assets {
+            for (id, sort, label) in [
+                ("sort-value", Sort::Value, t!("holdings.byValue")),
+                ("sort-change", Sort::Change, t!("holdings.byChange")),
+            ] {
+                let selected = sort == self.sort;
+                strip = strip.child(
+                    Button::new(id)
+                        .xsmall()
+                        .ghost()
+                        .label(label)
+                        .accessibility_label(label)
+                        .when(selected, |s| s.text_color(p.glow).bg(p.glow.alpha(0.1)))
+                        .on_click(cx.listener(move |this, _, w, cx| this.sort(sort, w, cx))),
+                );
+            }
+        }
+        strip
+    }
+
+    fn empty(&self, p: Palette, w: &Window, cx: &mut Context<Self>) -> Div {
+        let add = self.app.clone();
+        let settings = self.app.clone();
+        let t = self.entered.phase(820., w, cx);
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .px(px(30.))
+            .pb(px(28.))
+            .text_center()
+            .child(
+                div().flex_1().min_h_0().max_h(px(325.)).w(px(474.)).child(
+                    self.emblem
+                        .element(
+                            candlewick_prism::Glass::Mark,
+                            p,
+                            t,
+                            (-0.28 - (1. - t) * 0.28, 0.24),
+                        )
+                        .size_full(),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(21.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(t!("holdings.emptyTitle")),
+            )
+            .child(
+                div().w(px(420.)).whitespace_normal().text_size(px(13.)).text_color(p.muted).child(
+                    if crate::app::PREVIEW {
+                        t!("settings.preview.manual")
+                    } else {
+                        t!("holdings.emptyDetail")
+                    },
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .mt_2()
+                    .child(
+                        Button::new("add-manual")
+                            .primary()
+                            .label(t!("holdings.manual.title"))
+                            .icon(IconName::Plus)
+                            .on_click(move |_, w, cx| {
+                                registration::open(&add, registration::Target::New, w, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("open-settings")
+                            .ghost()
+                            .label(if crate::app::PREVIEW {
+                                t!("settings.preview.title")
+                            } else {
+                                t!("holdings.openSettings")
+                            })
+                            .small()
+                            .on_click(move |_, _, _| {
+                                let _ = window::open_settings_page(
+                                    &settings,
+                                    ui::settings::Page::Accounts,
+                                );
+                            }),
+                    ),
+            )
     }
 }
 
 impl Render for HoldingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::current(&self.app, cx);
-        let now = portfolio::now_ms();
-        let body = if self.portfolio.accounts.is_empty()
-            && self.portfolio.manual_holdings.is_empty()
-        {
-            empty_portfolio(self.app.clone(), palette)
-        } else {
-            let view = cx.entity();
-            let toggle_small = {
-                let view = view.clone();
-                move |cx: &mut gpui_kit::App| {
-                    view.update(cx, |view, cx| {
-                        view.show_small = !view.show_small;
-                        view.recompute();
-                        cx.notify();
-                    });
-                }
-            };
-            let flash = self.flash;
-            let derived = &self.derived;
-            let live = self
-                .portfolio
-                .accounts
-                .iter()
-                .filter_map(|account| account.updated)
-                .fold(0., f64::max);
-            let live = live > 0. && now - live < LIVE_MS;
-            if self.live_dot.read(cx).live != live {
-                self.live_dot.update(cx, |dot, cx| {
-                    dot.live = live;
-                    cx.notify();
-                });
-            }
-            let compact = self.width < ASIDE_WIDTH;
-            let aside = || {
-                aside::aside(
-                    &self.portfolio,
-                    self.tab,
-                    derived.several,
-                    view.clone(),
-                    self.app.clone(),
-                    palette,
-                )
-            };
-            let switch = compact.then(|| {
-                let view = view.clone();
-                widgets::pill_tabs(
-                    "holdings-switch",
-                    [
-                        SharedString::from(t!("common.holdings.assets")),
-                        SharedString::from(t!("common.holdings.accounts")),
-                    ],
-                    usize::from(self.accounts_shown),
-                    move |index, _, cx| {
-                        view.update(cx, |view, cx| {
-                            view.accounts_shown = *index == 1;
-                            cx.notify();
-                        });
-                    },
-                )
-            });
-            let main = div()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .flex_col()
-                .gap(px(12.))
-                .pb(px(16.))
-                .child(hero::hero(&self.portfolio, &derived.insight, flash, palette))
-                .child(allocation::allocation(&derived.shares, &self.live_dot, palette))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .pr(px(16.))
-                        .child(sort_tabs(self.sort, view.clone(), palette))
-                        .child(div().flex_1())
-                        .children(switch),
-                );
-            let main = if compact && self.accounts_shown {
-                main.child(div().flex_1().min_h_0().mx(px(16.)).flex().child(aside()))
-            } else {
-                main.child(assets::panel(
-                    &derived.rows,
-                    derived.costed,
-                    derived.small.count,
-                    derived.small.value,
-                    self.portfolio.valuation.currency,
-                    self.show_small,
-                    &self.assets_scroll,
-                    palette,
-                    toggle_small,
-                ))
-                .child(tiles::tiles(&self.portfolio, &derived.figures, palette))
-            };
-            div().flex().flex_1().min_h_0().child(main).when(!compact, |body| body.child(aside()))
-        };
-
-        div()
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::current(&self.app, cx);
+        let f = &self.book.funds;
+        let mut root = div()
+            .id("holdings")
+            .role(Role::Group)
+            .aria_label(t!("workspace.holdings"))
+            .test_support()
+            .track_focus(&self.focus)
             .size_full()
+            .relative()
             .flex()
             .flex_col()
-            .pt_2()
-            .text_color(palette.foreground)
-            .children(self.portfolio.manual_error.clone().map(|error| {
-                div().px(px(16.)).text_size(px(11.)).text_color(palette.red).child(error)
-            }))
-            .child(body)
+            .text_color(p.foreground)
+            .text_size(px(13.))
+            .on_key_down(cx.listener(Self::keys))
+            .on_key_up(cx.listener(Self::released))
+            .child(optics::ground(p, (0.716, 0.24)).absolute().inset_0());
+        if let Some(trial) = &self.trial {
+            return root.child(trial.panel(self.width, p, w, cx));
+        }
+        root = root.children(f.manual_error.clone().map(|error| {
+            div()
+                .px_5()
+                .py_1()
+                .text_size(px(11.))
+                .text_color(p.red)
+                .whitespace_normal()
+                .child(error)
+        }));
+        if let Some(key) = self.inspected.clone() {
+            return root.child(self.detail(&key, p, w, cx));
+        }
+        if f.accounts.is_empty() && f.manual_holdings.is_empty() {
+            return root.child(self.empty(p, w, cx));
+        }
+        let height = (f32::from(w.viewport_size().height) * 0.415).clamp(217., 427.);
+        let head = self.hero(height, p, w, cx);
+        root = root.child(head).child(self.navigation(p, cx));
+        let lower = match self.tab {
+            Tab::Assets => self.assets(p, cx),
+            Tab::Accounts => self.accounts(p, cx),
+            Tab::Positions => self.positions(p, cx),
+        };
+        root.child(lower).child(self.status(p, cx))
     }
 }
 
-/// The sort control above the list.
-fn sort_tabs(
-    sort: summary::Sort,
-    view: gpui_kit::Entity<HoldingsView>,
-    palette: Palette,
-) -> gpui_kit::Div {
-    let _ = palette;
-    div().h(px(28.)).flex().items_center().gap(px(8.)).pl(px(16.)).child(widgets::pill_tabs(
-        "sort",
-        [SharedString::from(t!("holdings.byValue")), SharedString::from(t!("holdings.byChange"))],
-        if sort == summary::Sort::Value { 0 } else { 1 },
-        move |index, _, cx| {
-            view.update(cx, |view, cx| {
-                view.sort = if *index == 0 { summary::Sort::Value } else { summary::Sort::Change };
-                view.recompute();
-                cx.notify();
-            });
-        },
-    ))
-}
-
-/// Neither a synced account nor a registered holding exists.
-fn empty_portfolio(app: App, palette: Palette) -> gpui_kit::Div {
-    let add = app.clone();
-    div()
-        .flex()
-        .flex_1()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(16.))
-        .px(px(32.))
-        .pb(px(32.))
-        .text_center()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .items_center()
-                .child(
-                    div()
-                        .text_size(px(20.))
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child(t!("holdings.emptyTitle")),
-                )
-                .child(
-                    div()
-                        .w(px(360.))
-                        .whitespace_normal()
-                        .text_size(px(13.))
-                        .text_color(palette.muted)
-                        .child(t!("holdings.emptyDetail")),
-                ),
-        )
-        .child(Button::new("add-manual").primary().label(t!("holdings.manual.title")).on_click(
-            move |_, window, cx| {
-                registration::open(&add, registration::Target::New, window, cx);
-            },
-        ))
-        .child(
-            Button::new("open-settings")
-                .ghost()
-                .label(t!("holdings.openSettings"))
-                .small()
-                .on_click(move |_, _, _| {
-                    let _ = crate::window::open_settings_page(
-                        &app,
-                        crate::ui::settings::Page::Accounts,
-                    );
-                }),
-        )
-}
-
-/// The color a series of the allocation is drawn with, in the list's share
-/// bars and the legend alike.
-pub(crate) fn series_color(series: summary::Series, palette: Palette) -> Hsla {
-    let index = match series {
-        summary::Series::One => 0,
-        summary::Series::Two => 1,
-        summary::Series::Three => 2,
-        summary::Series::Four => 3,
-        summary::Series::Five => 4,
-        summary::Series::Rest => 5,
-        summary::Series::Cash => 6,
-    };
-    palette.series[index]
-}
-
-/// Linear blend between two colors in RGBA space, for the hero number's flash
-/// fading back into the text color without hue-rainbowing.
-pub(crate) fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
-    crate::ui::mix_color(from, to, f64::from(t))
+pub(in crate::ui) fn series_color(series: Series, p: Palette) -> Hsla {
+    match series {
+        Series::One => p.glow,
+        Series::Two => p.violet,
+        Series::Three => p.mint,
+        Series::Four => p.brass,
+        Series::Five => p.series[4],
+        Series::Rest => p.faint,
+        Series::Cash => p.series[6],
+    }
 }

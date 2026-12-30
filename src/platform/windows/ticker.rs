@@ -40,7 +40,9 @@ use super::{
 };
 use crate::{bar::Ticker, model::ColorScheme};
 
-const CLASS: PCWSTR = w!("Candlewick.Ticker");
+const INSTALLED_CLASS: PCWSTR = w!("Candlewick.Ticker");
+const CLASS: PCWSTR =
+    if crate::app::PREVIEW { w!("Candlewick.Preview.Ticker") } else { INSTALLED_CLASS };
 /// `WM_MOUSELEAVE`, from the Controls headers.
 const WM_MOUSELEAVE: u32 = 0x02A3;
 /// The widest the Widgets button gets beside the tray (with the weather).
@@ -57,6 +59,7 @@ pub mod input {
     pub const LEAVE: usize = 2;
     pub const PRESS: usize = 3;
     pub const CLICK: usize = 4;
+    pub const MENU: usize = 5;
 }
 
 thread_local! {
@@ -127,7 +130,7 @@ impl TaskbarTicker {
                 self.pressed = false;
             }
             input::PRESS => self.pressed = true,
-            input::CLICK => self.pressed = false,
+            input::CLICK | input::MENU => self.pressed = false,
             _ => {}
         }
     }
@@ -135,6 +138,14 @@ impl TaskbarTicker {
     /// The dropdown opened from the ticker, or closed.
     pub fn set_open(&mut self, open: bool) {
         self.open = open;
+    }
+
+    /// Decode the client pixel from the button-up message against the
+    /// last rendered frame, before the shell updates hover or placement.
+    pub fn watch_at(&self, point: LPARAM) -> Option<String> {
+        let frame = self.drawn.as_ref()?;
+        let x = f32::from(point.0 as i16) + 0.5;
+        frame.ticker.wicks.as_ref()?.hit(x * 96. / frame.dpi as f32 - super::draw::PADDING)
     }
 
     /// The ticker's bounds on screen, while it shows.
@@ -345,22 +356,31 @@ impl TaskbarTicker {
 /// button, which Windows 11 puts there on a left-aligned taskbar).
 fn place(taskbar: HWND, width: i32, client: RECT, dpi: u32, widgets: bool) -> Option<RECT> {
     let px = |dip: f32| (dip * dpi as f32 / 96.0).round() as i32;
-    // SAFETY: plain window queries on the taskbar and its child.
-    let tray = unsafe {
-        FindWindowExW(Some(taskbar), None, w!("TrayNotifyWnd"), PCWSTR::null()).ok().and_then(
-            |tray| {
-                let mut rect = RECT::default();
-                GetWindowRect(tray, &mut rect).ok()?;
-                let mut corners =
-                    [POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom }];
-                MapWindowPoints(None, Some(taskbar), &mut corners);
-                Some(corners[0].x)
-            },
-        )
+    let child_left = |class: PCWSTR| {
+        // SAFETY: read-only coordinate queries on a taskbar child.
+        unsafe {
+            let child = FindWindowExW(Some(taskbar), None, class, PCWSTR::null()).ok()?;
+            if class == INSTALLED_CLASS && !IsWindowVisible(child).as_bool() {
+                return None;
+            }
+            let mut rect = RECT::default();
+            GetWindowRect(child, &mut rect).ok()?;
+            let mut corners =
+                [POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom }];
+            MapWindowPoints(None, Some(taskbar), &mut corners);
+            (corners[0].x > 0).then_some(corners[0].x)
+        }
     };
-    let tray_left = tray.filter(|&x| x > 0).unwrap_or(client.right - px(TRAY_WIDTH));
+    let tray_left = child_left(w!("TrayNotifyWnd")).unwrap_or(client.right - px(TRAY_WIDTH));
     let widgets = if widgets { px(WIDGETS_WIDTH) } else { 0 };
-    let left = tray_left - widgets - width;
+    // A preview beside an installed copy never covers its quote.
+    let mut right = tray_left - widgets;
+    if crate::app::PREVIEW
+        && let Some(other) = child_left(INSTALLED_CLASS)
+    {
+        right = right.min(other - px(4.));
+    }
+    let left = right - width;
     (left > 0).then_some(RECT { left, top: 0, right: left + width, bottom: client.bottom })
 }
 
@@ -373,7 +393,7 @@ unsafe extern "system" fn procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let report = |event: usize| shell::post(shell::WM_TICKER, WPARAM(event), LPARAM(0));
+    let report = |event: usize| shell::post(shell::WM_TICKER, WPARAM(event), lparam);
     match message {
         // Clicking the ticker must not take focus from the app in front.
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -402,9 +422,10 @@ unsafe extern "system" fn procedure(
             report(input::PRESS);
             LRESULT(0)
         }
-        // Taskbar buttons act on release; either button opens the dropdown.
+        // Taskbar buttons act on release. The secondary action keeps
+        // Explorer's keyboard-navigable context menu.
         WM_LBUTTONUP | WM_RBUTTONUP => {
-            report(input::CLICK);
+            report(if message == WM_LBUTTONUP { input::CLICK } else { input::MENU });
             LRESULT(0)
         }
         // SAFETY: the default procedure for our own window.

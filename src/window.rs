@@ -2,6 +2,11 @@
 //! raised on the main thread. Other threads ask through [`App::on_gpui_task`] and
 //! return at once.
 
+mod desktop;
+mod placement;
+pub(crate) use desktop::keep;
+pub(crate) use placement::Screen;
+
 use std::io;
 
 use gpui_kit::{
@@ -24,19 +29,42 @@ use crate::{
 /// What a workspace shows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Route {
+    Alerts,
+    /// A prior look and the instrument to keep in view, when entering
+    /// from the transient panel.
+    Recap(Option<ui::recap::Target>),
+    Market,
+    Hours(ui::hours::Target),
+    Comparison,
     Portfolio,
-    Instrument(Instrument),
+    Changes(Option<u64>),
+    Trial(crate::portfolio::trial::Start),
+    Holding(String),
+    Instrument(Instrument, Option<ui::chart::Bookmark>),
 }
 
 impl Route {
-    /// Where a workspace opened without a destination starts: the holdings
-    /// when there are any, else the first watchlist entry.
+    pub fn chart(instrument: Instrument) -> Self {
+        Self::Instrument(instrument, None)
+    }
+    pub fn alert(alert: &crate::alerts::Alert) -> Self {
+        Self::Instrument(alert.instrument.clone(), ui::chart::Bookmark::alert(alert))
+    }
+    pub fn is_portfolio(&self) -> bool {
+        matches!(self, Self::Portfolio | Self::Holding(_) | Self::Changes(_) | Self::Trial(_))
+    }
+    pub fn asset(&self) -> Option<&str> {
+        if let Self::Holding(id) = self { Some(id) } else { None }
+    }
+    /// Without an explicit destination, open the market desk. Someone
+    /// using only the portfolio still lands directly among their holdings.
     pub fn start(app: &App) -> Self {
         let model = app.shared().model();
-        if model.has_holdings() {
-            return Self::Portfolio;
+        if model.has_holdings() && model.settings.watchlist.is_empty() {
+            Self::Portfolio
+        } else {
+            Self::Market
         }
-        model.settings.watchlist.first().cloned().map_or(Self::Portfolio, Self::Instrument)
     }
 }
 
@@ -47,6 +75,10 @@ pub enum Kind {
     Settings,
     /// The floating search panel.
     Search,
+    /// A transient, non-resizable view anchored to the system bar.
+    Glance,
+    /// A movable, non-activating quote window with a local reference.
+    Desktop,
 }
 
 #[derive(Default)]
@@ -55,6 +87,8 @@ struct Windows {
     opening: bool,
     settings: Option<AnyWindowHandle>,
     search: Option<AnyWindowHandle>,
+    glance: Option<AnyWindowHandle>,
+    desktop: Vec<desktop::Entry>,
     /// The least recently active first, each with whether it shows the
     /// holdings (kept here: a workspace reports it while it is being updated,
     /// when it cannot be read).
@@ -64,10 +98,12 @@ impl Global for Windows {}
 
 impl Windows {
     fn count(&self) -> usize {
-        self.workspaces.len()
+        self.desktop.len()
+            + self.workspaces.len()
             + usize::from(self.opening)
             + usize::from(self.settings.is_some())
             + usize::from(self.search.is_some())
+            + usize::from(self.glance.is_some())
     }
 }
 
@@ -83,6 +119,11 @@ pub(crate) fn init(app: &App, cx: &mut gpui_kit::App) {
         if windows.search.is_some_and(|window| window.window_id() == id) {
             windows.search = None;
         }
+        if windows.glance.is_some_and(|window| window.window_id() == id) {
+            windows.glance = None;
+            app.mark_look();
+        }
+        windows.desktop.retain(|entry| entry.window.window_id() != id);
         let before = windows.workspaces.len();
         windows.workspaces.retain(|(window, ..)| window.window_id() != id);
         if windows.workspaces.is_empty() && before > 0 {
@@ -92,9 +133,10 @@ pub(crate) fn init(app: &App, cx: &mut gpui_kit::App) {
             }
         }
         let count = windows.count();
+        let passive = count == windows.desktop.len();
         app.set_window_count(count);
         sync_holdings_open(&app, cx);
-        if count == 0 {
+        if passive {
             platform::window::did_close_all(cx);
         }
     })
@@ -103,51 +145,123 @@ pub(crate) fn init(app: &App, cx: &mut gpui_kit::App) {
 
 /// Shows `route` in the workspace used last, opening one if none is open.
 pub fn show(app: &App, route: Route) -> io::Result<()> {
-    let handle = app.clone();
-    dispatch(app, move |cx| match latest_workspace(cx) {
-        Some((window, workspace)) => {
-            let _ = window.update(cx, |_, window, cx| {
-                workspace.update(cx, |workspace, cx| workspace.navigate(route, window, cx))
-            });
-            raise(&handle, cx, window);
-            Task::ready(())
-        }
-        None => open_workspace(&handle, cx, route),
-    })
+    Screen::default().show(app, route, false)
 }
 
 /// Shows `route` in a workspace of its own.
 pub fn show_new(app: &App, route: Route) -> io::Result<()> {
-    let handle = app.clone();
-    dispatch(app, move |cx| open_workspace(&handle, cx, route))
+    Screen::default().show(app, route, true)
 }
 
-/// Brings up the search panel over whatever is in front, or starts it over
-/// when it is up already.
 pub fn search(app: &App) -> io::Result<()> {
+    Screen::default().search(app)
+}
+
+impl Screen {
+    pub fn show(self, app: &App, route: Route, new: bool) -> io::Result<()> {
+        let handle = app.clone();
+        dispatch(app, move |cx| {
+            if !new && let Some((window, workspace)) = latest_workspace(cx) {
+                let _ = window.update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| workspace.navigate(route, window, cx))
+                });
+                raise(&handle, cx, window);
+                Task::ready(())
+            } else {
+                open_workspace(&handle, cx, self, route, Vec::new())
+            }
+        })
+    }
+
+    /// Start again on an existing panel or open one on this display.
+    pub fn search(self, app: &App) -> io::Result<()> {
+        let handle = app.clone();
+        dispatch(app, move |cx| {
+            if let Some(window) = cx.global::<Windows>().search {
+                let _ = window.update(cx, |root, window, cx| {
+                    if let Ok(view) = root
+                        .downcast::<gpui_kit::base::Root>()
+                        .and_then(|root| root.read(cx).view().clone().downcast::<SearchWindow>())
+                    {
+                        view.update(cx, |view, cx| view.restart(window, cx));
+                    }
+                    window.activate_window();
+                });
+                return Task::ready(());
+            }
+            platform::window::will_show_panel(cx);
+            let options = self.options(cx, Kind::Search, String::new());
+            open(
+                handle,
+                cx,
+                options,
+                |app, window, cx| cx.new(|cx| SearchWindow::new(app, window, cx)),
+                |app, cx, window, _| {
+                    cx.global_mut::<Windows>().search = Some(window);
+                    app.set_window_count(cx.global::<Windows>().count());
+                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                },
+            )
+        })
+    }
+}
+
+/// The point is expressed in the display's logical coordinate space.
+pub struct BarAnchor {
+    /// The candle under the pointer in the frame actually shown by the OS.
+    pub watch: Option<String>,
+    pub display: Option<gpui_kit::DisplayId>,
+    pub center: Point<gpui_kit::Pixels>,
+}
+
+fn glance_bounds(
+    work: Bounds<gpui_kit::Pixels>,
+    center: Point<gpui_kit::Pixels>,
+    height: f32,
+) -> Bounds<gpui_kit::Pixels> {
+    let gap = px(6.);
+    let width = px(ui::glance::WIDTH).min(work.size.width - gap * 2.);
+    let height = px(height).min(work.size.height - gap * 2.);
+    let x = (center.x - width * 0.5).max(work.left() + gap).min(work.right() - gap - width);
+    let y =
+        if center.y < work.center().y { work.top() + gap } else { work.bottom() - gap - height };
+    Bounds::new(Point::new(x, y), size(width, height))
+}
+
+/// Primary bar press toggles a single glance. Its lifetime is independent
+/// of workspaces and never requests an app activation on macOS.
+pub fn glance(app: &App, anchor: BarAnchor) -> io::Result<()> {
     let handle = app.clone();
     dispatch(app, move |cx| {
-        if let Some(window) = cx.global::<Windows>().search {
-            let _ = window.update(cx, |root, window, cx| {
-                if let Ok(view) = root
-                    .downcast::<gpui_kit::base::Root>()
-                    .and_then(|root| root.read(cx).view().clone().downcast::<SearchWindow>())
-                {
-                    view.update(cx, |view, cx| view.restart(window, cx));
-                }
-                window.activate_window();
-            });
+        if let Some(window) = cx.global::<Windows>().glance {
+            let _ = window.update(cx, |_, window, _| window.remove_window());
             return Task::ready(());
         }
+        crate::bar::menu_opening(&handle);
         platform::window::will_show_panel(cx);
-        let options = window_options(cx, Kind::Search, String::new());
+        let mut options = window_options(cx, Kind::Glance, t!("watch.panel").into());
+        if let Some(display) = cx
+            .displays()
+            .into_iter()
+            .find(|d| Some(d.id()) == anchor.display)
+            .or_else(|| cx.primary_display())
+        {
+            options.display_id = Some(display.id());
+            options.window_bounds = Some(WindowBounds::Windowed(glance_bounds(
+                display.visible_bounds(),
+                anchor.center,
+                ui::glance::height(&handle),
+            )));
+        }
         open(
             handle,
             cx,
             options,
-            |app, window, cx| cx.new(|cx| SearchWindow::new(app, window, cx)),
+            move |app, window, cx| {
+                cx.new(|cx| ui::glance::Glance::new(app, window, cx).at_watch(anchor.watch))
+            },
             |app, cx, window, _| {
-                cx.global_mut::<Windows>().search = Some(window);
+                cx.global_mut::<Windows>().glance = Some(window);
                 app.set_window_count(cx.global::<Windows>().count());
                 let _ = window.update(cx, |_, window, _| window.activate_window());
             },
@@ -159,58 +273,60 @@ pub fn search(app: &App) -> io::Result<()> {
 /// holdings and alerts.
 pub fn show_instrument(app: &App, id: &str) -> io::Result<()> {
     match crate::api::known_instrument(app, id) {
-        Some(instrument) => show(app, Route::Instrument(instrument)),
+        Some(instrument) => show(app, Route::chart(instrument)),
         None => Ok(()),
     }
 }
 
 /// Opens the settings, or raises them on the page they show.
 pub fn open_settings(app: &App) -> io::Result<()> {
-    open_settings_at(app, None)
+    Screen::default().settings(app, None)
 }
 
 /// Opens or raises the settings on `page`.
 pub fn open_settings_page(app: &App, page: ui::settings::Page) -> io::Result<()> {
-    open_settings_at(app, Some(page))
+    Screen::default().settings(app, Some(page))
 }
 
-fn open_settings_at(app: &App, page: Option<ui::settings::Page>) -> io::Result<()> {
-    let handle = app.clone();
-    dispatch(app, move |cx| {
-        if let Some(window) = cx.global::<Windows>().settings {
-            let _ = window.update(cx, |root, window, cx| {
-                let Some(page) = page else { return };
-                if let Ok(view) = root
-                    .downcast::<gpui_kit::base::Root>()
-                    .and_then(|root| root.read(cx).view().clone().downcast::<SettingsView>())
-                {
-                    view.update(cx, |view, cx| view.show_page(page, window, cx));
-                }
-            });
-            raise(&handle, cx, window);
-            return Task::ready(());
-        }
-        platform::window::will_show(cx);
-        let options = window_options(cx, Kind::Settings, t!("window.settings").to_owned());
-        open(
-            handle,
-            cx,
-            options,
-            move |app, window, cx| {
-                cx.new(|cx| {
-                    let mut view = SettingsView::new(app, window, cx);
-                    if let Some(page) = page {
-                        view.show_page(page, window, cx);
+impl Screen {
+    pub fn settings(self, app: &App, page: Option<ui::settings::Page>) -> io::Result<()> {
+        let handle = app.clone();
+        dispatch(app, move |cx| {
+            if let Some(window) = cx.global::<Windows>().settings {
+                let _ = window.update(cx, |root, window, cx| {
+                    let Some(page) = page else { return };
+                    if let Ok(view) = root
+                        .downcast::<gpui_kit::base::Root>()
+                        .and_then(|root| root.read(cx).view().clone().downcast::<SettingsView>())
+                    {
+                        view.update(cx, |view, cx| view.show_page(page, window, cx));
                     }
-                    view
-                })
-            },
-            |app, cx, window, _| {
-                cx.global_mut::<Windows>().settings = Some(window);
-                remembered(app, cx, window);
-            },
-        )
-    })
+                });
+                raise(&handle, cx, window);
+                return Task::ready(());
+            }
+            platform::window::will_show(cx);
+            let options = self.options(cx, Kind::Settings, t!("window.settings").to_owned());
+            open(
+                handle,
+                cx,
+                options,
+                move |app, window, cx| {
+                    cx.new(|cx| {
+                        let mut view = SettingsView::new(app, window, cx);
+                        if let Some(page) = page {
+                            view.show_page(page, window, cx);
+                        }
+                        view
+                    })
+                },
+                |app, cx, window, _| {
+                    cx.global_mut::<Windows>().settings = Some(window);
+                    remembered(app, cx, window);
+                },
+            )
+        })
+    }
 }
 
 /// A workspace became the active window: it is the one routes go to next.
@@ -236,7 +352,7 @@ pub(crate) fn workspace_routed(
         && let Some(entry) =
             cx.global_mut::<Windows>().workspaces.iter_mut().find(|(handle, ..)| *handle == window)
     {
-        entry.2 = matches!(route, Route::Portfolio);
+        entry.2 = route.is_portfolio();
     }
     sync_holdings_open(app, cx);
 }
@@ -255,6 +371,10 @@ fn sync_holdings_open(app: &App, cx: &gpui_kit::App) {
 
 /// The language changed: every title follows.
 pub fn relabel(app: &App) {
+    if crate::app::offscreen() {
+        app.notify(crate::app::Topic::Locale);
+        return;
+    }
     let handle = app.clone();
     app.on_gpui(move |cx| {
         if let Some(window) = cx.global::<Windows>().settings {
@@ -281,7 +401,7 @@ pub fn reopen(app: &App) -> io::Result<()> {
             .collect();
         if open.is_empty() {
             let route = Route::start(&handle);
-            return open_workspace(&handle, cx, route);
+            return open_workspace(&handle, cx, Screen::default(), route, Vec::new());
         }
         if !platform::window::ACTIVATION_RAISES_WINDOWS
             || !open.iter().any(|window| {
@@ -294,7 +414,7 @@ pub fn reopen(app: &App) -> io::Result<()> {
     })
 }
 
-fn latest_workspace(cx: &gpui_kit::App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
+pub(crate) fn latest_workspace(cx: &gpui_kit::App) -> Option<(AnyWindowHandle, Entity<Workspace>)> {
     cx.global::<Windows>()
         .workspaces
         .iter()
@@ -302,25 +422,53 @@ fn latest_workspace(cx: &gpui_kit::App) -> Option<(AnyWindowHandle, Entity<Works
         .find_map(|(window, workspace, _)| Some((*window, workspace.upgrade()?)))
 }
 
-fn open_workspace(app: &App, cx: &mut gpui_kit::App, route: Route) -> Task<()> {
+/// A comparison owns its selection. Dispatch separately from navigation
+/// so a search cannot disturb the study or history already on the desk.
+impl Screen {
+    pub fn compare(self, app: &App, instruments: Vec<Instrument>) -> io::Result<()> {
+        let handle = app.clone();
+        dispatch(app, move |cx| open_workspace(&handle, cx, self, Route::Comparison, instruments))
+    }
+}
+
+fn open_workspace(
+    app: &App,
+    cx: &mut gpui_kit::App,
+    screen: Screen,
+    route: Route,
+    instruments: Vec<Instrument>,
+) -> Task<()> {
     platform::window::will_show(cx);
-    let mut options = window_options(cx, Kind::Workspace, ui::workspace::title(&route));
-    // A second workspace opens a step down and right of the one in front,
-    // so both stay in sight.
-    if let Some(bounds) = latest_workspace(cx)
-        .and_then(|(window, _)| window.update(cx, |_, window, _| window.bounds()).ok())
+    let prior = latest_workspace(cx).and_then(|(h, _)| {
+        h.update(cx, |_, w, cx| Some((w.display(cx)?, w.bounds()))).ok().flatten()
+    });
+    let target = Screen(screen.0.or_else(|| prior.as_ref().map(|(d, _)| d.id())));
+    let mut options = target.options(cx, Kind::Workspace, ui::workspace::title(&route));
+    if let Some((display, bounds)) = prior
+        && Some(display.id()) == options.display_id
+        && let Some(minimum) = options.window_min_size
     {
-        let offset = Point::new(px(28.), px(28.));
-        options.window_bounds =
-            Some(WindowBounds::Windowed(Bounds { origin: bounds.origin + offset, ..bounds }));
+        options.window_bounds = Some(WindowBounds::Windowed(placement::next_window(
+            display.visible_bounds(),
+            bounds,
+            minimum,
+        )));
     }
     open(
         app.clone(),
         cx,
         options,
-        move |app, window, cx| cx.new(|cx| Workspace::new(app, route, window, cx)),
+        move |app, window, cx| {
+            cx.new(|cx| {
+                if instruments.is_empty() {
+                    Workspace::new(app, route, window, cx)
+                } else {
+                    Workspace::comparison(app, instruments, window, cx)
+                }
+            })
+        },
         |app, cx, window, workspace| {
-            let holdings = matches!(workspace.read(cx).route(), Route::Portfolio);
+            let holdings = workspace.read(cx).route().is_portfolio();
             cx.global_mut::<Windows>().workspaces.push((window, workspace.downgrade(), holdings));
             remembered(app, cx, window);
             sync_holdings_open(app, cx);
@@ -338,6 +486,12 @@ fn open<V: Render>(
     cx.global_mut::<Windows>().opening = true;
     app.set_window_count(cx.global::<Windows>().count());
     let view_app = app.clone();
+    #[cfg(feature = "test-support")]
+    let options = if crate::app::offscreen() {
+        WindowOptions { show: false, focus: false, ..options }
+    } else {
+        options
+    };
     let opening = gpui_kit::open_window(options, cx, move |window, cx| build(view_app, window, cx));
     cx.spawn(async move |cx| {
         let result = opening.await;
@@ -354,7 +508,7 @@ fn open<V: Render>(
             }
             let count = cx.global::<Windows>().count();
             app.set_window_count(count);
-            if count == 0 {
+            if count == cx.global::<Windows>().desktop.len() {
                 platform::window::did_close_all(cx);
             }
         });
@@ -370,62 +524,26 @@ fn dispatch(
     app: &App,
     f: impl FnOnce(&mut gpui_kit::App) -> Task<()> + Send + 'static,
 ) -> io::Result<()> {
+    #[cfg(feature = "test-support")]
+    if !app.routes_enabled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "window navigation outside the linked offscreen scene",
+        ));
+    }
     if app.on_gpui_task(f) { Ok(()) } else { Err(io::Error::other("main thread unavailable")) }
 }
 
 fn raise(app: &App, cx: &mut gpui_kit::App, window: AnyWindowHandle) {
-    platform::window::raise(app, cx, window);
+    if crate::app::offscreen() {
+        let _ = window.update(cx, |_, w, _| w.activate_window());
+    } else {
+        platform::window::raise(app, cx, window);
+    }
 }
 
 pub(crate) fn window_options(cx: &mut gpui_kit::App, kind: Kind, title: String) -> WindowOptions {
-    if kind == Kind::Search {
-        // A rounded panel with no title bar, above everything, a fifth of
-        // the way down the main display, as system search panels sit.
-        let size = size(px(ui::workspace::palette::WIDTH), px(ui::workspace::palette::HEIGHT));
-        let mut bounds = Bounds::centered(None, size, cx);
-        if let Some(display) = cx.primary_display() {
-            let screen = display.bounds();
-            bounds.origin.y = screen.origin.y + screen.size.height * 0.18;
-        }
-        return WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: None,
-            kind: gpui_kit::WindowKind::PopUp,
-            focus: true,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            // Behind-window blur on macOS, Acrylic (`DWMSBT_TRANSIENTWINDOW`)
-            // on Windows 11 22H2+, and solid on earlier Windows builds without
-            // a system backdrop.
-            window_background: if ui::theme::material() {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::Opaque
-            },
-            ..Default::default()
-        };
-    }
-    let (width, height, min_width, min_height) = match kind {
-        Kind::Workspace => (1200., 760., 880., 560.),
-        Kind::Settings => (760., 600., 680., 480.),
-        Kind::Search => unreachable!("laid out above"),
-    };
-    WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(width), px(height)), cx)),
-        titlebar: Some(gpui_kit::TitlebarOptions {
-            title: Some(title.into()),
-            ..gpui_kit::component::TitleBar::title_bar_options()
-        }),
-        window_background: if cfg!(target_os = "windows") {
-            WindowBackgroundAppearance::MicaBackdrop
-        } else {
-            WindowBackgroundAppearance::Blurred
-        },
-        window_min_size: Some(size(px(min_width), px(min_height))),
-        is_resizable: true,
-        ..gpui_kit::component::TitleBar::window_options()
-    }
+    Screen::default().options(cx, kind, title)
 }
 
 #[cfg(test)]
@@ -463,7 +581,9 @@ mod tests {
             settings
                 .update(cx, |_, window, cx| {
                     window.render_frame(cx);
-                    assert!(window.try_find("ths-connect").is_some());
+                    assert!(window.try_find("source-details").is_some());
+                    assert!(window.try_find("exchange-select").is_some());
+                    assert_eq!(window.try_find("ths-connect").is_some(), !crate::app::PREVIEW);
                 })
                 .unwrap();
         });

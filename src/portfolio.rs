@@ -5,10 +5,13 @@
 //! it. [`value`] prices one exchange's balances; [`Portfolio::of`] merges
 //! every exchange into the one picture the window and the menu draw from.
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    time::{SystemTime, UNIX_EPOCH},
-};
+mod contract;
+mod receipt;
+pub mod trial;
+pub(crate) use contract::{Margin, Payoff};
+pub(crate) use receipt::{Included, Issue, Receipt, Segment};
+
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 
@@ -70,13 +73,17 @@ pub struct Position {
     pub mark: f64,
     pub liquidation: Option<f64>,
     pub leverage: Option<f64>,
-    /// Isolated margin, not cross.
-    pub isolated: bool,
+    #[serde(rename = "isolated", serialize_with = "contract::isolated")]
+    pub margin: Margin,
+    #[serde(skip)]
+    pub payoff: Payoff,
     /// Unrealized, in `pnl_asset`.
     pub pnl: f64,
     pub pnl_asset: String,
-    /// Dollar exposure at the mark price, negative when short.
-    pub exposure: f64,
+    /// Signed notional at the mark. The reader supplies USD for inverse
+    /// contracts and OKX, quote units otherwise. Valuation normalizes
+    /// this to USD before exposing it to consumers.
+    pub exposure: Option<f64>,
     /// The contract's own last price and the one 24 hours before, which
     /// tell what its 24h move made of the position.
     #[serde(skip)]
@@ -108,10 +115,53 @@ pub struct Price {
     pub open: f64,
 }
 
+/// How the exchange balance was priced. Balances and marks can have very
+/// different clocks even within one wallet. These notes are session-local.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pricing {
+    Dollar,
+    /// The exact USDT reference used by this exchange's valuation.
+    /// It can differ from a watchlist ticker for the same asset.
+    Market {
+        reference: Option<f64>,
+        receipt: Option<PriceReceipt>,
+    },
+    ExchangeValue,
+    Missing,
+}
+
+impl Pricing {
+    pub fn receipt(&self) -> Option<PriceReceipt> {
+        match self {
+            Self::Market { receipt, .. } => *receipt,
+            _ => None,
+        }
+    }
+
+    pub fn unit(&self) -> Option<&'static str> {
+        match self {
+            Self::Market { .. } => Some("USDT"),
+            Self::Dollar => Some("USD"),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PriceReceipt {
+    pub at: u64,
+    pub live: bool,
+    pub cached: bool,
+}
+
 /// One exchange's holdings, valued.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Holdings {
+    #[serde(skip)]
+    pub pricing: HashMap<String, Pricing>,
+    #[serde(skip)]
+    pub receipts: Vec<Receipt>,
     /// In USD.
     pub total: f64,
     /// What the 24h price moves made of today's holdings, in USD.
@@ -178,15 +228,20 @@ pub struct PositionValue {
     pub exchange: ProviderId,
     #[serde(flatten)]
     pub position: Position,
+    /// One settlement unit in the display currency, even at zero PnL.
+    #[serde(skip)]
+    pub settlement_value: Option<f64>,
+    #[serde(skip)]
+    pub settlement_stamp: Option<PriceReceipt>,
     /// Unrealized PnL in the valuation currency, when `pnl_asset` has a price.
     pub pnl_value: Option<f64>,
     /// Signed exposure in the portfolio's valuation currency.
-    pub exposure_value: f64,
+    pub exposure_value: Option<f64>,
     /// What the contract's 24h move made of the position, in the valuation currency.
     pub change: Option<f64>,
 }
 
-/// Dollar stablecoins count as cash.
+/// Stablecoins are grouped in the allocation. Pricing remains independent.
 pub fn is_stable(asset: &str) -> bool {
     matches!(
         asset,
@@ -209,21 +264,22 @@ pub fn is_stable(asset: &str) -> bool {
 }
 
 /// Values `balances` and `positions` at `prices` (by asset; USD and USDT are valued 1:1).
-pub fn value(
+pub fn value<'a>(
     exchange: ProviderId,
-    balances: &[Balance],
-    positions: &[Position],
+    balances: impl IntoIterator<Item = &'a Balance>,
+    positions: impl IntoIterator<Item = &'a Position>,
     prices: &HashMap<String, Price>,
 ) -> Holdings {
     let price_of = |asset: &str| match asset {
         "USD" | "USDT" => Some(Price { last: 1.0, open: 1.0 }),
-        _ => prices.get(asset).copied(),
+        _ => prices.get(asset).copied().filter(|p| p.last.is_finite() && p.last > 0.),
     };
 
     let mut by_asset: BTreeMap<&str, Vec<&Balance>> = BTreeMap::new();
-    for balance in balances.iter().filter(|b| b.amount != 0.0) {
+    for balance in balances.into_iter().filter(|b| b.amount != 0.0) {
         by_asset.entry(&balance.asset).or_default().push(balance);
     }
+    let mut pricing = HashMap::with_capacity(by_asset.len());
     let mut wallets: BTreeMap<Wallet, f64> = BTreeMap::new();
     let mut change = 0.0;
     let mut assets: Vec<Asset> = by_asset
@@ -237,12 +293,13 @@ pub fn value(
                     Some(price) => Some(balance.amount * price.last),
                     None => balance.usd,
                 };
-                if let Some(worth) = worth {
+                if let Some(worth) = worth.filter(|n| n.is_finite()) {
                     *wallets.entry(balance.wallet).or_default() += worth;
                     *value.get_or_insert(0.0) += worth;
                 }
             }
-            let moved = price.map(|p| amount * (p.last - p.open));
+            let measured = price.filter(|p| p.open.is_finite() && p.open > 0.);
+            let moved = measured.map(|p| amount * (p.last - p.open));
             change += moved.unwrap_or(0.0);
             let mut where_held: Vec<Holding> = held
                 .iter()
@@ -260,15 +317,29 @@ pub fn value(
                 None
             };
             let pnl = held.iter().map(|b| b.pnl).sum::<Option<f64>>();
+            let partial = held.iter().any(|balance| match price {
+                Some(price) => !(price.last * balance.amount).is_finite(),
+                None => balance.usd.is_none_or(|usd| !usd.is_finite()),
+            });
+            let basis = if matches!(asset, "USD" | "USDT") {
+                Pricing::Dollar
+            } else if price.is_some() {
+                Pricing::Market { reference: measured.map(|p| p.open), receipt: None }
+            } else if value.is_some() {
+                Pricing::ExchangeValue
+            } else {
+                Pricing::Missing
+            };
+            pricing.insert(asset.to_owned(), basis);
             Asset {
                 id: format!("crypto:{asset}"),
                 asset: asset.to_owned(),
                 amount,
                 price: price
                     .map(|p| p.last)
-                    .or_else(|| value.and_then(|v| (amount != 0.).then_some(v / amount))),
+                    .or_else(|| value.and_then(|v| (!partial && amount != 0.).then(|| v / amount))),
                 value,
-                partial: price.is_none() && held.iter().any(|balance| balance.usd.is_none()),
+                partial,
                 change: moved,
                 change_pct: price.and_then(|p| pct(p.last, p.open)),
                 stable: is_stable(asset),
@@ -281,24 +352,33 @@ pub fn value(
     sort_assets(&mut assets);
 
     let positions = positions
-        .iter()
+        .into_iter()
         .map(|position| {
-            let moved = position
-                .day
-                .filter(|day| day.last > 0.0)
-                .map(|Price { last, open }| position.exposure * (last - open) / last);
+            let settlement_value = price_of(&position.pnl_asset).map(|p| p.last);
+            let convert = |amount: f64| {
+                settlement_value.map(|rate| rate * amount).filter(|value| value.is_finite())
+            };
+            let mut position = position.clone();
+            if exchange != ProviderId::Okx && matches!(position.payoff, Payoff::Linear { .. }) {
+                position.exposure = position.exposure.and_then(convert);
+            }
+            let moved = position.daily_effect().and_then(convert);
             change += moved.unwrap_or(0.0);
             PositionValue {
                 exchange,
-                position: position.clone(),
-                pnl_value: price_of(&position.pnl_asset).map(|p| position.pnl * p.last),
+                settlement_value,
+                settlement_stamp: None,
+                pnl_value: convert(position.pnl),
                 exposure_value: position.exposure,
+                position,
                 change: moved,
             }
         })
         .collect();
 
     Holdings {
+        pricing,
+        receipts: Vec::new(),
         total: wallets.values().sum(),
         change,
         wallets: wallets.into_iter().map(|(wallet, value)| WalletValue { wallet, value }).collect(),
@@ -319,12 +399,12 @@ fn sort_assets(assets: &mut [Asset]) {
 
 /// Epoch milliseconds, as holdings carry times.
 pub fn now_ms() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_millis() as f64)
+    crate::calendar::now().as_millis() as f64
 }
 
 /// `(last − open) / open` in percent, when there is an `open`.
 pub fn pct(last: f64, open: f64) -> Option<f64> {
-    if open > 0.0 { Some((last - open) / open * 100.0) } else { None }
+    crate::format::change_pct(last, open)
 }
 
 /// One exchange's account, as the app keeps it.
@@ -347,11 +427,69 @@ impl Account {
     }
 }
 
+/// Whether the aggregate price contribution is measurable. Exchange
+/// responses sum the known contributions, sometimes returning zero even
+/// when no reference exists. Keep the original API fields unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    Complete,
+    Partial,
+    Missing,
+}
+
+impl Coverage {
+    fn of(items: impl Iterator<Item = Option<f64>>) -> Self {
+        let mut measured = false;
+        let mut missing = false;
+        for value in items {
+            if value.is_some_and(f64::is_finite) {
+                measured = true;
+            } else {
+                missing = true;
+            }
+        }
+        if !measured {
+            Self::Missing
+        } else if missing {
+            Self::Partial
+        } else {
+            Self::Complete
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Movement {
+    pub known: Option<f64>,
+    pub pct: Option<f64>,
+    pub complete: bool,
+}
+
+impl Movement {
+    fn new(total: Option<f64>, change: Option<f64>, coverage: Coverage) -> Self {
+        let known = change.filter(|n| coverage != Coverage::Missing && n.is_finite());
+        let complete = coverage == Coverage::Complete && known.is_some();
+        let pct = total
+            .zip(known)
+            .filter(|_| complete)
+            .and_then(|(total, change)| crate::portfolio::pct(total, total - change));
+        Self { known, pct, complete }
+    }
+}
+
 /// One exchange's part of the portfolio: its totals and where they sit,
 /// without the assets (the portfolio merges those).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountView {
+    #[serde(skip)]
+    coverage: Coverage,
+    #[serde(skip)]
+    pub partial: bool,
+    #[serde(skip)]
+    pub cached_assets: Vec<String>,
+    #[serde(skip)]
+    pub receipts: Vec<Receipt>,
     pub exchange: ProviderId,
     /// None before the first good refresh.
     pub total: Option<f64>,
@@ -360,6 +498,85 @@ pub struct AccountView {
     /// Epoch milliseconds of the last good refresh.
     pub updated: Option<f64>,
     pub error: Option<String>,
+}
+
+impl AccountView {
+    fn of(account: &Account) -> Self {
+        let book = account.holdings.as_ref();
+        let coverage = book.map_or(Coverage::Missing, |h| {
+            Coverage::of(
+                h.assets
+                    .iter()
+                    .filter(|a| a.value.is_some())
+                    .map(|a| a.change)
+                    .chain(h.positions.iter().map(|p| p.change))
+                    .chain(
+                        h.positions
+                            .iter()
+                            .filter(|p| p.settlement_stamp.is_some_and(|r| r.cached))
+                            .map(|_| None),
+                    )
+                    .chain(
+                        h.receipts
+                            .iter()
+                            .filter(|r| r.segment.positions() && r.issue.is_some())
+                            .map(|_| None),
+                    ),
+            )
+        });
+        let partial = book.is_none_or(|h| {
+            h.assets.iter().any(|a| a.partial) || h.receipts.iter().any(Receipt::missing_balance)
+        });
+        // An exchange-confirmed empty wallet has zero equity. A nonempty
+        // wallet with no priced amount has no subtotal at all.
+        let total = book
+            .filter(|h| {
+                (h.assets.is_empty() && !partial) || h.assets.iter().any(|a| a.value.is_some())
+            })
+            .map(|h| h.total)
+            .filter(|total| total.is_finite());
+        let change = book.filter(|_| coverage != Coverage::Missing).map(|h| h.change);
+        let cached_assets = book.map_or_else(Vec::new, |h| {
+            h.assets
+                .iter()
+                .filter(|a| {
+                    let old_price = matches!(
+                        h.pricing.get(&a.asset),
+                        Some(Pricing::Market { receipt: Some(receipt), .. }) if receipt.cached
+                    );
+                    old_price || h.receipts.iter().any(|r| r.cached() && r.has(a))
+                })
+                .map(|a| a.id.clone())
+                .collect()
+        });
+        Self {
+            coverage,
+            partial,
+            cached_assets,
+            receipts: book.map_or_else(Vec::new, |h| h.receipts.clone()),
+            exchange: account.exchange,
+            total,
+            change,
+            wallets: book.map(|h| h.wallets.clone()).unwrap_or_default(),
+            updated: account.updated,
+            error: account.error.clone(),
+        }
+    }
+
+    pub fn position_receipt(&self, kind: PositionKind) -> Option<&Receipt> {
+        self.receipts.iter().find(|r| r.segment.reports(kind))
+    }
+
+    pub fn incomplete_positions(&self) -> bool {
+        (self.receipts.is_empty() && self.updated.is_none())
+            || self.receipts.iter().any(|r| r.segment.positions() && r.issue.is_some())
+    }
+
+    pub fn movement(&self) -> Movement {
+        let mut value = Movement::new(self.total, self.change, self.coverage);
+        value.complete &= !self.partial;
+        value
+    }
 }
 
 /// Synced exchange equity and registered quantities, valued as one portfolio.
@@ -382,21 +599,42 @@ pub struct Portfolio {
 }
 
 impl Portfolio {
+    /// Evaluate coverage before merging a holding across venues. A single
+    /// missing reference among the valued amounts hides the percentage.
+    /// A genuine subtotal can retain its own percentage if both sides
+    /// of the ratio cover precisely the same set of holdings.
+    pub fn movement(&self) -> Movement {
+        let any = self.accounts.iter().any(|a| a.coverage != Coverage::Missing)
+            || self.manual_holdings.iter().any(|m| m.change.is_some());
+        let complete =
+            self.accounts.iter().all(|a| match a.total {
+                // A position read can succeed without any wallet equity.
+                // Its price effect belongs in the known sum but must not
+                // be divided by the equity of an unrelated account.
+                None => a.change.is_none(),
+                Some(_) => a.coverage == Coverage::Complete,
+            }) && self.manual_holdings.iter().all(|m| m.value.is_none() || m.change.is_some());
+        let coverage = if !any {
+            Coverage::Missing
+        } else if complete {
+            Coverage::Complete
+        } else {
+            Coverage::Partial
+        };
+        let mut movement = Movement::new(self.total, self.change, coverage);
+        movement.complete &= !self.partial;
+        movement
+    }
+
     pub fn of(
         accounts: &BTreeMap<ProviderId, Account>,
         registered: impl IntoIterator<Item = (Asset, crate::manual::Value)>,
         manual_error: Option<&str>,
     ) -> Self {
-        let totals = Totals::of(accounts);
-        let mut total = totals.map(|totals| totals.total);
-        let mut change = totals.map(|totals| totals.change);
-        let mut partial = manual_error.is_some()
-            || accounts.values().any(|account| {
-                account
-                    .holdings
-                    .as_ref()
-                    .is_none_or(|holdings| holdings.assets.iter().any(|asset| asset.partial))
-            });
+        let views: Vec<_> = accounts.values().map(AccountView::of).collect();
+        let mut total = views.iter().filter_map(|v| v.total).reduce(|a, b| a + b);
+        let mut change = views.iter().filter_map(|v| v.change).reduce(|a, b| a + b);
+        let mut partial = manual_error.is_some() || views.iter().any(|view| view.partial);
         let mut manual_assets = Vec::new();
         let mut manual_holdings = Vec::new();
         for (asset, value) in registered {
@@ -413,26 +651,16 @@ impl Portfolio {
             let size = |p: &PositionValue| p.pnl_value.unwrap_or(0.0).abs();
             size(b).total_cmp(&size(a))
         });
+        let assets = merge(valued.flat_map(|h| h.assets.iter()).chain(manual_assets.iter()));
+        if !assets.is_empty() && assets.iter().all(|a| a.value.is_none()) {
+            total = None;
+        }
         Self {
             valuation: Valuation::default(),
-            accounts: accounts
-                .values()
-                .map(|account| AccountView {
-                    exchange: account.exchange,
-                    total: account.holdings.as_ref().map(|h| h.total),
-                    change: account.holdings.as_ref().map(|h| h.change),
-                    wallets: account
-                        .holdings
-                        .as_ref()
-                        .map(|h| h.wallets.clone())
-                        .unwrap_or_default(),
-                    updated: account.updated,
-                    error: account.error.clone(),
-                })
-                .collect(),
+            accounts: views,
             total,
             change,
-            assets: merge(valued.flat_map(|h| h.assets.iter()).chain(manual_assets.iter())),
+            assets,
             positions,
             manual_holdings,
             partial,
@@ -470,8 +698,9 @@ impl Portfolio {
             manual.pnl = convert(manual.pnl);
         }
         for position in &mut self.positions {
+            position.settlement_value = convert(position.settlement_value);
             position.pnl_value = convert(position.pnl_value);
-            position.exposure_value *= valuation.rate;
+            position.exposure_value = convert(position.exposure_value);
             position.change = convert(position.change);
         }
         self.valuation = valuation;
@@ -535,28 +764,6 @@ fn add(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     }
 }
 
-/// The sum over the accounts refreshed at least once, in USD.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Totals {
-    pub total: f64,
-    pub change: f64,
-}
-
-impl Totals {
-    /// None before any account has refreshed.
-    pub fn of(accounts: &BTreeMap<ProviderId, Account>) -> Option<Self> {
-        accounts.values().filter_map(|a| a.holdings.as_ref()).fold(None, |sum, h| {
-            let Self { total, change } = sum.unwrap_or(Self { total: 0.0, change: 0.0 });
-            Some(Self { total: total + h.total, change: change + h.change })
-        })
-    }
-
-    /// The 24h change in percent of what the holdings were worth a day ago.
-    pub fn change_pct(self) -> Option<f64> {
-        pct(self.total, self.total - self.change)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +772,65 @@ mod tests {
         [("BTC", 100.0, 80.0), ("ETH", 10.0, 10.0)]
             .map(|(asset, last, open)| (asset.to_owned(), Price { last, open }))
             .into()
+    }
+
+    #[test]
+    fn no_valuation_is_never_zero_but_an_empty_account_is() {
+        let a = ProviderId::Binance;
+        let b = ProviderId::Okx;
+        let mut accounts =
+            BTreeMap::from([(a, account(a, &[Balance::new(Wallet::Spot, "UNKNOWN", 2.)]))]);
+        let book = Portfolio::of(&accounts, [], None);
+        assert_eq!((book.total, book.change), (None, None));
+        assert_eq!((book.accounts[0].total, book.accounts[0].change), (None, None));
+        assert!(book.partial && book.accounts[0].partial);
+        assert_eq!(book.assets[0].amount, 2.);
+        assert!(serde_json::to_value(&book).unwrap()["total"].is_null());
+        accounts.insert(b, account(b, &[]));
+        assert_eq!(Portfolio::of(&accounts, [], None).total, None);
+        accounts.remove(&a);
+        let empty = Portfolio::of(&accounts, [], None);
+        assert_eq!(empty.total, Some(0.));
+        assert!(!empty.partial);
+        assert_eq!(empty.accounts[0].total, Some(0.));
+    }
+
+    #[test]
+    fn priced_does_not_imply_a_measured_return() {
+        let exchange = ProviderId::Binance;
+        let cash = Balance::new(Wallet::Spot, "USDT", 200.);
+        let broker = Balance { usd: Some(90.), ..Balance::new(Wallet::Funding, "EUR", 77.) };
+        let from = |balances: &[Balance]| {
+            let mut account = Account::new(exchange);
+            account.holdings = Some(value(exchange, balances, &[], &prices()));
+            Portfolio::of(&BTreeMap::from([(exchange, account)]), [], None)
+        };
+        let book = from(std::slice::from_ref(&broker));
+        assert_eq!(book.total, Some(90.));
+        assert!(!book.partial);
+        assert_eq!(book.movement(), Movement { known: None, pct: None, complete: false });
+        let book = from(std::slice::from_ref(&cash));
+        assert_eq!(book.movement(), Movement { known: Some(0.), pct: Some(0.), complete: true });
+        let book = from(&[cash, broker, Balance::new(Wallet::Spot, "BTC", 0.5)]);
+        assert_eq!(book.movement(), Movement { known: Some(10.), pct: None, complete: false });
+        assert_eq!(book.accounts[0].movement(), book.movement());
+        let json = serde_json::to_string(&book).unwrap();
+        assert!(!json.contains("coverage"));
+    }
+
+    #[test]
+    fn subtotal_is_comparable_when_an_entire_unpriced_line_was_excluded() {
+        let exchange = ProviderId::Binance;
+        let mut account = Account::new(exchange);
+        account.holdings = Some(value(
+            exchange,
+            &[Balance::new(Wallet::Spot, "BTC", 1.), Balance::new(Wallet::Spot, "UNKNOWN", 2.)],
+            &[],
+            &prices(),
+        ));
+        let book = Portfolio::of(&BTreeMap::from([(exchange, account)]), [], None);
+        assert!(book.partial);
+        assert_eq!(book.movement(), Movement { known: Some(20.), pct: Some(25.), complete: false });
     }
 
     #[test]
@@ -612,16 +878,17 @@ mod tests {
             mark: 100.0,
             liquidation: None,
             leverage: Some(5.0),
-            isolated: false,
+            margin: Margin::Cross,
+            payoff: Payoff::Linear { base_per_unit: 1. },
             pnl: -20.0,
             pnl_asset: "USDT".into(),
-            exposure: -200.0,
+            exposure: Some(-200.0),
             day: Some(Price { last: 100.0, open: 80.0 }),
         };
         let holdings = value(
             ProviderId::Binance,
             &[Balance::new(Wallet::UsdFutures, "USDT", 1000.0)],
-            &[short],
+            std::slice::from_ref(&short),
             &prices(),
         );
         // The contract rose from 80 to 100: the short, worth 200 now, lost 40.
@@ -629,6 +896,42 @@ mod tests {
         assert_eq!(holdings.positions[0].change, Some(-40.0));
         assert_eq!(holdings.total, 1000.0);
         assert_eq!(holdings.positions[0].pnl_value, Some(-20.0));
+
+        let usdc =
+            Position { pnl_asset: "USDC".into(), kind: PositionKind::UsdcPerpetual, ..short };
+        let rows = [usdc];
+        let prices = HashMap::from([("USDC".into(), Price { last: 0.98, open: 0.99 })]);
+        let valued = value(ProviderId::Bybit, [], &rows, &prices);
+        let row = &valued.positions[0];
+        assert_eq!(row.position.exposure, Some(-196.));
+        assert_eq!(row.settlement_value, Some(0.98));
+        assert_eq!(row.change, Some(-39.2));
+        assert_eq!(row.pnl_value, Some(-19.6));
+        let no_rate = value(ProviderId::Bybit, [], &rows, &HashMap::new());
+        assert_eq!(no_rate.positions[0].position.exposure, None);
+        assert_eq!(no_rate.positions[0].pnl_value, None);
+        let reported = value(ProviderId::Okx, [], &rows, &prices);
+        assert_eq!(reported.positions[0].position.exposure, Some(-200.));
+    }
+
+    #[test]
+    fn a_partial_exchange_valuation_has_no_implied_whole_price_or_invented_return() {
+        let balances = [
+            Balance { usd: Some(48.), ..Balance::new(Wallet::Spot, "ALPHA", 12.) },
+            Balance::new(Wallet::Funding, "ALPHA", 6.),
+            Balance::new(Wallet::Spot, "BETA", 2.),
+        ];
+        let prices = HashMap::from([("BETA".into(), Price { last: 7., open: 0. })]);
+        let h = value(ProviderId::Binance, &balances, &[], &prices);
+        assert_eq!(h.total, 62.);
+        let a = &h.assets[0];
+        assert_eq!(a.amount, 18.);
+        assert_eq!(a.value, Some(48.));
+        assert!(a.partial && a.price.is_none());
+        assert_eq!(h.assets[1].price, Some(7.));
+        assert!(h.assets[1].change.is_none());
+        assert!(h.assets[1].change_pct.is_none());
+        assert_eq!(h.change, 0.);
     }
 
     fn account(exchange: ProviderId, balances: &[Balance]) -> Account {
@@ -679,7 +982,7 @@ mod tests {
         assert_eq!(portfolio.accounts.len(), 3);
         // Accounts come in ProviderId order: Binance, Bybit (never read), OKX.
         assert_eq!(portfolio.accounts[1].total, None);
-        let pct = Totals::of(&accounts).and_then(Totals::change_pct).unwrap();
+        let pct = portfolio.movement().pct.unwrap();
         assert!((pct - 30.0 / 130.0 * 100.0).abs() < 1e-9);
         assert_eq!(Portfolio::of(&BTreeMap::new(), std::iter::empty(), None).total, None);
     }
@@ -708,10 +1011,11 @@ mod tests {
             mark: 100.,
             liquidation: Some(50.),
             leverage: Some(5.),
-            isolated: false,
+            margin: Margin::Cross,
+            payoff: Payoff::Inverse { usd_per_unit: 50. },
             pnl: 0.1,
             pnl_asset: "BTC".into(),
-            exposure: 50.,
+            exposure: Some(50.),
             day: Some(Price { last: 100., open: 80. }),
         };
         let holdings =
@@ -731,7 +1035,8 @@ mod tests {
         let cny = portfolio.clone().converted(valuation.clone());
         // USDT 100 + BTC 100 + EUR's USD 10 = USD 210.
         assert_eq!(cny.total, Some(1470.));
-        assert_eq!(cny.change, Some(210.)); // BTC 20 + USD exposure 50 * 20%.
+        // BTC 20 plus an inverse face of 50 USD × (1/80 − 1/100) BTC/USD × spot 100.
+        assert_eq!(cny.change, Some(227.5));
         assert_eq!(cny.accounts[0].wallets[0].value, 1470.);
         let eur = cny.assets.iter().find(|a| a.asset == "EUR").unwrap();
         assert_eq!(
@@ -742,8 +1047,8 @@ mod tests {
         assert_eq!((btc.amount, btc.price, btc.change_pct), (1., Some(700.), Some(25.)));
         assert_eq!(cny.positions[0].position, position);
         assert_eq!(cny.positions[0].pnl_value, Some(70.));
-        assert_eq!(cny.positions[0].exposure_value, 350.);
-        assert_eq!(cny.positions[0].change, Some(70.));
+        assert_eq!(cny.positions[0].exposure_value, Some(350.));
+        assert_eq!(cny.positions[0].change, Some(87.5));
         let json = serde_json::to_value(&cny).unwrap();
         assert_eq!(json["valuation"]["currency"], "CNY");
         assert_eq!(json["positions"][0]["pnlValue"], 70.);
@@ -755,7 +1060,7 @@ mod tests {
         });
         assert_eq!(jpy.total, Some(31_605.));
         assert_eq!(jpy.positions[0].pnl_value, Some(1_505.));
-        assert_eq!(jpy.positions[0].exposure_value, 7_525.);
+        assert_eq!(jpy.positions[0].exposure_value, Some(7_525.));
         assert_eq!(jpy.positions[0].position, position);
 
         let available = portfolio.clone().converted(

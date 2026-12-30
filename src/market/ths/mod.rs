@@ -16,8 +16,8 @@ use crate::app::App;
 use tokio::sync::{oneshot, watch};
 
 use super::{
-    BoxFuture, Candidate, Candle, ChartMode, ChartSpec, Error, IntervalSpec, LiveEvent, Provider,
-    ProviderId, Search, StatsSpan, Trade,
+    BoxFuture, Candidate, Candle, ChartMode, ChartSpec, Error, IntervalSpec, Provider, ProviderId,
+    Search, StatsSpan, Trade,
 };
 use crate::model::{FeedControl, Instrument};
 
@@ -213,7 +213,7 @@ impl Provider for Ths {
         &self,
         instrument: Instrument,
         stop: oneshot::Receiver<()>,
-        events: tokio::sync::mpsc::UnboundedSender<LiveEvent>,
+        events: crate::market::channel::Sender,
     ) -> BoxFuture<'static, ()> {
         Box::pin(quotes::stream(instrument.symbol, stop, events))
     }
@@ -371,6 +371,9 @@ fn weeks(days: &[Candle]) -> Vec<Candle> {
                 week.high = week.high.max(day.high);
                 week.low = week.low.min(day.low);
                 week.close = day.close;
+                week.turnover = super::Turnover::reported(
+                    week.turnover.amount().zip(day.turnover.amount()).map(|(a, b)| a + b),
+                );
             }
             _ => weeks.push(Candle { time: start, ..*day }),
         }
@@ -463,10 +466,15 @@ mod tests {
             high,
             low,
             close,
+            turnover: crate::market::Turnover::reported(Some(104.5)),
+            origin: Default::default(),
         };
         // 2026-10-23 (Friday), then Monday 26th to Wednesday 28th.
         let friday = crate::calendar::days_from_civil(2026, 10, 23);
         let monday = friday + 3;
+        let mut incomplete = [day(monday, 11., 12., 10., 11.); 2];
+        incomplete[1].turnover = Default::default();
+        assert_eq!(weeks(&incomplete)[0].turnover.amount(), None);
         let weeks = weeks(&[
             day(friday, 10.0, 11.0, 9.0, 10.5),
             day(monday, 10.6, 12.0, 10.1, 11.8),
@@ -475,6 +483,7 @@ mod tests {
         ]);
         assert_eq!(weeks.len(), 2);
         let week = weeks[1];
+        assert_eq!(week.turnover.amount(), Some(313.5));
         assert_eq!(week.time, (monday * 86_400 - session::OFFSET) as f64);
         assert_eq!((week.open, week.high, week.low, week.close), (10.6, 12.0, 9.5, 10.2));
     }

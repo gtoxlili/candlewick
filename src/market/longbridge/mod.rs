@@ -2,21 +2,22 @@
 //! OpenAPI credentials (see `credentials.rs`).
 
 mod api;
-mod clock;
 mod proto;
 mod service;
+mod sessions;
 mod stream;
+
+pub use sessions::Sessions;
+#[cfg(feature = "test-support")]
+pub(crate) use sessions::specimen;
 
 use crate::app::App;
 use tokio::sync::{oneshot, watch};
 
-use self::{
-    clock::Market,
-    proto::{adjust, cmd, period, trade_session},
-};
+use self::proto::{adjust, cmd, period, trade_session};
 use super::{
-    BoxFuture, Candidate, Candle, ChartMode, ChartSpec, Error, IntervalSpec, LiveEvent, Provider,
-    ProviderId, Search, StatsSpan, Trade,
+    BoxFuture, Candidate, Candle, ChartMode, ChartSpec, Error, IntervalSpec, Provider, ProviderId,
+    Search, StatsSpan, Trade, clock::Market,
 };
 use crate::{
     i18n::{self, Locale},
@@ -74,8 +75,8 @@ impl Provider for Longbridge {
             return Err(invalid());
         }
         instrument.quote = match market_of(&instrument.symbol).unwrap() {
-            clock::Market::Us => "USD",
-            clock::Market::Hk => "HKD",
+            Market::Us => "USD",
+            Market::Hk => "HKD",
             _ => "CNY",
         }
         .to_owned();
@@ -83,6 +84,25 @@ impl Provider for Longbridge {
             *name = name.trim().chars().take(40).collect();
         }
         Ok(())
+    }
+
+    fn bare(&self, symbol: &str) -> Option<Instrument> {
+        let symbol = symbol.trim().to_uppercase();
+        if symbol.is_empty() {
+            return None;
+        }
+        let mut item = Instrument::bare(ProviderId::Longbridge, &symbol);
+        // Preserve opaque broker identifiers on the read-only API. Where
+        // a market is known, the same validation as search supplies units.
+        if let Some(market) = market_of(&symbol)
+            && let Some((code, _)) = symbol.rsplit_once('.')
+        {
+            item.base = code.to_owned();
+            if self.validate(&mut item).is_ok() {
+                item.decimals = Some(decimals(market, code));
+            }
+        }
+        Some(item)
     }
 
     fn search<'a>(&'a self, query: &'a str) -> BoxFuture<'a, Search> {
@@ -158,7 +178,7 @@ impl Provider for Longbridge {
         &self,
         instrument: Instrument,
         stop: oneshot::Receiver<()>,
-        events: tokio::sync::mpsc::UnboundedSender<LiveEvent>,
+        events: crate::market::channel::Sender,
     ) -> BoxFuture<'static, ()> {
         Box::pin(async move {
             let closed = events.clone();
@@ -378,6 +398,8 @@ async fn history(
             high: decimal(&c.high),
             low: decimal(&c.low),
             close: decimal(&c.close),
+            turnover: super::Turnover::reported(c.turnover.parse().ok()),
+            origin: Default::default(),
         })
         // A candle without prices (seen for indexes) can't be drawn.
         .filter(|c| c.low > 0.0 && c.high > 0.0)
@@ -388,32 +410,8 @@ async fn history(
     Ok(candles)
 }
 
-/// The latest price of a full quote and the close its change counts from:
-/// the regular session's, or a US extended session's if that traded later.
-fn latest(quote: &proto::SecurityQuote) -> (f64, f64, i32) {
-    let mut latest = (
-        quote.timestamp,
-        decimal(&quote.last_done),
-        decimal(&quote.prev_close),
-        trade_session::INTRADAY,
-    );
-    for (session, extended) in [
-        (trade_session::PRE, &quote.pre_market_quote),
-        (trade_session::POST, &quote.post_market_quote),
-        (trade_session::OVERNIGHT, &quote.over_night_quote),
-    ] {
-        if let Some(ext) = extended
-            && ext.timestamp > latest.0
-            && decimal(&ext.last_done) > 0.0
-        {
-            latest = (ext.timestamp, decimal(&ext.last_done), decimal(&ext.prev_close), session);
-        }
-    }
-    (latest.1, latest.2, latest.3)
-}
-
 fn decimal(text: &str) -> f64 {
-    text.parse().unwrap_or(0.0)
+    text.parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -429,6 +427,35 @@ mod tests {
         assert_eq!(guesses("700.hk"), ["700.HK"]);
         assert!(guesses("0").is_empty());
         assert!(guesses("茅台").is_empty());
+    }
+
+    #[test]
+    fn symbol_only_history_has_a_label_and_the_same_units_as_search() {
+        for (symbol, name, quote, decimals) in [
+            ("AAPL.US", "AAPL", "USD", 2),
+            ("brk.b.us", "BRK.B", "USD", 2),
+            ("700.HK", "700", "HKD", 3),
+            ("510300.SH", "510300", "CNY", 3),
+        ] {
+            let item = Longbridge.bare(symbol).unwrap();
+            assert_eq!(item.pair_label(), name);
+            assert_eq!(item.quote, quote);
+            assert_eq!(item.decimals, Some(decimals));
+        }
+    }
+
+    #[test]
+    fn daily_label_keeps_the_exchange_date_on_both_sides_of_dst() {
+        let item = Longbridge.bare("AAPL.US").unwrap();
+        let mut spec = Longbridge.chart_spec(&item);
+        let day = crate::calendar::days_from_civil(2026, 3, 9);
+        for season in [-4, -5] {
+            spec.day_offset = season * 3600;
+            for opening in [4, 5] {
+                let epoch = day * 86400 + opening * 3600;
+                assert_eq!((epoch + spec.date_offset()).div_euclid(86400), day);
+            }
+        }
     }
 
     #[test]

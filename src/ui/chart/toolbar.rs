@@ -7,7 +7,7 @@ use gpui_kit::{
     ParentElement, Render, SharedString, Styled, TestSupportExt as _, TextAlign, Window,
     assets::IconName,
     component::{
-        ActiveTheme as _, Icon, Sizable as _, Size,
+        Icon, Sizable as _, Size,
         button::{Button, ButtonVariants as _, Toggle},
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -30,16 +30,15 @@ use crate::ui::theme::Palette;
 /// What the toolbar offers besides its tools, and when each is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BarActions {
-    /// Undo brings back what the last removal took, so it appears only after a
-    /// removal.
     undo: bool,
+    redo: bool,
     /// The eraser removes every drawing, so it appears while there are any.
     clear: bool,
 }
 
 impl BarActions {
-    fn new(can_undo: bool, drawings: usize) -> Self {
-        Self { undo: can_undo, clear: drawings > 0 }
+    fn new(undo: bool, redo: bool, drawings: usize) -> Self {
+        Self { undo, redo, clear: drawings > 0 }
     }
 }
 
@@ -216,23 +215,16 @@ impl AnalysisBar {
 
     /// A tool of the pill. Pressed, it lifts off the pill's fill the way the
     /// chart-type toggle does.
-    fn pill_button(
-        &self,
-        index: usize,
-        tool: Tool,
-        pressed: bool,
-        palette: Palette,
-        cx: &App,
-    ) -> Toggle {
+    fn pill_button(&self, index: usize, tool: Tool, pressed: bool, palette: Palette) -> Toggle {
         Toggle::new(("chart-tool", index))
             .checked(pressed)
             .icon(Icon::new(tool_icon(tool)).with_size(Size::Small))
             .tooltip(tool_tooltip(tool))
             .with_size(Size::Small)
             .w(px(28.))
-            .rounded_full()
-            .text_color(if pressed { palette.foreground } else { palette.muted })
-            .when(pressed, |this| this.bg(cx.theme().background).shadow_xs())
+            .rounded(px(6.))
+            .text_color(if pressed { palette.glow } else { palette.muted })
+            .when(pressed, |this| this.bg(palette.glow.opacity(0.13)))
             .on_click({
                 let model = self.model.clone();
                 move |_, _, cx| {
@@ -249,11 +241,11 @@ impl AnalysisBar {
             .flex()
             .items_center()
             .p(px(2.))
-            .rounded_full()
-            .bg(palette.fill_strong)
+            .rounded(px(7.))
+            .bg(palette.fill)
             .whitespace_nowrap();
         for (index, entry) in tools().into_iter().enumerate() {
-            pill = pill.child(self.pill_button(index, entry, entry == tool, palette, cx));
+            pill = pill.child(self.pill_button(index, entry, entry == tool, palette));
         }
         pill.child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(palette.border)).child(
             Popover::new("chart-indicators")
@@ -261,24 +253,24 @@ impl AnalysisBar {
                 .offset(px(6.))
                 // The menu sits 4px from the edge, as the instrument picker's does.
                 .p(px(4.))
-                .trigger(self.menu_button(any_on, palette, cx))
+                .trigger(self.menu_button(any_on, palette))
                 .child(self.menu(palette, cx)),
         )
     }
 
     /// The menu trigger. It is a button rather than a toggle because a toggle
     /// takes the pointer down for itself, and the popover opens on that event.
-    fn menu_button(&self, on: bool, palette: Palette, cx: &App) -> Button {
+    fn menu_button(&self, on: bool, palette: Palette) -> Button {
         let button = Button::new("chart-indicators-button")
             .ghost()
             .icon(Icon::new(IconName::Sigma).with_size(Size::Small))
             .with_size(Size::Small)
             .w(px(28.))
-            .rounded_full()
+            .rounded(px(6.))
             .tooltip(t!("chart.indicators"))
             .accessibility_label(t!("chart.indicators"));
         if on {
-            button.bg(cx.theme().background).shadow_xs().text_color(palette.foreground)
+            button.bg(palette.glow.opacity(0.13)).text_color(palette.glow)
         } else {
             button.text_color(palette.muted)
         }
@@ -355,7 +347,7 @@ impl Render for AnalysisBar {
             (
                 model.app().clone(),
                 analysis.tool,
-                BarActions::new(analysis.can_undo(), analysis.drawings.len()),
+                BarActions::new(analysis.can_undo(), analysis.can_redo(), analysis.drawings.len()),
                 analysis.indicators.iter().any(|spec| spec.on),
             )
         };
@@ -363,16 +355,42 @@ impl Render for AnalysisBar {
 
         let mut bar = div().flex().items_center().gap_1().whitespace_nowrap();
         if actions.undo {
-            bar = bar.child(self.action_button(
-                "chart-undo",
-                IconName::Undo2,
-                t!("chart.undo").into(),
-                palette,
-                |model, cx| {
-                    model.analysis_mut().undo();
-                    model.analysis_changed(cx);
-                },
-            ));
+            bar = bar.child(
+                self.action_button(
+                    "chart-undo",
+                    IconName::Undo2,
+                    format!(
+                        "{}    {}",
+                        t!("appMenu.undo"),
+                        if cfg!(windows) { "Ctrl+Z" } else { "⌘Z" }
+                    )
+                    .into(),
+                    palette,
+                    |model, cx| {
+                        model.analysis_mut().undo();
+                        model.analysis_changed(cx);
+                    },
+                ),
+            );
+        }
+        if actions.redo {
+            bar = bar.child(
+                self.action_button(
+                    "chart-redo",
+                    IconName::Redo2,
+                    format!(
+                        "{}    {}",
+                        t!("appMenu.redo"),
+                        if cfg!(windows) { "Ctrl+Shift+Z" } else { "⇧⌘Z" }
+                    )
+                    .into(),
+                    palette,
+                    |model, cx| {
+                        model.analysis_mut().redo();
+                        model.analysis_changed(cx);
+                    },
+                ),
+            );
         }
         if actions.clear {
             bar = bar.child(self.action_button(
@@ -406,13 +424,26 @@ mod tests {
                 Tool::Drawing(DrawingKind::Measure),
             ]
         );
-        // Nothing drawn: no eraser. Nothing removed: no undo.
-        assert_eq!(BarActions::new(false, 0), BarActions { undo: false, clear: false });
-        // Drawings on the chart: the eraser. A removed drawing: also undo.
-        assert_eq!(BarActions::new(false, 2), BarActions { undo: false, clear: true });
-        assert_eq!(BarActions::new(true, 1), BarActions { undo: true, clear: true });
-        // Undo outlives the drawings it brings back.
-        assert_eq!(BarActions::new(true, 0), BarActions { undo: true, clear: false });
+        assert_eq!(
+            BarActions::new(false, false, 0),
+            BarActions { undo: false, redo: false, clear: false }
+        );
+        assert_eq!(
+            BarActions::new(false, false, 2),
+            BarActions { undo: false, redo: false, clear: true }
+        );
+        assert_eq!(
+            BarActions::new(true, true, 1),
+            BarActions { undo: true, redo: true, clear: true }
+        );
+        assert_eq!(
+            BarActions::new(true, false, 0),
+            BarActions { undo: true, redo: false, clear: false }
+        );
+        assert_eq!(
+            BarActions::new(false, true, 0),
+            BarActions { undo: false, redo: true, clear: false }
+        );
     }
 
     #[test]

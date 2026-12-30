@@ -6,7 +6,7 @@ use crate::{
     api,
     app::{App, Topic},
     i18n::{self, Locale},
-    model::Settings,
+    model::{Appearance, Settings},
     ui::{self, theme::Palette},
     update::{UpdateState, UpdateView},
 };
@@ -32,7 +32,7 @@ pub struct GeneralPage {
     /// What a save or the login item call said, as the group shows it.
     error: Option<String>,
     /// The status the offscreen renderer shows instead of the app's.
-    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     status: Option<AgentStatus>,
     _observers: Vec<Task<()>>,
 }
@@ -53,7 +53,7 @@ impl GeneralPage {
             login_busy: false,
             login_task: None,
             error: None,
-            #[cfg(all(target_os = "macos", feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             status: None,
             _observers: observers,
         }
@@ -91,7 +91,7 @@ impl GeneralPage {
 
     /// Whether agents have the skill, and who has it.
     fn status(&self) -> AgentStatus {
-        #[cfg(all(target_os = "macos", feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         if let Some(status) = &self.status {
             return status.clone();
         }
@@ -105,6 +105,49 @@ impl Render for GeneralPage {
         let p = Palette::current(&self.app, cx);
         let this = cx.entity().downgrade();
 
+        let appearance = {
+            let owner = this.clone();
+            parts::picker_row(
+                t!("settings.general.appearance"),
+                ui::widgets::pill_tabs(
+                    "app-appearance",
+                    [
+                        t!("settings.general.inherit"),
+                        t!("settings.general.light"),
+                        t!("settings.general.dark"),
+                    ]
+                    .map(SharedString::from),
+                    settings.appearance as usize,
+                    move |i, _, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.set(
+                                |s| {
+                                    s.appearance =
+                                        [Appearance::System, Appearance::Light, Appearance::Dark]
+                                            [*i]
+                                },
+                                cx,
+                            )
+                        });
+                    },
+                ),
+            )
+        };
+        if crate::app::PREVIEW {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    parts::group(&self.app, cx).child(appearance).child(
+                        div().border_t_1().border_color(p.border).child(self.language.clone()),
+                    ),
+                )
+                .child(parts::preview(&self.app, cx))
+                .children(
+                    self.error.as_ref().map(|e| parts::problem("general-problem", e.clone())),
+                );
+        }
         let login = {
             let this = this.clone();
             parts::switch_row(
@@ -119,11 +162,12 @@ impl Render for GeneralPage {
         };
         let auto_update = {
             let this = this.clone();
+            let available = !matches!(self.update.read(cx).view().state, UpdateState::Disabled);
             parts::switch_row(
                 "general-auto-update",
                 t!("settings.general.autoUpdate"),
-                settings.auto_update,
-                false,
+                available && settings.auto_update,
+                !available,
                 move |enabled, _, cx| {
                     let _ = this.update(cx, |this, cx| {
                         this.set(|settings| settings.auto_update = *enabled, cx);
@@ -134,7 +178,20 @@ impl Render for GeneralPage {
         // The line under the switch spans the row, where the longest
         // translation still fits.
         let status = self.status();
-        let agents = (settings.agent_access && status.on).then(|| agent_note(&status, &p));
+        let agents = if settings.agent_access && status.on {
+            agent_note(&status, &p)
+        } else {
+            div()
+                .text_size(px(11.))
+                .text_color(p.muted)
+                .whitespace_normal()
+                .child(if settings.agent_access {
+                    t!("settings.general.sync")
+                } else {
+                    t!("settings.general.accessScope")
+                })
+                .into_any_element()
+        };
         let access_label: SharedString = t!("settings.general.agentAccess").into();
         let access = {
             let this = this.clone();
@@ -163,7 +220,7 @@ impl Render for GeneralPage {
                         .child(label)
                         .child(switch),
                 )
-                .children(agents)
+                .child(agents)
         };
 
         let divider = |row: AnyElement| div().border_t_1().border_color(p.border).child(row);
@@ -173,7 +230,8 @@ impl Render for GeneralPage {
             .gap_4()
             .child(
                 parts::group(&self.app, cx)
-                    .child(self.language.clone())
+                    .child(appearance)
+                    .child(divider(self.language.clone().into_any_element()))
                     .child(divider(login.into_any_element())),
             )
             .child(
@@ -228,7 +286,7 @@ fn agent_list(agents: &[&'static str], locale: Locale) -> String {
 struct UpdateRow {
     app: App,
     /// The update view the offscreen renderer shows instead of the app's.
-    #[cfg(all(target_os = "macos", feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     preview: Option<UpdateView>,
     _observers: Vec<Task<()>>,
 }
@@ -241,14 +299,14 @@ impl UpdateRow {
         ];
         Self {
             app,
-            #[cfg(all(target_os = "macos", feature = "test-support"))]
+            #[cfg(feature = "test-support")]
             preview: None,
             _observers: observers,
         }
     }
 
     fn view(&self) -> UpdateView {
-        #[cfg(all(target_os = "macos", feature = "test-support"))]
+        #[cfg(feature = "test-support")]
         if let Some(preview) = &self.preview {
             return preview.clone();
         }
@@ -370,7 +428,7 @@ fn update_note(state: &UpdateState) -> Option<String> {
 }
 
 /// Every state the row draws, with the name its sample images use.
-#[cfg(any(test, all(target_os = "macos", feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 fn update_states() -> Vec<(&'static str, UpdateState)> {
     use UpdateState::*;
     vec![
@@ -387,7 +445,7 @@ fn update_states() -> Vec<(&'static str, UpdateState)> {
 }
 
 /// Update states and the longest assistant status in the real General page.
-#[cfg(all(target_os = "macos", feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub fn samples(
     cx: &mut gpui_kit::HeadlessAppContext,
     app: &App,

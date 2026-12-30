@@ -89,13 +89,13 @@ impl Pair {
         (price.is_finite() && price > 0.0).then_some(price)
     }
 
-    /// The price 24 hours ago, undone from the change; the price itself for
-    /// a pool too new to have one.
+    /// Reconstruct the reference from the published 24-hour change. A
+    /// missing change (common for a new pool) has no implied return.
     pub fn open(&self) -> Option<f64> {
         let price = self.price()?;
-        let pct = self.price_change.as_ref().and_then(|c| c.h24).unwrap_or(0.0);
+        let pct = self.price_change.as_ref()?.h24?;
         let open = price / (1.0 + pct / 100.0);
-        Some(if open.is_finite() && open > 0.0 { open } else { price })
+        (open.is_finite() && open > 0.).then_some(open)
     }
 
     pub fn liquidity(&self) -> Option<f64> {
@@ -105,8 +105,7 @@ impl Pair {
     /// The chart's statistics; the 24-hour range comes from elsewhere.
     pub fn stats(&self, high: Option<f64>, low: Option<f64>) -> Option<Stats> {
         let last = self.price()?;
-        let open = self.open()?;
-        let change = last - open;
+        let open = self.open();
         let txns = self.txns.as_ref().and_then(|t| t.h24.as_ref());
         Some(Stats {
             last,
@@ -115,8 +114,9 @@ impl Pair {
             volume: None,
             turnover: self.volume.as_ref().and_then(|v| v.h24),
             source_time: None,
-            change: Some(change),
-            change_pct: Some(if open > 0.0 { change / open * 100.0 } else { 0.0 }),
+            change: open.map(|v| last - v),
+            change_pct: open.and_then(|v| crate::format::change_pct(last, v)),
+            intraday: false,
             onchain: Some(Onchain {
                 liquidity: self.liquidity(),
                 market_cap: self.market_cap.filter(|v| v.is_finite()),
@@ -178,11 +178,11 @@ mod tests {
     fn missing_figures_are_tolerated() {
         let json = r#"{"chainId":"base","dexId":"uniswap","pairAddress":"0xAbC","baseToken":{"address":"0x1","name":"New","symbol":"NEW"},"quoteToken":{"address":"0x2","name":"WETH","symbol":"WETH"},"priceUsd":"0.5","priceChange":{"m5":1.0}}"#;
         let pair: Pair = serde_json::from_str(json).unwrap();
-        assert_eq!(pair.open(), Some(0.5));
+        assert_eq!(pair.open(), None);
         // Only a full EVM address is folded to lower case.
         assert_eq!(pair.symbol(), "base/0xAbC");
         let stats = pair.stats(None, None).unwrap();
-        assert_eq!(stats.change_pct, Some(0.0));
+        assert_eq!((stats.last, stats.change, stats.change_pct), (0.5, None, None));
         assert_eq!(stats.onchain.unwrap().buys, 0);
         let none: Pairs =
             serde_json::from_str(r#"{"schemaVersion":"1.0.0","pairs":null}"#).unwrap();

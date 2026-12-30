@@ -70,7 +70,20 @@ pub fn until_open(epoch: i64, trading_today: bool) -> i64 {
     (next - day) * DAY + SESSIONS[0].0 - secs
 }
 
-/// How long to rest with `until_open` seconds to go.
+/// A fixed-price extension can still change volume and turnover. Take
+/// one final reading at 15:31 instead of polling every three seconds.
+/// A deadline is a wall-clock instant, so a late wake cannot miss it.
+pub fn next_sample(epoch: i64, trading_today: bool) -> i64 {
+    let next = epoch + until_open(epoch, trading_today);
+    let (day, _) = local(epoch);
+    let final_mark = day * DAY - OFFSET + 15 * 3600 + 31 * 60;
+    if trading_today && crate::market::hours::fixed_price_since(day) && epoch < final_mark {
+        return next.min(final_mark);
+    }
+    next
+}
+
+/// Keep checking the calendar on long rests.
 pub fn rest(until_open: i64) -> Duration {
     Duration::from_secs(until_open.clamp(1, MAX_REST) as u64)
 }
@@ -150,6 +163,20 @@ mod tests {
             until_open(shanghai(2026, 10, 30, 20, 0), true),
             monday - shanghai(2026, 10, 30, 20, 0)
         );
+    }
+
+    #[test]
+    fn one_final_mark_without_a_new_polling_session() {
+        let today = |h, m| shanghai(2026, 10, 28, h, m);
+        let tomorrow = shanghai(2026, 10, 29, 9, 15);
+        assert_eq!(next_sample(today(10, 1), true), today(10, 1));
+        assert_eq!(next_sample(today(12, 0), true), today(13, 0));
+        assert_eq!(next_sample(today(15, 5), true), today(15, 31));
+        assert_eq!(next_sample(today(15, 30), true), today(15, 31));
+        assert_eq!(next_sample(today(15, 31), true), tomorrow);
+        assert_eq!(next_sample(today(15, 5), false), tomorrow);
+        let before = shanghai(2026, 7, 3, 15, 7);
+        assert_eq!(next_sample(before, true), shanghai(2026, 7, 6, 9, 15));
     }
 
     #[test]

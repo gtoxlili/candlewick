@@ -1,107 +1,103 @@
 <p align="center">
-  <img src="icons/128x128@2x.png" width="128" height="128" alt="Candlewick 应用图标：一条发光的实时价格线，末端是一个脉动的圆点">
+  <img src="icons/128x128@2x.png" width="105" height="105" alt="Candlewick">
 </p>
 
 <h1 align="center">Candlewick</h1>
 
-<p align="center">在 macOS 菜单栏或 Windows 任务栏里看加密货币和股票的实时价格，带实时行情图、盘口和成交。</p>
+<p align="center">上次收起速览后，价格去过哪里？</p>
+
+<p align="center"><a href="README.md">English</a>　·　简体中文　·　<a href="README.ja.md">日本語</a></p>
+
+Candlewick 是常驻 macOS 菜单栏和 Windows 任务栏的行情与个人资产应用。抬眼看价格，点开看变化，想追问时，把刚才那笔报价带到图表上。
 
 <p align="center">
-  <a href="https://github.com/gtoxlili/candlewick/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/gtoxlili/candlewick"></a>
-  <img alt="macOS 15 或更高，Apple 芯片" src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20silicon-black">
-  <img alt="Windows 10 或 11" src="https://img.shields.io/badge/Windows-10%20%C2%B7%2011-0078d4">
-  <a href="LICENSE"><img alt="许可证：GPL-3.0" src="https://img.shields.io/github/license/gtoxlili/candlewick"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/quick-zh-dark.webp">
+    <img width="32%" alt="速览中的报价、上次查看以来的走势及自选" src="docs/images/quick-zh-light.webp">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/dial-zh-dark.webp">
+    <img width="32%" alt="转动时盘查看各项自选在同一时刻的价格" src="docs/images/dial-zh-light.webp">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/holdings-zh-dark.webp">
+    <img width="32%" alt="正资产分布与各项持仓的估值" src="docs/images/holdings-zh-light.webp">
+  </picture>
 </p>
 
-<p align="center"><a href="README.md">English</a></p>
+<p align="center">速览　·　时盘　·　持仓<br>本页为应用在模拟行情和示例持仓下的实际渲染。</p>
 
-加密货币用币安、Bybit 或 OKX 的公开行情，不需要账号；只在链上交易的代币来自 DEX Screener 和 GeckoTerminal，同样不需要账号；美股、港股和 A 股来自长桥，需要你自己的 OpenAPI 凭证；A 股、指数、板块和场内基金也可以通过同花顺官方 CLI 获取。
+## 第一次使用
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/chart-dark.png">
-  <img alt="Candlewick 的行情窗口：实时更新的 BTC/USDT 1 分钟 K 线、24 小时最高最低价和成交量，以及带买卖力量对比的 20 档盘口" src="assets/chart-light.png">
-</picture>
+从[已发布的版本](https://github.com/gtoxlili/candlewick/releases)下载安装包。Apple 芯片的 Mac 需要 macOS 15 或更高版本，把应用拖到「应用程序」。Windows 10 / 11 x64 使用 `x64-setup.exe` 安装包。想体验这份源码里的改动，可以直接[运行隔离预览版](#从源码运行)。
 
-## 功能
+安装后第一次启动会打开工作区。关闭全部窗口，行情仍留在系统栏。主键打开速览，右键打开原生菜单。语言和外观默认跟随系统，简体中文、English、日本語以及红涨或绿涨都可单独选择。
 
-- 菜单栏或任务栏常驻一个标的或总资产，下拉菜单列出全部自选，最多 30 个
-- 工作区窗口：边栏里是持仓和带实时价格的自选，拖动排序、右键编辑，旁边是行情图或持仓；可以同时开多个窗口对照
-- 搜索（⌘K / Ctrl+K）同时查所有数据源，任何品种不加自选也能打开看完整行情图
-- 加密货币：币安、Bybit、OKX 任选一家，支持现货币对和 BTC/ETH 等反向报价
-- 链上：DEX Screener 收录的任何池子，Solana、Ethereum、Base、BNB Chain 等都有，按美元计价；填上自己的 CoinGecko API Key，K 线就走你的额度，付费套餐刷新更快
-- 股票：美股（含盘前、盘后、夜盘）、港股、A 股来自长桥，按代码添加；A 股、指数、同花顺板块和场内基金来自同花顺，按代码或中文名添加
-- 行情图随每笔成交跳动，带盘口和最近成交；登记过成本的品种在图上标出持仓成本
-- 价格提醒：在行情图上设一个价格，实时价格到达时收到系统通知，只触发一次
-- 图上分析：悬停卡片显示每根 K 线的数据，均线和布林带，趋势线、水平线、斐波那契回撤和测量工具，画线跟着品种保存
-- 填上交易所的 API Key 自动同步持仓；也可登记其他平台的股票、ETF、基金和黄金，只填数量与成本，程序跟踪行情或公布净值，汇总为 CNY、USD 或 JPY 总资产
-- 打开「AI 助手接入」，Claude Code、Codex 和 OpenCode 就能读取你的行情和持仓，并维护本地登记持仓
-- 界面有 English、简体中文、日本語，跟随系统或在设置里选
-- 红涨绿跌可选，开机启动，自动更新
+1. **点一下价格，收起速览。** 这一刻的有效价格成为起点。回来看小图，较粗的一笔是现在走了多远，细线留下本机收到过的高点和低点。即使价格已回到起点，仍能看到这次折返。点任意一根，直接选中对应的自选。
+2. **想知道是不是一起动的。** 在速览的走势上横拖一段，转动时盘。每行对准同一时刻，保留实际接收时间。想逐笔看最近一分钟，向下拉大号价格。想看更早的收盘记录，按 D。
+3. **想继续工作。** 按 F 把一个报价留在桌面，或沿右侧量尺拖出目标价，确认保存[提醒](docs/alerts.md)。提醒只判断运行时实际收到的有效报价，断线或休眠中可能错过短暂越线。
 
-## 安装
+在速览或工作区按一下 **/** 查看当前画面的操作，按住则松手收回。在「设置 → 键盘与手势」按一个键，可以查它在不同画面里的用途。
 
-**macOS**：下载[最新版本](https://github.com/gtoxlili/candlewick/releases/latest)里的 `Candlewick_<版本>_aarch64.dmg`，把 Candlewick 拖进「应用程序」。需要 macOS 15 或更高、Apple 芯片。它只在菜单栏里，没有 Dock 图标。
+## 行情总览
 
-**Windows**：下载并运行 `Candlewick_<版本>_x64-setup.exe`，需要 Windows 10 或 11。SmartScreen 拦下时，点「更多信息」再点「仍要运行」。价格显示在任务栏时钟旁边。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/market-zh-dark.webp">
+    <img alt="行情总览中的七项自选共用百分尺，下方是本机接收记录" src="docs/images/market-zh-light.webp">
+  </picture>
+</p>
 
-## 看币对
+每列共用一把百分尺。币对看滚动 24 小时，证券和黄金看前收，场外基金看上次公布的单位净值。报价没有高低区间时，只画已知的价位。形状用来认标的，位置才是读数。见[怎样读图](docs/design.md)。
 
-搜索 `BTC` 或 `ETH` 查看所选交易所的现货币对。搜索 `BTC/ETH` 查看 1 BTC 能换多少 ETH。交易所只列出 ETH/BTC 时，搜索结果和图表标题会标明「ETH/BTC 的倒数」。交易所链接打开原始市场。
+- 按 **Y** 拖动等幅线，看同一个涨跌幅对应的各个价格。按住 **H** 或 **L**，让所有高点或低点对齐。按住空格看柱形。
+- 下方时间带显示本机每五秒留下的最后一笔，最长一小时。横拖选择区间，**B** 找同时变价的标的最多的五秒，**Z** 选覆盖面最广的一段。基金净值按公布日期读，分时记录留空。
+- **⌘K / Ctrl+K** 搜索。回车打开，⌥↵ / Alt+Enter 加入自选。用 ⌘J / Ctrl+J 暂存结果，跨搜索选好最多四项后按 ⌘⇧↵ / Ctrl+Shift+Enter 做[价格对照](docs/workspace.md#搜索和对照)。
+- 按 **T** 打开[交易时钟](docs/hours.md)。转动外圈时，各市场时间一起走。交易日程与行情连接状态分开显示。
 
-## 看股票
+## 打开一个品种
 
-在「设置 → 行情数据」中可以选择一家，也可以两家都用。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/chart-zh-dark.webp">
+    <img alt="BTC/USDT 分钟图、从选定成交柱开始计算的累计均价和盘口" src="docs/images/chart-zh-light.webp">
+  </picture>
+</p>
 
-- **长桥**提供美股、港股和 A 股。填入 [长桥 OpenAPI](https://open.longbridge.com/) 用户中心的 App Key、App Secret 和 Access Token。
-- **同花顺**提供 A 股、指数、板块和场内基金。仅使用这个数据源时需要另行安装[同花顺官方 CLI](https://fuyao.aicubes.cn/docs/developer-tools/cli/)。使用 Node.js 22.x（至少 22.13）或 24 及以上版本，执行 `npm install -g --ignore-scripts @hithink-tech/hithink-finance-cli`，然后点「连接」。已有登录会直接复用，否则按提示在浏览器中授权。「断开」只停用本应用的同花顺行情。自选由 Candlewick 本地管理。
+把指针移入图内，查看对应时段的开高低收。沿价格轴拖出一把相对尺，向图内移动可取到蜡烛的端点。按 **L** 切换对数刻度。点击成交柱设置累计均价起点，按 **V** 改用成交额分配横向空间。按 **X** 核对原始数表。各项操作按来源提供的数据出现。
 
-搜索 AAPL、700、600519 等代码，或输入同花顺当前的中文简称，例如「平安银行」。⌥↵ 加入自选，↵ 直接打开。同花顺报价在交易时段每几秒刷新，股票、指数和 ETF 可看日线和周线，场内 LOF 只有报价。
+按住 ⌘ / Ctrl 点另一项自选，新开工作区。多个窗口可以[联动量尺、对照时段和共享画线](docs/workspace.md#品种图)。从持仓明细进图时，原始取价和时间仍在，K 线由图表自己的行情源提供。
 
-## 看持仓
+## 行情和账户
 
-1. 在交易所创建 API Key，只需要读取权限；OKX 还要设一个 Passphrase。
-2. 粘贴到「设置 → 账户」。
-3. 下拉菜单最上面就是「总资产」和 24h 涨跌；它的二级菜单里有当日盈亏、各账户、最大的几项资产和合约仓位，点任一行在工作区里打开持仓，持仓显示时总资产随行情跳动。
-4. 「设置 → 菜单栏 → 菜单栏显示」选「总资产」，菜单栏 / 任务栏就显示总资产而不是某个币的价格。
+| 内容 | 获取方式 |
+|---|---|
+| 现货、盘口与成交 | 币安、Bybit 或 OKX 公开行情。搜索 `BTC/ETH` 时，若只有反向市场，会标出倒数 |
+| 美股、港股、A 股 | 在「行情数据」中连接[长桥 OpenAPI](https://open.longbridge.com/)，行情深度和交易时段取决于权限 |
+| A 股、指数、板块和场内基金 | 另行安装[同花顺官方 CLI](https://fuyao.aicubes.cn/docs/developer-tools/cli/)，在设置中授权 |
+| 人民币场外基金、上金所 Au99.99 | 东方财富公开行情。黄金以元每克计，另可核对上金所公开的历史日报 |
+| 链上交易池 | DEX Screener、GeckoTerminal，或自己的 CoinGecko 额度 |
 
-## 常见问题
+普通版在「设置 → 账户」添加交易所只读 API Key。也可以单独登记持仓。按 **⌘0 / Ctrl+0** 查看资产、账户和合约，在 CNY、USD、JPY 之间临时切换。**R** 逐项核对两次估值之差，**S** 试算价格变化对所选持仓的影响。只有已知部分计入估值。价格影响、成本盈亏和两次读数之差各有[计算口径](docs/holdings.md)。应用不下单。
 
-**访问不了交易所的网站也能用吗？** 能。它走系统代理，主地址不通时会自动换备用地址。
+本机记录和估值回看只在本次运行期间保留。设置、登记持仓、提醒和账户凭据在本机配置目录，`credentials.json` 为明文敏感文件，请保护目录权限。可选的[本机助手接入](docs/agent-access.md)默认关闭。开启后，授权助手可以读取行情与持仓、维护登记记录。隐藏界面金额不改变接口权限。
 
-**占用多少资源？** 没有窗口时它只维持行情连接，收到新报价才重绘菜单栏。
+## 从源码运行
 
-**会收集数据吗？** 不会。它只连你用到的交易所、DEX Screener、GeckoTerminal、长桥和同花顺，以及 GitHub（检查更新，可在设置里关掉）。凭证和 Key 只保存在本机，Candlewick 从不下单。打开「AI 助手接入」后，本机的 AI 助手能读取数据，别的电脑和网页都读不到。
-
-**有 Intel 版本吗？** 暂时没有。
-
-## 从源码构建
-
-需要一个 Rust 工具链，1.98 或更高。Windows 上要用 MSVC 工具链，并装上 Visual Studio 的 C++ 生成工具；Mac 上需要 macOS 15 或更高、Apple 芯片。
+使用 Rust 1.98 或更新的稳定版。Mac 安装 Xcode 命令行工具。Windows 使用 MSVC 工具链、Visual Studio C++ 生成工具与 Windows SDK。
 
 ```sh
-cargo run              # 从源码运行
-cargo build --release  # 可执行文件在 target/release/
+cargo run --locked --release --features preview
 ```
 
-把 `CANDLEWICK_CONFIG_DIR` 指向一个自己的目录，开发时的运行就不会碰你真正的设置和 Key。同花顺授权由当前系统用户共享，独立于此目录。
+预览版使用独立身份和配置，以真实公开行情启动，持仓为空。预览版不读取普通版凭据，不连接账户、同花顺和本机助手，也不注册登录启动或自动更新。普通版用 `cargo run --locked --release`。指定 `CANDLEWICK_CONFIG_DIR` 可以另选配置目录，预览版还会进入它的 `preview` 子目录。同花顺 CLI 的系统登录独立于这个目录。
 
-Windows 版见 [docs/windows.md](docs/windows.md)，发布流程见 [docs/release.md](docs/release.md)。
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
 
-## 代码结构
+[离屏工作室](docs/studio.md)可以用样本数据运行真实界面、模拟输入、逐帧读回、检查布局和测量绘制时间。更多资料见[工作区](docs/workspace.md)、[行情来源](docs/market-data-providers.md)、[macOS](docs/macos-tray.md)、[Windows](docs/windows.md)和[发布](docs/release.md)。
 
-- `src/main.rs`：启动应用；GPUI 画窗口和跑事件循环，网络 I/O 在 tokio 运行时里
-- `src/window.rs`：工作区和设置窗口的登记、打开与路由
-- `src/ui/`：GPUI 视图：工作区（`workspace/`，边栏和搜索）、行情图（`chart/`）、持仓（`holdings/`）、设置（`settings/`），配色在 `theme.rs`；见 [docs/workspace.md](docs/workspace.md)
-- `src/api.rs`：窗口读写设置、Key、行情和持仓时调用的函数
-- `src/platform/`：macOS 菜单栏和 Windows 任务栏，以及两个系统之间其余不同的部分
-- `src/market/`：行情与持仓，各数据源的实现。接入说明见 [docs/market-data-providers.md](docs/market-data-providers.md)
-- `src/portfolio.rs`：持仓估值
-- `src/alerts.rs`：价格提醒，见 [docs/alerts.md](docs/alerts.md)
-- `src/agent/`：AI 助手接入，本机行情与持仓接口和 skill，见 [docs/agent-access.md](docs/agent-access.md)
-- `locales/`：全部文字，英文、中文、日文各一份，按界面分文件，见 [docs/i18n.md](docs/i18n.md)
-
-基于 Rust 和 GPUI 构建，用的是 [gpui-fast](https://github.com/longbridge/gpui-fast) 与 [GPUI Kit](https://github.com/longbridge/gpui-kit)。
-
-## 许可
-
-[GPL-3.0](LICENSE)。本项目与币安、Bybit、OKX、DEX Screener、CoinGecko、长桥、同花顺均无关联，价格仅供参考，不构成投资建议。
+[GPL-3.0](LICENSE) · Candlewick 独立开发，与所列数据源无隶属关系。行情及试算仅供参考。

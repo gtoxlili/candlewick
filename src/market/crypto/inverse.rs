@@ -51,6 +51,8 @@ pub fn candle(candle: Candle) -> Option<Candle> {
         high: reciprocal(candle.low)?,
         low: reciprocal(candle.high)?,
         close: reciprocal(candle.close)?,
+        turnover: candle.turnover.inverse(),
+        origin: Default::default(),
     })
 }
 
@@ -63,7 +65,7 @@ pub fn trade(trade: Trade) -> Option<Trade> {
     Some(Trade {
         price: reciprocal(trade.price)?,
         qty: quantity(trade.price, trade.qty)?,
-        sell: !trade.sell,
+        direction: trade.direction.reversed(),
         ..trade
     })
 }
@@ -97,7 +99,7 @@ pub fn event(event: LiveEvent) -> Option<LiveEvent> {
         LiveEvent::Stats { stats: value } => LiveEvent::Stats { stats: stats(value)? },
         LiveEvent::Tick { price, time } => LiveEvent::Tick { price: reciprocal(price)?, time },
         LiveEvent::Book { mut books } => {
-            for book in &mut books {
+            for book in std::sync::Arc::make_mut(&mut books) {
                 // Best ask becomes best bid. The ordering within each side
                 // already starts with the best price.
                 std::mem::swap(&mut book.asks, &mut book.bids);
@@ -107,9 +109,10 @@ pub fn event(event: LiveEvent) -> Option<LiveEvent> {
             LiveEvent::Book { books }
         }
         LiveEvent::Trades { trades } => {
-            LiveEvent::Trades { trades: trades.into_iter().filter_map(trade).collect() }
+            LiveEvent::Trades { trades: trades.iter().copied().filter_map(trade).collect() }
         }
         LiveEvent::State { .. } => event,
+        LiveEvent::Sessions(_) => return None,
     })
 }
 
@@ -145,13 +148,23 @@ mod tests {
 
     #[test]
     fn high_low_volume_and_percentage_have_the_new_denomination() {
-        let bar = Candle { time: 1., open: 0.025, high: 0.05, low: 0.02, close: 0.04 };
+        let bar = Candle {
+            time: 1.,
+            open: 0.025,
+            high: 0.05,
+            low: 0.02,
+            close: 0.04,
+            turnover: Default::default(),
+            origin: Default::default(),
+        };
         let inverted = candle(bar).unwrap();
         assert_eq!(
             (inverted.time, inverted.open, inverted.high, inverted.low, inverted.close),
             (1., 40., 50., 20., 25.)
         );
-        let s = stats(super::super::stats(0.04, 0.025, 0.05, 0.02, 100., 3.)).unwrap();
+        let s =
+            stats(super::super::stats(0.04, 0.025, 0.05, 0.02, 100., 3., Some(1_790_827_843_818.)))
+                .unwrap();
         assert_eq!(
             (s.last, s.high, s.low, s.volume, s.turnover),
             (25., Some(50.), Some(20.), Some(3.), Some(100.))
@@ -164,15 +177,25 @@ mod tests {
 
     #[test]
     fn taker_and_book_sides_flip_and_quantity_is_in_btc() {
-        let trade =
-            trade(Trade { id: 42, price: 0.04, qty: 2., time: 1., sell: false, extended: false })
-                .unwrap();
-        assert_eq!((trade.id, trade.price, trade.qty, trade.sell), (42, 25., 0.08, true));
+        let trade = trade(Trade {
+            id: 42,
+            price: 0.04,
+            qty: 2.,
+            time: 1.,
+            direction: crate::market::TradeDirection::from_sell(false),
+            extended: false,
+        })
+        .unwrap();
+        assert_eq!(
+            (trade.id, trade.price, trade.qty, trade.direction),
+            (42, 25., 0.08, crate::market::TradeDirection::Sell)
+        );
         let book = Book {
             bids: vec![Level { price: 0.025, qty: 8. }],
             asks: vec![Level { price: 0.04, qty: 2. }, Level { price: 0.05, qty: 1. }],
         };
-        let Some(LiveEvent::Book { books }) = event(LiveEvent::Book { books: vec![book] }) else {
+        let Some(LiveEvent::Book { books }) = event(LiveEvent::Book { books: vec![book].into() })
+        else {
             panic!()
         };
         let book = &books[0];

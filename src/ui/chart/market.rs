@@ -2,7 +2,16 @@
 //! the trades and provider pages that fold into them, the latest trades, and
 //! the statistics of the stretch on screen.
 
-use std::collections::{BTreeMap, BTreeSet};
+pub(crate) mod depth;
+pub(crate) mod pulses;
+pub(crate) mod recovery;
+use recovery::{Fault, Reason};
+
+use depth::Depth;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use crate::market::{Book, Candle, FeedState, IntervalSpec, LiveEvent, Stats, Trade};
 
@@ -16,14 +25,6 @@ pub const MAX_TRADES: usize = 60;
 /// Prices held while an interval's history loads.
 const MAX_PENDING: usize = 5000;
 
-/// A closed candle's close, at the time the line puts it: the candle's middle,
-/// where the candle-to-line morph keeps it.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LinePoint {
-    pub time: f64,
-    pub value: f64,
-}
-
 /// History and live state of one interval.
 ///
 /// Closed candles are ordered by time, each time once; the forming candle is
@@ -34,16 +35,22 @@ pub struct Series {
     interval: IntervalSpec,
     candles: Vec<Candle>,
     live: Option<Candle>,
-    /// The line, built from `candles` on first use after a change.
-    line: Option<Vec<LinePoint>>,
     ready: bool,
+    fault: Option<Fault>,
     /// The history request in flight.
     load: Option<u64>,
     /// Prices seen while the history request was in flight.
     pending: Vec<Pending>,
+    /// A late print can extend the range but cannot become the close.
+    last_print: f64,
+    /// Some only for an open constructed here, never a published open.
+    first_print: Option<f64>,
+    /// Changes to anything other than a patch to the final candle.
+    history_revision: u64,
     exhausted: bool,
     /// The older-page request in flight.
     older: Option<u64>,
+    older_fault: Option<Fault>,
     revision: u64,
 }
 
@@ -59,12 +66,16 @@ impl Series {
             interval,
             candles: Vec::new(),
             live: None,
-            line: None,
             ready: false,
+            fault: None,
             load: None,
             pending: Vec::new(),
+            last_print: f64::NEG_INFINITY,
+            first_print: None,
+            history_revision: 0,
             exhausted: false,
             older: None,
+            older_fault: None,
             revision: 0,
         }
     }
@@ -88,6 +99,13 @@ impl Series {
         self.ready
     }
 
+    pub fn fault(&self) -> Option<Fault> {
+        self.fault
+    }
+
+    pub fn older_fault(&self) -> Option<Fault> {
+        self.older_fault
+    }
     pub fn loading(&self) -> bool {
         self.load.is_some()
     }
@@ -104,6 +122,9 @@ impl Series {
     /// One trade at `time` (epoch seconds). Returns true when it belongs to a
     /// candle only the provider can start.
     pub fn add(&mut self, price: f64, time: f64) -> bool {
+        if !crate::alerts::valid_price(price) || !time.is_finite() || time < 0. {
+            return false;
+        }
         let secs = f64::from(self.interval.secs);
         if self.interval.aligned {
             let bucket = (time / secs).floor() * secs;
@@ -113,15 +134,19 @@ impl Series {
                     // one; anything earlier is already part of history.
                     if self.candles.last().is_none_or(|last| bucket > last.time) {
                         self.live = Some(flat(bucket, price));
+                        self.last_print = time;
+                        self.first_print = Some(time);
                         self.touch();
                     }
                 }
                 Some(live) if bucket > live.time => {
                     self.close(live);
                     self.live = Some(flat(bucket, price));
+                    self.last_print = time;
+                    self.first_print = Some(time);
                     self.touch();
                 }
-                Some(live) if bucket == live.time => self.update_live(price),
+                Some(live) if bucket == live.time => self.update_live(price, time),
                 Some(_) => {}
             }
             false
@@ -138,7 +163,7 @@ impl Series {
             if time >= live.time + secs {
                 return true;
             }
-            self.update_live(price);
+            self.update_live(price, time);
             false
         }
     }
@@ -151,6 +176,9 @@ impl Series {
             return;
         }
         for candle in unique_sorted(fresh.to_vec()) {
+            if self.live.is_none_or(|live| candle.time >= live.time) {
+                self.first_print = None;
+            }
             match self.live {
                 None => {
                     if self.candles.last().is_some_and(|last| candle.time <= last.time) {
@@ -173,8 +201,24 @@ impl Series {
                 }
             }
         }
-        self.line = None;
+        self.classify_tail();
         self.touch();
+    }
+
+    // The last bar in a live page may cover only the first seconds.
+    // Do not promote its partial volume when a subsequent price starts
+    // a new bar. Only a newer provider page can establish the final sum.
+    fn classify_tail(&mut self) {
+        // The exchange archive has no forming bar. Its newest row
+        // belongs to history, including during the following night.
+        if self.live.is_some_and(|v| v.origin == crate::market::HistorySource::ShanghaiGold) {
+            let last = self.live.take().unwrap();
+            self.close(last);
+            return;
+        }
+        if let Some(live) = &mut self.live {
+            live.turnover = Default::default();
+        }
     }
 
     /// The newest page from REST. Pages already scrolled in stay only if they
@@ -198,7 +242,9 @@ impl Series {
         self.candles.extend(fresh);
         self.cap();
         self.live = live;
-        self.line = None;
+        self.classify_tail();
+        self.last_print = f64::NEG_INFINITY;
+        self.first_print = None;
         self.touch();
         kept > 0 && !gap
     }
@@ -215,42 +261,29 @@ impl Series {
         }
         merge_sorted(&mut self.candles, page);
         self.cap();
-        self.line = None;
         self.touch();
     }
 
-    /// The line: each closed candle's close at its center, so the candle/line
-    /// morph keeps its density before and after the window opened.
-    #[cfg(test)]
-    pub fn line(&mut self) -> &[LinePoint] {
-        self.ensure_line();
-        self.line.as_deref().unwrap_or(&[])
-    }
-
-    fn ensure_line(&mut self) {
-        if self.line.is_some() {
+    fn update_live(&mut self, price: f64, time: f64) {
+        let Some(live) = self.live.as_mut() else { return };
+        let older = self.first_print.is_some_and(|t| time < t);
+        if older {
+            self.first_print = Some(time);
+            live.open = price;
+        }
+        let close = if time >= self.last_print { price } else { live.close };
+        self.last_print = self.last_print.max(time);
+        if !older && price <= live.high && price >= live.low && close == live.close {
             return;
         }
-        let half = f64::from(self.interval.secs) / 2.0;
-        self.line = Some(
-            self.candles
-                .iter()
-                .map(|candle| LinePoint { time: candle.time + half, value: candle.close })
-                .collect(),
-        );
+        live.high = live.high.max(price);
+        live.low = live.low.min(price);
+        live.close = close;
+        self.revision = self.revision.wrapping_add(1);
     }
 
-    fn update_live(&mut self, price: f64) {
-        let Some(live) = self.live else {
-            return;
-        };
-        self.live = Some(Candle {
-            high: live.high.max(price),
-            low: live.low.min(price),
-            close: price,
-            ..live
-        });
-        self.touch();
+    pub fn history_revision(&self) -> u64 {
+        self.history_revision
     }
 
     fn close(&mut self, candle: Candle) {
@@ -260,7 +293,6 @@ impl Series {
             self.candles.drain(..excess);
             self.exhausted = false;
         }
-        self.line = None;
         self.touch();
     }
 
@@ -290,6 +322,7 @@ impl Series {
 
     fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.history_revision = self.revision;
     }
 }
 
@@ -328,8 +361,6 @@ pub struct ChartData<'a> {
     pub candles: &'a [Candle],
     /// The forming candle.
     pub live: Option<Candle>,
-    /// Closes of the closed candles; the chart draws on to `price`.
-    pub line: &'a [LinePoint],
     /// Latest trade price.
     pub price: Option<f64>,
     /// History has loaded, even if it had no candles.
@@ -396,6 +427,9 @@ pub fn visible_stats(
     }
     let open = first?.open;
     let close = last?.close;
+    if open <= 0. || low <= 0. || !high.is_finite() || !close.is_finite() {
+        return None;
+    }
     Some(VisibleStats {
         live,
         span: round_half_up(span),
@@ -413,14 +447,18 @@ pub struct Market {
     /// Every interval looked at so far: switching back is instant.
     series: BTreeMap<u32, Series>,
     current: u32,
-    price: Option<f64>,
+    price: Option<Pending>,
     stats: Option<Stats>,
-    books: Vec<Book>,
+    sessions: Option<std::sync::Arc<crate::market::longbridge::Sessions>>,
+    received: Option<f64>,
+    pub(crate) depth: Depth,
+    pub(crate) pulses: Option<pulses::Pulses>,
     /// Whether this stream has delivered a multi-level book, sticky per symbol
     /// so thin markets do not flap between a ladder and top-of-book.
     deep_book: bool,
     feed: FeedState,
-    /// Newest first; the trade id orders them even within one millisecond.
+    /// Newest source time first. Some venues only provide a trade id
+    /// suitable as a tie-breaker, not a clock.
     trades: Vec<Trade>,
     /// Intervals whose provider-made candles need fetching again.
     refresh: BTreeSet<u32>,
@@ -442,7 +480,10 @@ impl Market {
             current: interval.secs,
             price: None,
             stats: None,
-            books: Vec::new(),
+            sessions: None,
+            received: None,
+            depth: Depth::default(),
+            pulses: None,
             deep_book: false,
             feed: FeedState::Connecting,
             trades: Vec::new(),
@@ -452,6 +493,11 @@ impl Market {
             revision: 0,
             chart_revision: 0,
         }
+    }
+
+    pub fn for_source(mut self, source: crate::market::ProviderId) -> Self {
+        self.pulses = source.is_exchange().then(pulses::Pulses::default);
+        self
     }
 
     /// Changes whenever anything the window shows does.
@@ -479,7 +525,15 @@ impl Market {
 
     /// The last traded price the stream delivered.
     pub fn price(&self) -> Option<f64> {
-        self.price
+        self.price.map(|q| q.price)
+    }
+
+    pub fn received(&self) -> Option<f64> {
+        self.received
+    }
+
+    pub fn sessions(&self) -> Option<&crate::market::longbridge::Sessions> {
+        self.sessions.as_deref()
     }
 
     pub fn stats(&self) -> Option<Stats> {
@@ -487,7 +541,7 @@ impl Market {
     }
 
     pub fn books(&self) -> &[Book] {
-        &self.books
+        self.depth.frames.front().map_or(&[], |f| f.books.as_ref())
     }
 
     pub fn has_deep_book(&self) -> bool {
@@ -522,9 +576,11 @@ impl Market {
         let interval = self.current;
         let series = self.series.get_mut(&interval).expect("the selected interval has a series");
         series.load = Some(token);
+        series.older_fault = None;
         series.ready = false;
         series.older = None;
         series.touch();
+        self.refresh.remove(&interval);
         self.touch_chart();
         LoadToken { interval, token }
     }
@@ -553,6 +609,7 @@ impl Market {
             }
         }
         series.ready = true;
+        series.fault = None;
         series.touch();
         if behind {
             self.refresh.insert(load.interval);
@@ -565,12 +622,27 @@ impl Market {
         behind
     }
 
-    /// The history request failed; it can be made again.
-    pub fn fail_history(&mut self, load: LoadToken) {
-        if let Some(series) = self.series.get_mut(&load.interval)
-            && series.load == Some(load.token)
+    /// Only the owner of the current ticket can leave a fault behind.
+    pub fn fail_history(&mut self, load: LoadToken, reason: Reason, now: Instant) -> Option<Fault> {
+        let series = self.series.get_mut(&load.interval)?;
+        if series.load != Some(load.token) {
+            return None;
+        }
+        series.load = None;
+        series.pending.clear();
+        let fault = Fault::next(series.fault, reason, now);
+        series.fault = Some(fault);
+        self.touch();
+        Some(fault)
+    }
+
+    pub fn fail_refresh(&mut self, interval: u32, reason: Reason, now: Instant) {
+        self.refresh.remove(&interval);
+        if let Some(series) = self.series.get_mut(&interval)
+            && series.ready
         {
-            series.load = None;
+            series.fault = Some(Fault::next(series.fault, reason, now));
+            self.touch();
         }
     }
 
@@ -578,7 +650,6 @@ impl Market {
     /// load the current one's history again.
     pub fn reset(&mut self) -> LoadToken {
         self.gap = false;
-        self.price = None;
         let current = self.current;
         self.series.retain(|secs, _| *secs == current);
         self.refresh.clear();
@@ -615,6 +686,7 @@ impl Market {
             return false;
         }
         series.older = None;
+        series.older_fault = None;
         if page.is_empty() {
             series.exhausted = true;
             series.touch();
@@ -630,11 +702,13 @@ impl Market {
     }
 
     /// The older-page request failed; the view retries after its backoff.
-    pub fn fail_older(&mut self, load: LoadToken) {
+    pub fn fail_older(&mut self, load: LoadToken, reason: Reason, now: Instant) {
         if let Some(series) = self.series.get_mut(&load.interval)
             && series.older == Some(load.token)
         {
             series.older = None;
+            series.older_fault = Some(Fault::next(series.older_fault, reason, now));
+            self.touch();
         }
     }
 
@@ -651,6 +725,9 @@ impl Market {
             && series.ready
         {
             series.merge_latest(candles);
+            if !candles.is_empty() {
+                series.fault = None;
+            }
         }
         if interval == self.current {
             self.touch_chart();
@@ -659,25 +736,88 @@ impl Market {
         }
     }
 
+    /// A confirmation page contains closed provider bars only. Reconcile
+    /// a locally closed OHLC and its volume as a single unit. A missing
+    /// bucket (including a reported zero) can only come from the venue.
+    /// Never extrapolate, revise an already settled row, or touch the live
+    /// price that advanced while waiting for this request.
+    pub(super) fn confirm_closed(&mut self, interval: u32, closed: &[Candle]) -> bool {
+        if interval != self.current {
+            return false;
+        }
+        let Some(series) = self.series.get_mut(&interval).filter(|s| s.ready && s.interval.aligned)
+        else {
+            return false;
+        };
+        let Some(&first) = series.candles.first() else { return false };
+        let Some(live) = series.live else { return false };
+        let mut changed = false;
+        for &bar in closed {
+            if bar.turnover.amount().is_none()
+                || bar.origin != crate::market::HistorySource::Provider
+                || !(first.time..live.time).contains(&bar.time)
+                || (bar.time - first.time) % f64::from(interval) != 0.
+                || ![bar.low, bar.high, bar.open, bar.close]
+                    .iter()
+                    .all(|p| p.is_finite() && *p > 0. && (bar.low..=bar.high).contains(p))
+            {
+                continue;
+            }
+            if let Some(i) = series.find(bar.time) {
+                let old = series.candles[i];
+                if old.turnover.amount().is_some() || old.origin != bar.origin {
+                    continue;
+                }
+                series.candles[i] = bar;
+            } else {
+                series.insert_closed(bar);
+            }
+            changed = true;
+        }
+        if changed {
+            series.touch();
+            self.touch_chart();
+        }
+        changed
+    }
+
     /// One stream event: prices move the series, the rest is kept for the
     /// window. Returns what the feed asked the view to do next.
-    pub fn apply(&mut self, event: LiveEvent) -> Action {
-        match event {
+    pub fn apply(&mut self, event: impl Into<crate::market::channel::Delivery>) -> Action {
+        let item = event.into();
+        match item.event {
             LiveEvent::State { state } => self.apply_state(state),
+            LiveEvent::Sessions(sessions) => {
+                self.stats = sessions.latest();
+                self.received = Some(sessions.received);
+                self.sessions = Some(sessions);
+                self.touch();
+                Action::None
+            }
             LiveEvent::Stats { stats } => {
+                if stats
+                    .source_time
+                    .zip(self.stats.and_then(|v| v.source_time))
+                    .is_some_and(|(new, old)| new < old)
+                {
+                    return Action::None;
+                }
+                if let Some(ref mut pulses) = self.pulses {
+                    pulses.ticker(stats);
+                }
                 self.stats = Some(stats);
+                self.received = Some(item.received);
                 self.touch();
                 Action::None
             }
             LiveEvent::Book { books } => {
-                if books.iter().any(Book::has_depth) {
-                    self.deep_book = true;
-                }
-                self.books = books;
-                self.touch();
+                self.record_book(item.at, books);
                 Action::None
             }
             LiveEvent::Trades { trades } => {
+                if let Some(ref mut pulses) = self.pulses {
+                    pulses.prints(&trades);
+                }
                 self.apply_trades(&trades);
                 Action::None
             }
@@ -688,21 +828,35 @@ impl Market {
         }
     }
 
+    pub(crate) fn record_book(&mut self, at: Instant, books: impl Into<std::sync::Arc<[Book]>>) {
+        let books = books.into();
+        self.deep_book |= books.iter().any(Book::has_depth);
+        self.depth.record(at, books, self.stats.map(|stats| stats.last).or(self.price()));
+        self.touch();
+    }
+
     /// One price at `time` (epoch seconds): the latest, and part of every
     /// cached interval's forming candle. A trade outside the regular session
     /// only moves intervals that count it.
     pub fn apply_price(&mut self, price: f64, time: f64, extended: bool) {
-        self.price = Some(price);
-        let intervals: Vec<u32> = self.series.keys().copied().collect();
-        for interval in intervals {
-            let series = self.series.get_mut(&interval).expect("the interval exists");
+        if !crate::alerts::valid_price(price) || !time.is_finite() || time < 0. {
+            return;
+        }
+        let mut changed = false;
+        if self.price.is_none_or(|q| time >= q.time) {
+            changed = self.price() != Some(price);
+            self.price = Some(Pending { price, time });
+        }
+        for (&interval, series) in &mut self.series {
             if extended && series.interval.regular_only {
                 continue;
             }
             if series.ready {
+                let before = series.revision();
                 if series.add(price, time) {
                     self.refresh.insert(interval);
                 }
+                changed |= self.current == interval && series.revision() != before;
             } else if series.load.is_some() {
                 series.pending.push(Pending { price, time });
                 if series.pending.len() > MAX_PENDING {
@@ -712,7 +866,9 @@ impl Market {
                 }
             }
         }
-        self.touch_chart();
+        if changed {
+            self.touch_chart();
+        }
     }
 
     /// New trades, oldest first: they move the series and the side panel.
@@ -729,25 +885,29 @@ impl Market {
         if trades.is_empty() {
             return;
         }
-        self.trades.extend_from_slice(trades);
-        self.trades.sort_unstable_by_key(|trade| std::cmp::Reverse(trade.id));
-        self.trades.dedup_by_key(|trade| trade.id);
+        self.trades.extend(trades.iter().copied().filter(|t| {
+            crate::alerts::valid_price(t.price)
+                && t.time.is_finite()
+                && t.time >= 0.
+                && t.qty.is_finite()
+                && t.qty > 0.
+        }));
+        self.trades.sort_unstable_by(|a, b| b.time.total_cmp(&a.time).then(b.id.cmp(&a.id)));
+        self.trades.dedup_by_key(|trade| (trade.id, trade.time.to_bits()));
         self.trades.truncate(MAX_TRADES);
         self.touch();
     }
 
     /// The selected interval's candles and prices, with the line built from
     /// the closed candles on first use after they changed.
-    pub fn chart_data(&mut self) -> ChartData<'_> {
+    pub fn chart_data(&self) -> ChartData<'_> {
         let interval = self.current;
-        let price = self.price;
-        let series = self.series.get_mut(&interval).expect("the selected interval has a series");
-        series.ensure_line();
+        let series = self.current();
+        let price = self.price();
         ChartData {
             interval,
             candles: &series.candles,
             live: series.live,
-            line: series.line.as_deref().unwrap_or(&[]),
             price: price.or(series.live.map(|candle| candle.close)),
             loaded: series.ready,
         }
@@ -755,7 +915,23 @@ impl Market {
 
     fn apply_state(&mut self, state: FeedState) -> Action {
         if state == FeedState::Offline {
+            // Never allow pre-gap measurements to acquire a fresh live
+            // badge. Some sources send a new snapshot *before* Live, so
+            // invalidate on loss, not when asking for the next history.
+            self.price = None;
+            self.stats = None;
+            self.sessions = None;
+            self.received = None;
+            self.trades.clear();
+            self.depth = Depth::default();
+            if let Some(ref mut pulses) = self.pulses {
+                *pulses = Default::default();
+            }
+            for series in self.series.values_mut() {
+                series.pending.clear();
+            }
             self.gap = true;
+            self.touch_chart();
         }
         self.set_feed(state);
         if state != FeedState::Live {
@@ -794,7 +970,15 @@ impl Market {
 }
 
 fn flat(time: f64, price: f64) -> Candle {
-    Candle { time, open: price, high: price, low: price, close: price }
+    Candle {
+        time,
+        open: price,
+        high: price,
+        low: price,
+        close: price,
+        turnover: Default::default(),
+        origin: Default::default(),
+    }
 }
 
 /// The page's candles in time order, one per time, with non-finite times
@@ -860,7 +1044,84 @@ mod tests {
     }
 
     fn candle(time: f64, open: f64) -> Candle {
-        Candle { time, open, high: open + 5.0, low: open - 3.0, close: open + 2.0 }
+        Candle {
+            time,
+            open,
+            high: open + 5.0,
+            low: open - 3.0,
+            close: open + 2.0,
+            turnover: Default::default(),
+            origin: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_new_price_does_not_close_a_partial_rest_turnover() {
+        let bar = |t, amount| Candle {
+            turnover: crate::market::Turnover::reported(Some(amount)),
+            ..candle(t, 100.)
+        };
+        let mut s = Series::new(interval(60));
+        s.replace_recent(vec![bar(0., 62.), bar(60., 7.)]);
+        s.add(101., 100.);
+        s.add(104., 120.);
+        assert_eq!(s.candles()[0].turnover.amount(), Some(62.));
+        assert_eq!(s.candles()[1].turnover.amount(), None);
+        s.merge_latest(&[bar(60., 76.), bar(120., 2.), bar(180., 44.), bar(240., 1.)]);
+        assert_eq!(
+            s.candles().iter().map(|c| c.turnover.amount()).collect::<Vec<_>>(),
+            [Some(62.), Some(76.), Some(2.), Some(44.)]
+        );
+        assert_eq!(s.live().unwrap().turnover.amount(), None);
+    }
+
+    #[test]
+    fn completing_a_local_bar_keeps_the_live_edge_and_all_previously_verified_rows() {
+        let closed = |t, amount| Candle {
+            turnover: crate::market::Turnover::Amount(amount),
+            ..candle(t, 100.)
+        };
+        let mut m = Market::new(interval(60));
+        let token = m.begin_history();
+        m.finish_history(token, vec![closed(0., 15.), closed(60., 2.)]);
+        m.apply_price(101., 123., false);
+        m.apply_price(99., 126., false);
+        assert!(m.current().candles()[1].turnover.amount().is_none());
+        let before = m.current().live().unwrap();
+        let updated = [closed(0., 2.), closed(60., 45.), closed(120., 17.), closed(240., 50.)];
+        assert!(!m.confirm_closed(300, &updated));
+        assert!(m.confirm_closed(60, &updated));
+        assert!(!m.confirm_closed(60, &updated));
+        assert_eq!(m.current().candles().len(), 2);
+        assert_eq!(m.current().candles()[0].turnover.amount(), Some(15.));
+        assert_eq!(m.current().candles()[1].turnover.amount(), Some(45.));
+        assert_eq!(m.current().live().unwrap().close, before.close);
+        assert_eq!(m.current().live().unwrap().turnover.amount(), None);
+    }
+
+    #[test]
+    fn confirmation_can_fill_a_real_gap_but_never_invents_zeroes_or_crosses_sources() {
+        use crate::market::{HistorySource, Turnover};
+        let bar = |t| Candle { turnover: Turnover::Amount(0.), ..candle(t, 100.) };
+        let mut m = Market::new(interval(60));
+        let token = m.begin_history();
+        m.finish_history(token, vec![bar(60.), bar(120.)]);
+        m.apply_price(103., 484., false);
+        let page = [
+            bar(0.),
+            bar(120.),
+            bar(189.),
+            Candle { origin: HistorySource::ShanghaiGold, ..bar(240.) },
+            Candle { low: 105., ..bar(300.) },
+            candle(360., 200.),
+            bar(420.),
+            bar(480.),
+        ];
+        assert!(m.confirm_closed(60, &page));
+        assert_eq!(times(m.current()), [60., 120., 420.]);
+        assert_eq!(m.current().candles()[2].turnover.amount(), Some(0.));
+        assert_eq!(m.current().live().unwrap().time, 480.);
+        assert!(!m.confirm_closed(60, &page));
     }
 
     fn times(series: &Series) -> Vec<f64> {
@@ -887,7 +1148,7 @@ mod tests {
             price: id as f64,
             qty: 1.0,
             time: id as f64 * 1000.0,
-            sell: false,
+            direction: crate::market::TradeDirection::from_sell(false),
             extended: false,
         }
     }
@@ -948,8 +1209,7 @@ mod tests {
         assert_eq!(series.revision(), revisions);
 
         // 785 is in the bucket that starts at 780: only the forming candle moves.
-        let line_len = series.line().len();
-        let line_ptr = series.line().as_ptr();
+        let history = series.candles().as_ptr();
         assert!(!series.add(110.0, 785.0));
         let live = series.live().unwrap();
         assert_eq!(
@@ -958,9 +1218,8 @@ mod tests {
         );
         assert_eq!(series.candles().len(), 3);
         assert!(series.revision() > revisions);
-        // The line covers closed candles only, so the tick did not rebuild it.
-        assert_eq!(series.line().as_ptr(), line_ptr);
-        assert_eq!(series.line().len(), line_len);
+        // Ticks never rebuild the closed history.
+        assert_eq!(series.candles().as_ptr(), history);
 
         // 845 starts the next minute: the forming candle closes, a new one opens.
         assert!(!series.add(120.0, 845.0));
@@ -972,8 +1231,6 @@ mod tests {
             (live.time, live.open, live.high, live.low, live.close),
             (840.0, 120.0, 120.0, 120.0, 120.0)
         );
-        assert_eq!(series.line().len(), 4);
-        assert_eq!(series.line()[3], LinePoint { time: 810.0, value: 110.0 });
     }
 
     // Trading days start at the provider's own times: a trade inside the
@@ -1000,7 +1257,6 @@ mod tests {
         assert!(!series.replace_recent(Vec::new()));
         assert!(series.candles().is_empty());
         assert!(series.live().is_none());
-        assert!(series.line().is_empty());
 
         series.replace_recent(vec![candle(0.0, 1.0), candle(60.0, 2.0)]);
         assert!(!series.replace_recent(Vec::new()));
@@ -1032,9 +1288,19 @@ mod tests {
                     high: open + 5.0,
                     low: open - 3.0,
                     close: open + 2.0,
+                    turnover: Default::default(),
+                    origin: Default::default(),
                 });
             }
-            page.push(Candle { time: 600.0, open: 110.0, high: 118.0, low: 109.0, close: 115.0 });
+            page.push(Candle {
+                time: 600.0,
+                open: 110.0,
+                high: 118.0,
+                low: 109.0,
+                close: 115.0,
+                turnover: Default::default(),
+                origin: Default::default(),
+            });
             page
         };
         let mut market = Market::new(interval(60));
@@ -1046,8 +1312,6 @@ mod tests {
         assert_eq!(data.live.unwrap().time, 600.0);
         assert_eq!(data.price, Some(115.0));
         assert!(data.loaded);
-        assert_eq!(data.line.len(), 10);
-        assert_eq!(data.line[0], LinePoint { time: 30.0, value: 102.0 });
 
         let stats = visible_stats(&data, 120.0, 420.0, 300.0, false).unwrap();
         assert_eq!(
@@ -1109,7 +1373,7 @@ mod tests {
         assert!(market.current().ready());
 
         let failed = market.begin_history();
-        market.fail_history(failed);
+        market.fail_history(failed, Reason::Interrupted, Instant::now());
         assert!(!market.current().loading());
         assert!(!market.current().ready());
         let retried = market.begin_history();
@@ -1132,7 +1396,7 @@ mod tests {
         assert_eq!(times(market.current()), vec![480.0, 540.0, 600.0, 660.0]);
 
         let failed = market.begin_older().unwrap();
-        market.fail_older(failed.load);
+        market.fail_older(failed.load, Reason::Interrupted, Instant::now());
         assert!(!market.current().exhausted());
 
         let end = market.begin_older().unwrap();
@@ -1156,7 +1420,7 @@ mod tests {
         let mut market = Market::new(interval(60));
         market.begin_history();
         for i in 0..=MAX_PENDING {
-            market.apply_price(i as f64, i as f64, false);
+            market.apply_price(i as f64 + 1., i as f64, false);
         }
         assert_eq!(market.current().pending.len(), MAX_PENDING / 2);
     }
@@ -1186,6 +1450,35 @@ mod tests {
     }
 
     #[test]
+    fn a_late_trade_extends_the_range_without_replacing_the_latest_price() {
+        let mut m = Market::new(interval(60));
+        let load = m.begin_history();
+        m.finish_history(load, vec![candle(60., 100.)]);
+        let late = Trade { time: 66_000., price: 136., ..trade(911) };
+        let latest = Trade { time: 68_000., price: 103.5, ..trade(440) };
+        let earlier = Trade { time: 65_000., price: 99., ..trade(1999) };
+        let history = m.current().history_revision();
+        m.apply_trades(&[latest, late, earlier]);
+        assert_eq!(m.price(), Some(103.5));
+        let c = m.current().live().unwrap();
+        assert_eq!((c.open, c.high, c.close), (100., 136., 103.5));
+        assert_eq!(m.trades()[0].time, 68_000.);
+        assert_eq!(history, m.current().history_revision());
+        m.apply_price(102., 125., false);
+        m.apply_price(98., 120., false);
+        assert_ne!(history, m.current().history_revision());
+        let c = m.current().live().unwrap();
+        assert_eq!((c.open, c.low, c.close), (98., 98., 102.));
+        m.apply_price(92., 70., false);
+        assert_eq!(m.price(), Some(102.));
+        assert_eq!(m.current().candles().last().unwrap().low, 97.);
+        for value in [f64::NAN, 0., -1., f64::INFINITY] {
+            m.apply_price(value, 128., false);
+            assert_eq!(m.price(), Some(102.));
+        }
+    }
+
+    #[test]
     fn trades_are_newest_first_and_deduplicated() {
         let mut market = Market::new(interval(60));
         market.push_trades(&[trade(5), trade(3), trade(4)]);
@@ -1212,7 +1505,7 @@ mod tests {
             price: 102.0,
             qty: 2.0,
             time: 65_000.0,
-            sell: true,
+            direction: crate::market::TradeDirection::from_sell(true),
             extended: false,
         }]);
         assert_eq!(market.price(), Some(102.0));
@@ -1237,13 +1530,14 @@ mod tests {
             source_time: None,
             change: Some(1.0),
             change_pct: Some(1.0),
+            intraday: false,
             onchain: None,
         };
         assert_eq!(market.apply(LiveEvent::Stats { stats }), Action::None);
         assert_eq!(market.stats().unwrap().last, 101.0);
 
         let book = Book { bids: vec![Level { price: 100.0, qty: 1.0 }], asks: Vec::new() };
-        assert_eq!(market.apply(LiveEvent::Book { books: vec![book] }), Action::None);
+        assert_eq!(market.apply(LiveEvent::Book { books: vec![book].into() }), Action::None);
         assert_eq!(market.books().len(), 1);
         assert_eq!(market.books()[0].bids[0].price, 100.0);
         assert!(!market.has_deep_book());
@@ -1252,17 +1546,17 @@ mod tests {
             bids: vec![Level { price: 100.0, qty: 52.0 }],
             asks: vec![Level { price: 100.04, qty: 63.0 }],
         };
-        market.apply(LiveEvent::Book { books: vec![bbo.clone()] });
+        market.apply(LiveEvent::Book { books: vec![bbo.clone()].into() });
         assert!(!market.has_deep_book());
 
         let deep = Book {
             bids: vec![Level { price: 100.0, qty: 52.0 }, Level { price: 99.99, qty: 100.0 }],
             asks: vec![Level { price: 100.04, qty: 63.0 }],
         };
-        market.apply(LiveEvent::Book { books: vec![deep] });
+        market.apply(LiveEvent::Book { books: vec![deep].into() });
         assert!(market.has_deep_book());
         // Once multi-level depth arrives, a temporary single-level tick keeps the ladder.
-        market.apply(LiveEvent::Book { books: vec![bbo] });
+        market.apply(LiveEvent::Book { books: vec![bbo].into() });
         assert!(market.has_deep_book());
 
         assert_eq!(market.apply(LiveEvent::State { state: FeedState::Live }), Action::LoadHistory);
@@ -1270,10 +1564,15 @@ mod tests {
         let load = market.begin_history();
         assert_eq!(market.apply(LiveEvent::State { state: FeedState::Live }), Action::None);
         market.apply(LiveEvent::State { state: FeedState::Offline });
+        assert!(market.books().is_empty() && market.depth.frames.is_empty());
+        assert!(market.stats().is_none() && market.received().is_none());
+        let book = Book { bids: vec![Level { price: 99., qty: 1. }], asks: vec![] };
+        market.apply(LiveEvent::Book { books: vec![book].into() });
         assert_eq!(market.apply(LiveEvent::State { state: FeedState::Live }), Action::Reload);
-        market.fail_history(load);
+        market.fail_history(load, Reason::Interrupted, Instant::now());
 
         let reload = market.reset();
+        assert_eq!(market.books()[0].bids[0].price, 99.);
         assert_eq!(reload.interval, 60);
         assert!(market.current().loading());
         assert_eq!(market.price(), None);

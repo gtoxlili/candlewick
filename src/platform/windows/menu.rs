@@ -45,6 +45,8 @@ const HOLDINGS: u32 = 6;
 const OPEN_HOLDINGS: u32 = 7;
 const SEARCH: u32 = 8;
 const HOLDINGS_STATUS: u32 = 9;
+const MARKET: u32 = 10;
+const ALERTS: u32 = 11;
 /// Watchlist row n has this id plus n.
 const FIRST_ROW: u32 = 100;
 /// Row n of the holdings submenu has this id plus n; every one opens the
@@ -157,8 +159,21 @@ impl Open {
                 }
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                MARKET as usize,
+                &HSTRING::from(escape(t!("watch.market"))),
+            )?;
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                ALERTS as usize,
+                &HSTRING::from(escape(t!("watch.alarm"))),
+            )?;
             let search = HSTRING::from(escape(t!("tray.search")));
             AppendMenuW(menu, MF_STRING, SEARCH as usize, &search)?;
+            AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
             if let Some(version) = &view.update {
                 let title = escape(&t!("tray.update", version = version));
                 AppendMenuW(menu, MF_STRING, UPDATE as usize, &HSTRING::from(title))?;
@@ -279,6 +294,8 @@ impl Open {
         match command {
             HOLDINGS | OPEN_HOLDINGS => Some(Action::Holdings),
             SETTINGS => Some(Action::Settings),
+            MARKET => Some(Action::Market),
+            ALERTS => Some(Action::Alerts),
             SEARCH => Some(Action::Search),
             UPDATE => Some(Action::Update),
             CHECK_UPDATE => Some(Action::CheckUpdate),

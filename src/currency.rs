@@ -30,9 +30,9 @@ impl Currency {
 
     pub fn symbol(self) -> &'static str {
         match self {
-            // Both the yuan and the yen write `¥`; the menu spells out the
-            // code (CNY/JPY) where the two would be confused.
-            Self::Cny | Self::Jpy => "¥",
+            // In the ticker this prefix is the only currency label.
+            Self::Cny => "CN¥",
+            Self::Jpy => "JP¥",
             Self::Usd => "$",
         }
     }

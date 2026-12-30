@@ -157,6 +157,7 @@ impl Snapshot {
             source_time: self.time,
             change: self.prev_close.map(|prev| self.last - prev),
             change_pct: self.prev_close.and_then(|prev| crate::portfolio::pct(self.last, prev)),
+            intraday: false,
             onchain: None,
         }
     }
@@ -204,6 +205,7 @@ struct Bar {
     high_price: Option<f64>,
     low_price: Option<f64>,
     close_price: Option<f64>,
+    turnover: Option<f64>,
 }
 
 /// Daily candles of a code from `start` to `end` (epoch milliseconds, both
@@ -232,6 +234,8 @@ pub async fn daily(kind: Kind, symbol: &str, start: i64, end: i64) -> Result<Vec
                 high: bar.high_price?,
                 low: bar.low_price?,
                 close: bar.close_price?,
+                turnover: crate::market::Turnover::reported(bar.turnover),
+                origin: Default::default(),
             };
             let drawable =
                 [candle.open, candle.high, candle.low, candle.close].iter().all(|p| *p > 0.0);
