@@ -83,6 +83,10 @@ impl Reader {
         Layout::new(space, self.home, self.record.tracks.len())
     }
 
+    pub(super) fn coating(&self, space: layout::Space) -> candlewick_prism::Coating {
+        candlewick_prism::Coating::Plot { top: TOP, bottom: self.layout(space).bottom }
+    }
+
     fn pick(&mut self, space: layout::Space, at: Point<Pixels>) {
         let layout = self.layout(space);
         let x = f32::from(at.x) - 1. - LEFT;

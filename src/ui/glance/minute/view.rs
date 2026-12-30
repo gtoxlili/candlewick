@@ -61,6 +61,11 @@ impl Glance {
 }
 
 impl Reader {
+    pub(in crate::ui::glance) fn coating(&self, space: layout::Space) -> candlewick_prism::Coating {
+        let top = TITLE + PAIR;
+        candlewick_prism::Coating::Plot { top, bottom: top + self.height(space) }
+    }
+
     pub(super) fn height(&self, space: layout::Space) -> f32 {
         let offered = space.height - layout::FRAME - TITLE - PAIR - RAIL - CAPTION - FOOT;
         let count = ((offered - 154.) / ROW).floor().clamp(1., self.roll.tracks.len() as f32);

@@ -22,6 +22,13 @@ impl Screen {
             .or_else(|| cx.primary_display());
         let display_id = display.as_ref().map(|d| d.id());
         let work = display.map(|d| d.visible_bounds());
+        // Sample the windows behind every surface. On Windows GPUI maps
+        // Blurred to Acrylic, while Mica only picks up the wallpaper.
+        let window_background = if ui::theme::material() {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
         if matches!(kind, Kind::Search | Kind::Glance | Kind::Desktop) {
             let passive = kind == Kind::Desktop;
             let requested = if passive {
@@ -42,11 +49,7 @@ impl Screen {
                 is_movable: passive,
                 is_resizable: false,
                 is_minimizable: false,
-                window_background: if ui::theme::material() {
-                    WindowBackgroundAppearance::Blurred
-                } else {
-                    WindowBackgroundAppearance::Opaque
-                },
+                window_background,
                 ..Default::default()
             };
         }
@@ -73,11 +76,7 @@ impl Screen {
                 title: Some(title.into()),
                 ..gpui_kit::component::TitleBar::title_bar_options()
             }),
-            window_background: if cfg!(target_os = "windows") {
-                WindowBackgroundAppearance::MicaBackdrop
-            } else {
-                WindowBackgroundAppearance::Blurred
-            },
+            window_background,
             window_min_size: Some(minimum),
             is_resizable: true,
             ..gpui_kit::component::TitleBar::window_options()
@@ -119,6 +118,22 @@ pub(super) fn next_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_window_requests_the_system_blur_where_supported() {
+        gpui_kit::TestAppContext::single().update(|cx| {
+            let expected = if ui::theme::material() {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            };
+            for kind in [Kind::Glance, Kind::Desktop, Kind::Search, Kind::Workspace, Kind::Settings]
+            {
+                let options = Screen::default().options(cx, kind, String::new());
+                assert_eq!(options.window_background, expected);
+            }
+        });
+    }
+
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }

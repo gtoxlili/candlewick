@@ -189,6 +189,14 @@ struct Label {
     ink: Hsla,
 }
 
+impl Label {
+    // The sector and its leader keep their pigment. Small type on the
+    // glass needs some of the foreground ink, especially the violet.
+    fn text(&self, p: Palette) -> Hsla {
+        ui::mix_color(self.ink, p.foreground, 0.42)
+    }
+}
+
 fn spokes(
     g: &mut Plate,
     map: &mut Map,
@@ -222,7 +230,7 @@ fn spokes(
                 (left - 12., y),
                 label.name.clone(),
                 (11., left - 14.),
-                label.ink.opacity(opacity),
+                label.text(p).opacity(opacity),
                 Align::End,
                 cx,
             );
@@ -276,7 +284,14 @@ fn spokes(
             g.dot((x, y), 2.35, ink.opacity(alpha));
             g.dot((x, y), 1.08, p.background.opacity(alpha));
             if dense {
-                g.label((text, target), label.value.clone(), 10., ink.opacity(alpha), align, cx);
+                g.label(
+                    (text, target),
+                    label.value.clone(),
+                    10.,
+                    label.text(p).opacity(alpha),
+                    align,
+                    cx,
+                );
             } else {
                 let name = if let Some(code) = &label.code
                     && optics::text_width(g.window, label.name.clone(), 9.5) > width - 4.
@@ -289,7 +304,7 @@ fn spokes(
                     (text, target - 7.),
                     name.clone(),
                     (11., width - 4.),
-                    ink.opacity(alpha),
+                    label.text(p).opacity(alpha),
                     align,
                     cx,
                 );

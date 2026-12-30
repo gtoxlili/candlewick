@@ -11,6 +11,7 @@ pub(super) fn glass(
     coating: super::Prism,
     kind: candlewick_prism::Coating,
 ) -> impl IntoElement + Styled {
+    use candlewick_prism::Coating;
     optics::plate(move |g, _| {
         let (w, h) = (g.w, g.h);
         coating.coat(g, p, kind);
@@ -26,8 +27,9 @@ pub(super) fn glass(
         g.fill(17., 42., w - 34., 0.7, optics::gradient(90., p.border, p.border.alpha(0.)));
         g.fill(w - 149., 42., 133., 0.7, optics::gradient(90., p.border.alpha(0.), p.border));
         let sole = match kind {
-            candlewick_prism::Coating::History | candlewick_prism::Coating::Hours => 34.,
-            _ => 49.,
+            Coating::Plot { .. } | Coating::Hours => 34.,
+            Coating::Dial { .. } => 42.,
+            _ => layout::FOOTER,
         };
         g.fill(0., h - sole, w, sole, p.background.alpha(if p.dark { 0.11 } else { 0.19 }));
     })

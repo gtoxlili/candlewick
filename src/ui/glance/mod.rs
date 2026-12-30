@@ -543,18 +543,20 @@ impl Glance {
         use candlewick_prism::Coating;
         let kind = if self.hours.is_some() {
             Coating::Hours
-        } else if self.rewind.is_some()
-            || self.minute.is_some()
-            || self.dial.is_some()
-            || self.rack.is_some()
-        {
-            Coating::History
+        } else if let Some(reader) = &self.rack {
+            reader.coating(self.space)
+        } else if self.dial.is_some() {
+            Coating::Dial { height: self.space.lens }
+        } else if let Some(reader) = &self.minute {
+            reader.coating(self.space)
+        } else if let Some(reader) = &self.rewind {
+            reader.coating(self.space)
         } else if self.wallet.visible || self.account.peek().is_some() {
             Coating::Wallet
         } else if self.awaiting() || self.watch.rows.is_empty() {
             Coating::Mark
         } else {
-            Coating::Quote
+            Coating::Quote { height: self.space.lens }
         };
         let mut root = div()
             .id("glance")

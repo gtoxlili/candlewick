@@ -10,8 +10,8 @@ use crate::{app::App, model::ColorScheme};
 pub(crate) const WINDOWS_FONTS: [&str; 4] =
     ["Segoe UI Variable Text", "Segoe UI", "Arial", "Liberation Sans"];
 
-pub const GREEN: ((u8, u8, u8), (u8, u8, u8)) = ((0x00, 0x61, 0x47), (0x5a, 0xec, 0xb8));
-pub const RED: ((u8, u8, u8), (u8, u8, u8)) = ((0xa6, 0x21, 0x3a), (0xff, 0x9c, 0x98));
+pub const GREEN: ((u8, u8, u8), (u8, u8, u8)) = ((0x00, 0x52, 0x3b), (0x5a, 0xec, 0xb8));
+pub const RED: ((u8, u8, u8), (u8, u8, u8)) = ((0x91, 0x13, 0x31), (0xff, 0xb2, 0xae));
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -96,8 +96,8 @@ impl DisplayOptions {
     }
 }
 
-/// Whether the window sits on a material it can show: the blur on macOS, Mica
-/// or Acrylic on Windows 11 22H2 and later (the builds GPUI sets them on).
+/// Whether the window sits on a material it can show: the blur on macOS
+/// or Acrylic on Windows 11 22H2 and later (the builds GPUI sets it on).
 /// Anywhere else the window is its own fill alone, so the fill stays solid.
 pub(crate) fn material() -> bool {
     #[cfg(target_os = "windows")]
@@ -110,19 +110,23 @@ pub(crate) fn material() -> bool {
     }
 }
 
-/// Root contributes a translucent ground. A second tint under the content
-/// bounds the influence of a bright desktop (or a dark one in light mode).
+/// GPUI Kit paints the root before the surface or quick view coating.
+const ROOT_ALPHA: f32 = 0.16;
+
 fn window_fill(dark: bool, display: DisplayOptions) -> Hsla {
-    match (dark, display.translucent()) {
-        (false, true) => color(0xeff6ff, 0.36),
-        (false, false) => color(0xf3f8fa, 1.),
-        (true, true) => color(0x040b1d, 0.31),
-        (true, false) => color(0x091725, 1.),
+    if display.translucent() {
+        color(if dark { 0x040b1d } else { 0xeff6ff }, ROOT_ALPHA)
+    } else {
+        color(if dark { 0x091725 } else { 0xf3f8fa }, 1.)
     }
 }
 
+/// Specify the light left through both layers. An opaque root still blocks
+/// the desktop when the user turns off transparency.
 pub fn glass(cx: &GpuiApp) -> Hsla {
-    if Theme::global(cx).is_dark() { color(0x071324, 0.73) } else { color(0xfafcff, 0.745) }
+    let (tint, transmission) =
+        if Theme::global(cx).is_dark() { (0x030b1e, 0.26) } else { (0xfcfdff, 0.24) };
+    color(tint, 1. - transmission / (1. - ROOT_ALPHA))
 }
 
 fn tuple(value: (u8, u8, u8)) -> Hsla {
@@ -134,12 +138,12 @@ impl Palette {
         let (ink, line, surface, glow, mint, violet, amber, fifth, popover, primary_foreground) =
             if dark {
                 (
-                    0xf1f8ff, 0xb1d6ec, 0xb6dcf8, 0x75daf7, 0x6ee1cc, 0xb4a5ff, 0xf6b869, 0xf3a6cd,
+                    0xf1f8ff, 0xb1d6ec, 0xb6dcf8, 0x84e5ff, 0x6ee1cc, 0xb4a5ff, 0xffcd7c, 0xf3a6cd,
                     0x112836, 0x061521,
                 )
             } else {
                 (
-                    0x102e40, 0x163f59, 0xffffff, 0x005c7a, 0x006b60, 0x5946b3, 0x794204, 0x97396a,
+                    0x102e40, 0x163f59, 0xffffff, 0x004666, 0x006b60, 0x5946b3, 0x683508, 0x97396a,
                     0xf6fbfd, 0xffffff,
                 )
             };
@@ -156,16 +160,16 @@ impl Palette {
         Self {
             dark,
             background: color(if dark { 0x071120 } else { 0xf4f8ff }, 1.),
-            brass: color(if dark { 0xfbd29a } else { 0x975717 }, 1.),
+            brass: color(if dark { 0xfbd29a } else { 0x713904 }, 1.),
             plot: color(if dark { 0x071623 } else { 0xfbfdfe }, if dark { 0.74 } else { 0.8 }),
             rim: color(0xffffff, if dark { 0.16 } else { 0.86 }),
             foreground: color(ink, 0.97),
-            muted: color(ink, 0.755),
-            faint: color(ink, if dark { 0.71 } else { 0.738 }),
+            muted: color(ink, if dark { 0.81 } else { 0.85 }),
+            faint: color(ink, if dark { 0.75 } else { 0.79 }),
             border: color(line, if dark { 0.135 } else { 0.12 }),
             input: color(line, if dark { 0.20 } else { 0.18 }),
             panel: color(surface, if dark { 0.042 } else { 0.60 }),
-            sidebar: if dark { color(0x04111e, 0.44) } else { color(0xcbe2ea, 0.3) },
+            sidebar: if dark { color(0x04111e, 0.18) } else { color(0xcbe2ea, 0.16) },
             fill: color(line, if dark { 0.072 } else { 0.055 }),
             fill_strong: color(line, if dark { 0.125 } else { 0.098 }),
             popover: color(popover, 0.99),
@@ -184,7 +188,7 @@ impl Palette {
                 amber,
                 color(fifth, 1.),
                 color(ink, 0.38),
-                color(if dark { 0x81a7c1 } else { 0x6688a2 }, 1.),
+                color(if dark { 0xb9d4e7 } else { 0x365267 }, 1.),
             ],
             primary_foreground: color(primary_foreground, 1.),
         }
@@ -248,8 +252,10 @@ pub fn apply(app: &App, dark: bool, cx: &mut GpuiApp) {
     };
     let display = DisplayOptions::current(cx);
     let target = AppliedTheme { dark, scheme, display };
+    let background = window_fill(dark, display);
     if cx.try_global::<AppliedTheme>().copied() == Some(target)
         && Theme::global(cx).is_dark() == dark
+        && Theme::global(cx).tokens.background.color == background
     {
         return;
     }
@@ -285,7 +291,7 @@ pub fn apply(app: &App, dark: bool, cx: &mut GpuiApp) {
         theme.radius = px(7.);
         theme.radius_lg = px(12.);
         let c = &mut theme.colors;
-        c.background = window_fill(dark, display);
+        c.background = background;
         c.foreground = p.foreground;
         c.border = p.border;
         c.input = p.input;

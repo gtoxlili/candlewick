@@ -1,6 +1,21 @@
 use super::*;
 use gpui_kit::component::{Disableable as _, tooltip::Tooltip};
 
+const PRICE: f32 = 49.;
+const OPTIONS: f32 = 32.;
+const CAPTION: f32 = 21.;
+const PAIR: f32 = 66.;
+const EARLIER: f32 = 58.;
+const NOTES: f32 = 34.;
+
+impl Viewer {
+    pub(in crate::ui::glance) fn coating(&self, space: layout::Space) -> candlewick_prism::Coating {
+        let top = layout::HEADER + PRICE + OPTIONS + CAPTION;
+        let bottom = space.height - PAIR - EARLIER - NOTES;
+        candlewick_prism::Coating::Plot { top, bottom }
+    }
+}
+
 fn clock(row: &Row, span: Span) -> &'static str {
     if row.class == AssetClass::Fund {
         return t!("rewind.nav");
@@ -67,7 +82,7 @@ impl Glance {
                     .flex()
                     .items_center()
                     .px(px(11.))
-                    .h(px(42.))
+                    .h(px(layout::HEADER))
                     .gap_1()
                     .child(
                         Button::new("rewind-back")
@@ -124,7 +139,7 @@ impl Glance {
             )
             .child(
                 div()
-                    .h(px(49.))
+                    .h(px(PRICE))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -176,7 +191,7 @@ impl Glance {
         let flip = if back { t!("rewind.front") } else { t!("rewind.flip") };
         let ready = matches!(view.state, State::Ready(_));
         let mut panel =
-            div().h(px(32.)).flex_shrink_0().px(px(12.)).flex().items_center().gap(px(1.));
+            div().h(px(OPTIONS)).flex_shrink_0().px(px(12.)).flex().items_center().gap(px(1.));
         for (i, &span) in Span::options(row.class).iter().enumerate() {
             let text = span.title();
             panel = panel.child(
@@ -238,7 +253,7 @@ impl Glance {
         cx: &mut Context<Self>,
     ) -> Div {
         if view.hole && view.pinned.is_none() {
-            return div().h(px(66.)).flex_shrink_0().flex().items_center().justify_center().child(
+            return div().h(px(PAIR)).flex_shrink_0().flex().items_center().justify_center().child(
                 div()
                     .id("rewind-hole")
                     .test_support()
@@ -280,7 +295,7 @@ impl Glance {
         };
         let pinned = view.pinned.is_some();
         div()
-            .h(px(66.))
+            .h(px(PAIR))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -369,7 +384,7 @@ impl Glance {
         div()
             .id("rewind-counts")
             .flex_shrink_0()
-            .h(px(58.))
+            .h(px(EARLIER))
             .px(px(INSET))
             .flex()
             .flex_col()
@@ -425,7 +440,7 @@ impl Glance {
             .justify_between()
             .px(px(INSET))
             .flex_shrink_0()
-            .h(px(34.))
+            .h(px(NOTES))
             .border_t_1()
             .border_color(p.border)
             .text_size(px(10.5))
@@ -494,7 +509,7 @@ impl Glance {
                         div()
                             .flex()
                             .items_center()
-                            .h(px(21.))
+                            .h(px(CAPTION))
                             .px(px(INSET))
                             .text_color(if view.back() { p.brass } else { p.muted })
                             .text_size(px(11.))

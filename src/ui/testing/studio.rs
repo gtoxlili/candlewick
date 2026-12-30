@@ -98,7 +98,10 @@ impl Desktop {
         ui::optics::plate(move |g, _| {
             let (a, b, highlight) = match self {
                 Self::White => (0xffffff, 0xffffff, 0xffffff),
-                Self::Black => (0, 0, 0),
+                // Both headless renderers clear to black. Leave the actual
+                // GPUI Kit root exposed on this pass so an extra fill in
+                // the window cannot hide behind the simulated backdrop.
+                Self::Black => return,
                 Self::Cobalt => (0x789bb5, 0x021a46, 0x0073e5),
                 Self::Apricot => (0xffbf91, 0x481762, 0xf73e76),
                 Self::Horizon => (0xfdf1dd, 0xa2bde6, 0x1041ae),

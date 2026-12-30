@@ -519,7 +519,7 @@ impl Render for Desk {
                 .rounded(px(15.))
                 .border_1()
                 .border_color(if self.link.is_some() { p.brass.opacity(0.84) } else { p.rim })
-                .bg(p.background.alpha(if p.dark { 0.76 } else { 0.85 }))
+                .bg(ui::theme::glass(cx))
                 .child(optics::ground(p, (0.84, 0.62)).absolute().inset_0())
                 .flex()
                 .flex_col()
