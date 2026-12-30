@@ -115,7 +115,7 @@ impl Record {
             }
         }
         let valid = qty > 0. && qty.is_finite() && amount.is_finite() && amount > 0.;
-        (count, valid.then(|| (qty, amount / qty)))
+        (count, if valid { Some((qty, amount / qty)) } else { None })
     }
 
     pub fn choose(&self, span: Span) -> usize {

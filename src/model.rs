@@ -462,8 +462,11 @@ impl PriceRange {
         Self::new(stats.low?, stats.last, stats.high?)
     }
     pub fn fraction(self, price: f64) -> Option<f64> {
-        (self.high > self.low && (self.low..=self.high).contains(&price))
-            .then(|| (price - self.low) / (self.high - self.low))
+        if self.high > self.low && (self.low..=self.high).contains(&price) {
+            Some((price - self.low) / (self.high - self.low))
+        } else {
+            None
+        }
     }
 }
 

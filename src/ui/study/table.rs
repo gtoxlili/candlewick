@@ -167,9 +167,9 @@ impl MarketView {
                                 range_reading(
                                     number(lo),
                                     number(hi),
-                                    price(end).and_then(|value| {
-                                        (hi > lo).then(|| ((value - lo) / (hi - lo)) as f32)
-                                    }),
+                                    price(end)
+                                        .filter(|_| hi > lo)
+                                        .map(|value| ((value - lo) / (hi - lo)) as f32),
                                     ink,
                                     p,
                                 )

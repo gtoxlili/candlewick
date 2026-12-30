@@ -63,9 +63,8 @@ impl Range {
         if !low.is_finite() || !high.is_finite() || high <= low {
             return None;
         }
-        let ratio = |price: f64| {
-            (low..=high).contains(&price).then(|| ((price - low) / (high - low)) as f32)
-        };
+        let range = crate::model::PriceRange { low, high };
+        let ratio = |price| range.fraction(price).map(|v| v as f32);
         Some(Self { now: ratio(current), reference: reference.and_then(ratio) })
     }
 

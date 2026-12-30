@@ -29,15 +29,10 @@ pub(super) fn line(window: &mut Window, bounds: Area, p: Palette, f: Frame, s: &
     let alpha = s.line_mode * s.reveal * s.dim;
     let split = s.hover_x.unwrap_or(f.plot_x + f.plot_w).clamp(f.plot_x, f.plot_x + f.plot_w);
     let shadow = 1. - 0.57 * s.scrub;
-    let dx = s
-        .points
-        .first()
-        .zip(s.points.last())
-        .filter(|_| s.points.len() > 1 && f.spacing > 0.)
-        .map_or_else(
-            || f.plot_w * f.candle_width / (f.right - f.left),
-            |(a, b)| (b.0 - a.0) / (s.points.len() - 1) as f64,
-        );
+    let dx = match s.points.as_slice() {
+        [a, .., b] if f.spacing > 0. => (b.0 - a.0) / (s.points.len() - 1) as f64,
+        _ => f.plot_w * f.candle_width / (f.right - f.left),
+    };
     let projected = f.settled * alpha;
     let dense = dx < 3.;
     let mut gaps = s.breaks.iter().copied().peekable();

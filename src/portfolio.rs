@@ -335,9 +335,9 @@ pub fn value<'a>(
                 id: format!("crypto:{asset}"),
                 asset: asset.to_owned(),
                 amount,
-                price: price
-                    .map(|p| p.last)
-                    .or_else(|| value.and_then(|v| (!partial && amount != 0.).then(|| v / amount))),
+                price: price.map(|p| p.last).or_else(|| {
+                    if partial || amount == 0. { None } else { value.map(|v| v / amount) }
+                }),
                 value,
                 partial,
                 change: moved,

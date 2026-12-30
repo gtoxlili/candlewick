@@ -25,10 +25,10 @@ impl Scale {
         }
     }
     fn x(self, r: &Record, i: usize, y: f32) -> f32 {
-        let u = r
-            .axis
-            .as_ref()
-            .map_or_else(|| i as f32 / r.rows.len() as f32, |a| a.edge(i, self.mix, y));
+        let u = match &r.axis {
+            Some(axis) => axis.edge(i, self.mix, y),
+            None => i as f32 / r.rows.len() as f32,
+        };
         self.left + self.width * u
     }
     fn pick(self, r: &Record, x: f32, y: f32) -> usize {

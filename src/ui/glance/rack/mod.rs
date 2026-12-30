@@ -285,6 +285,28 @@ impl Glance {
     }
 }
 
+#[cfg(feature = "test-support")]
+#[derive(Debug, PartialEq)]
+pub(in crate::ui) struct Inspection {
+    pub active: usize,
+    pub at: u64,
+    pub points: Vec<[Option<(u64, f64)>; 2]>,
+}
+
+#[cfg(feature = "test-support")]
+impl Glance {
+    pub(in crate::ui) fn rack_state(&self) -> Option<Inspection> {
+        let r = self.rack.as_ref()?;
+        let points = (0..r.record.tracks.len())
+            .map(|i| {
+                let p = r.record.read(i, r.at);
+                [p.a, p.b].map(|s| s.map(|q| (q.at, q.price)))
+            })
+            .collect();
+        Some(Inspection { active: r.active, at: r.at, points })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,26 +327,5 @@ mod tests {
                 }
             }
         }
-    }
-}
-#[cfg(feature = "test-support")]
-#[derive(Debug, PartialEq)]
-pub(in crate::ui) struct Inspection {
-    pub active: usize,
-    pub at: u64,
-    pub points: Vec<[Option<(u64, f64)>; 2]>,
-}
-
-#[cfg(feature = "test-support")]
-impl Glance {
-    pub(in crate::ui) fn rack_state(&self) -> Option<Inspection> {
-        let r = self.rack.as_ref()?;
-        let points = (0..r.record.tracks.len())
-            .map(|i| {
-                let p = r.record.read(i, r.at);
-                [p.a, p.b].map(|s| s.map(|q| (q.at, q.price)))
-            })
-            .collect();
-        Some(Inspection { active: r.active, at: r.at, points })
     }
 }
