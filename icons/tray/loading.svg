@@ -1,4 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 18" width="18" height="18">
-  <path d="M7.7 2.22a6.95 6.95 0 1 0 8.08 8.55" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" fill="none"/>
-  <g fill="currentColor"><circle cx="11.14" cy="2.16" r=".78"/><circle cx="14.28" cy="4.11" r="1.02"/><circle cx="15.99" cy="7.29" r="1.27"/></g>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.1" d="M7.7 2.22a6.95 6.95 0 1 0 8.08 8.55"/><g fill="currentColor"><circle cx="11.14" cy="2.16" r=".78"/><circle cx="14.28" cy="4.11" r="1.02"/><circle cx="15.99" cy="7.29" r="1.27"/></g></svg>
