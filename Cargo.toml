@@ -1,6 +1,6 @@
 [package]
 name = "candlewick"
-version = "0.8.28"
+version = "0.8.29"
 description = "Market watchlists, charts and personal holdings in the macOS menu bar and Windows taskbar"
 repository = "https://github.com/gtoxlili/candlewick"
 keywords = ["menu-bar", "taskbar", "portfolio", "markets", "charts"]
