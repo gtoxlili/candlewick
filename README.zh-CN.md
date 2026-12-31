@@ -64,4 +64,4 @@
 
 ---
 
-[MITNA-1.0 (MIT + NO ANTHROPIC)](LICENSE) · Candlewick 独立开发，与所列数据源无隶属关系。行情与示例持仓仅供参考。
+[GPL-3.0](LICENSE) · Candlewick 独立开发，与所列数据源无隶属关系。行情与示例持仓仅供参考。

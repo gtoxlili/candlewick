@@ -98,4 +98,4 @@ cargo test --locked --workspace
 
 The [offscreen studio](studio.md) drives the application with fixtures, simulated input, frame capture, layout inspection and timings. Engineering notes in Chinese cover the [workspace](workspace.md), [graphics](design.md), [market feeds](market-data-providers.md), [macOS](macos-tray.md), [Windows](windows.md) and [releases](release.md).
 
-[MITNA-1.0](../LICENSE) · Candlewick is independent of the listed providers. Quotes and scenarios are for information only.
+[GPL-3.0](../LICENSE) · Candlewick is independent of the listed providers. Quotes and scenarios are for information only.

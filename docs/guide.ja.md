@@ -98,4 +98,4 @@ cargo test --locked --workspace
 
 [オフスクリーンテスト](studio.md)で実際の画面を描画し、入力や連続フレームを確認できます。開発資料は中国語です。[ワークスペース](workspace.md)・[描画](design.md)・[配信元](market-data-providers.md)・[macOS](macos-tray.md)・[Windows](windows.md)・[リリース](release.md)
 
-[MITNA-1.0](../LICENSE) · Candlewick は各配信元から独立したアプリです。相場と試算は参考情報です。
+[GPL-3.0](../LICENSE) · Candlewick は各配信元から独立したアプリです。相場と試算は参考情報です。

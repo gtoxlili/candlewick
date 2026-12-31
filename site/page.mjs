@@ -174,7 +174,7 @@ export function page(locale, root = false) {
     <a class="brand" href="#top">${brand}</a>
     <small>${t.disclaimer}</small>
     <a class="out" href="${repo}/releases">${t.release}${icon('external')}</a>
-    <a href="${repo}/blob/main/LICENSE">MITNA-1.0</a>
+    <a href="${repo}/blob/main/LICENSE">GPL-3.0</a>
     <a class="out" href="${repo}">GitHub${icon('external')}</a>
   </footer>
 

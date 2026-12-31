@@ -98,4 +98,4 @@ cargo test --locked --workspace
 
 [离屏工作室](studio.md)可以用样本数据运行真实界面、模拟输入、逐帧读回、检查布局和测量绘制时间。更多资料见[工作区](workspace.md)、[图形设计](design.md)、[行情来源](market-data-providers.md)、[macOS](macos-tray.md)、[Windows](windows.md)和[发布](release.md)。
 
-[MITNA-1.0](../LICENSE) · Candlewick 独立开发，与所列数据源无隶属关系。行情及试算仅供参考。
+[GPL-3.0](../LICENSE) · Candlewick 独立开发，与所列数据源无隶属关系。行情及试算仅供参考。
