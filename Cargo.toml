@@ -1,6 +1,6 @@
 [package]
 name = "candlewick"
-version = "0.8.32"
+version = "0.8.33"
 description = "Market watchlists, charts and personal holdings in the macOS menu bar and Windows taskbar"
 repository = "https://github.com/gtoxlili/candlewick"
 license-file = "LICENSE"

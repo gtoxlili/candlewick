@@ -986,7 +986,7 @@ dependencies = [
 
 [[package]]
 name = "candlewick"
-version = "0.8.32"
+version = "0.8.33"
 dependencies = [
  "aws-lc-rs",
  "axum",
