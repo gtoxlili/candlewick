@@ -62,6 +62,9 @@
     "display": {
       "currencyUnavailable": "Couldn't switch currency. Please try again.",
       "currency": "Portfolio currency",
+      "smallAssets": "Hide small assets",
+      "showAll": "Show all",
+      "smallAssetsNote": "Uses each asset’s combined USD value across accounts. Totals and weights stay the same.",
       "title": "Menu bar",
       "showSymbol": "Show icon and symbol",
       "showPortfolioIcon": "Show portfolio icon",

@@ -318,7 +318,9 @@ pub fn view(app: &App) -> View {
         holdings: if model.settings.cover_balances && model.has_holdings() {
             Some(covered_holdings())
         } else {
-            portfolio.as_ref().map(|(p, indicator)| holdings(p, indicator))
+            portfolio
+                .as_ref()
+                .map(|(p, indicator)| holdings(p, indicator, model.settings.hide_below_usd))
         },
         rows,
         ticker: ticker(&model, portfolio.as_ref()),
@@ -456,7 +458,7 @@ fn signed(amount: f64, decimals: usize) -> (String, Direction) {
     (text, direction)
 }
 
-fn holdings(portfolio: &Portfolio, indicator: &Indicator) -> Holdings {
+fn holdings(portfolio: &Portfolio, indicator: &Indicator, minimum: u32) -> Holdings {
     let decimals = portfolio.valuation.currency.decimals();
     let movement = portfolio.movement();
     let mut total = Row::new(
@@ -495,23 +497,28 @@ fn holdings(portfolio: &Portfolio, indicator: &Indicator) -> Holdings {
     } else {
         Vec::new()
     };
-    let priced: Vec<_> = portfolio.assets.iter().filter(|a| a.value.is_some()).collect();
-    let mut assets: Vec<Row> = priced
-        .iter()
-        .take(MENU_ASSETS)
-        .map(|asset| {
+    let mut assets = Vec::new();
+    let mut rest = 0.;
+    let mut count = 0;
+    for asset in &portfolio.assets {
+        let Some(value) = asset.value else { continue };
+        if assets.len() >= MENU_ASSETS || asset.below_usd(minimum, portfolio.valuation.rate) {
+            count += 1;
+            rest += value;
+            continue;
+        }
+        assets.push(
             Row::new(
                 asset.asset.clone(),
                 format!("  {}", format::amount(asset.amount)),
-                format::price(asset.value.unwrap_or(0.0), decimals),
+                format::price(value, decimals),
             )
-            .with_change(asset.change_pct.filter(|_| !asset.stable))
-        })
-        .collect();
-    if priced.len() > MENU_ASSETS {
-        let rest: f64 = priced[MENU_ASSETS..].iter().filter_map(|a| a.value).sum();
+            .with_change(asset.change_pct.filter(|_| !asset.stable)),
+        );
+    }
+    if count > 0 {
         assets.push(Row::new(
-            t!("tray.otherAssets", count = priced.len() - MENU_ASSETS),
+            t!("tray.otherAssets", count = count),
             "",
             format::price(rest, decimals),
         ));
@@ -621,7 +628,7 @@ mod tests {
     fn total(model: &Model) -> Ticker {
         let portfolio = model.portfolio();
         let indicator = Indicator::portfolio(model, &portfolio);
-        let menu = holdings(&portfolio, &indicator);
+        let menu = holdings(&portfolio, &indicator, model.settings.hide_below_usd);
         let ticker = ticker(model, Some(&(portfolio, indicator))).unwrap();
         assert_eq!(menu.total.glyph, ticker.glyph());
         assert!(ticker.symbol().is_none());

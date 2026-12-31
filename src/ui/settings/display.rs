@@ -273,6 +273,22 @@ impl Render for DisplaySection {
             );
             parts::picker_row(t!("settings.display.wicks"), tabs)
         };
+        let small_assets = {
+            const LIMITS: [u32; 4] = [0, 1, 10, 100];
+            let selected = LIMITS.iter().position(|&v| v == settings.hide_below_usd).unwrap_or(0);
+            let tabs = ui::widgets::pill_tabs(
+                "hide-small-assets",
+                LIMITS.map(|amount| match amount {
+                    0 => SharedString::from(t!("settings.display.showAll")),
+                    _ => SharedString::from(format!("< ${amount}")),
+                }),
+                selected,
+                cx.listener(|this, index: &usize, _, cx| {
+                    this.set(|s| s.hide_below_usd = LIMITS[*index], cx)
+                }),
+            );
+            parts::picker_row(t!("settings.display.smallAssets"), tabs)
+        };
         let covered = parts::switch_row(
             "cover-balances",
             t!("settings.display.cover"),
@@ -314,6 +330,8 @@ impl Render for DisplaySection {
                 parts::group(&self.app, cx)
                     .child(currency)
                     .child(note(t!("settings.display.baseNote")))
+                    .child(divider(small_assets))
+                    .child(note(t!("settings.display.smallAssetsNote")))
                     .child(divider(covered))
                     .child(note(t!("settings.display.covered"))),
             )

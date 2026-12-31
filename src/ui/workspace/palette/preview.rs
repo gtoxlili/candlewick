@@ -300,7 +300,8 @@ impl Preview {
                         .child(line().child(t!("watch.shielded")))
                         .into_any_element();
                 };
-                let shares = summary::allocation(funds);
+                let minimum = app.shared().model().settings.hide_below_usd;
+                let shares = summary::allocation(funds, minimum, false).shares;
                 let mut start = 0.;
                 let slices = shares
                     .iter()
@@ -363,7 +364,7 @@ impl Preview {
                     let count = shares.len();
                     let mut sorted = shares;
                     sorted.sort_by(|a, b| b.pct.total_cmp(&a.pct));
-                    for share in sorted.into_iter().take(3) {
+                    for share in sorted.into_iter().filter(summary::Share::callout).take(3) {
                         let name = match share.name {
                             summary::Name::Asset(code) => code,
                             summary::Name::Others => t!("common.holdings.others").into(),

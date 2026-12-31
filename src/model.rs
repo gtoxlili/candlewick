@@ -282,6 +282,8 @@ impl Appearance {
 pub struct Settings {
     /// Display unit for portfolio values, independent of market quote units.
     pub currency: crate::currency::Currency,
+    /// Fold fully valued assets below this many USD. Zero shows every asset.
+    pub hide_below_usd: u32,
     /// Use the official CLI’s current Tonghuashun session.
     pub ths_enabled: bool,
     pub watchlist: Vec<Instrument>,
@@ -308,6 +310,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             currency: crate::currency::Currency::default(),
+            hide_below_usd: 1,
             ths_enabled: false,
             watchlist: vec![
                 Instrument::preset("BTC", true),

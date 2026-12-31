@@ -62,6 +62,9 @@
     "display": {
       "currencyUnavailable": "暂时无法切换货币，请稍后再试。",
       "currency": "资产计价货币",
+      "smallAssets": "隐藏小额资产",
+      "showAll": "不隐藏",
+      "smallAssetsNote": "按同一资产在各账户的合计美元价值判断，隐藏后仍计入总额和占比。",
       "title": "菜单栏",
       "showSymbol": "显示图标和名称",
       "showPortfolioIcon": "显示资产图标",

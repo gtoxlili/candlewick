@@ -2,6 +2,7 @@
   "holdings": {
     "byValue": "按价值",
     "byChange": "按价格变动",
+    "smallHidden": "已隐藏 %{count} 项小额资产",
     "crypto": "非稳定币资产",
     "stablecoins": "稳定币",
     "unrealized": "合约浮动盈亏",
@@ -42,10 +43,10 @@
       "margin": "杠杆",
       "other": "合约"
     },
-    "smallMore": "还有 %{count} 个小额资产",
-    "smallMoreOne": "还有 %{count} 个小额资产",
-    "smallHide": "收起 %{count} 个小额资产",
-    "smallHideOne": "收起 %{count} 个小额资产",
+    "smallMore": "临时展开 %{count} 项小额资产",
+    "smallMoreOne": "临时展开 %{count} 项小额资产",
+    "smallHide": "收起 %{count} 项小额资产",
+    "smallHideOne": "收起 %{count} 项小额资产",
     "manual": {
       "title": "登记持仓",
       "save": "保存",

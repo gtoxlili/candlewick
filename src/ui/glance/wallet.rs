@@ -34,13 +34,17 @@ fn lens_height(h: f32, peek: bool, changes: bool) -> f32 {
 
 pub(super) struct Summary {
     funds: Portfolio,
-    shares: Vec<summary::Share>,
-    groups: Vec<Series>,
+    allocation: summary::Allocation,
 }
 
 impl Summary {
-    pub fn from(funds: Portfolio) -> Self {
-        Self { shares: summary::allocation(&funds), groups: summary::series(&funds.assets), funds }
+    pub fn new(funds: Portfolio, minimum: u32) -> Self {
+        Self { allocation: summary::allocation(&funds, minimum, false), funds }
+    }
+
+    fn row(&self, index: usize) -> Option<(&crate::portfolio::Asset, Series)> {
+        let entry = self.allocation.shown.get(index)?;
+        Some((&self.funds.assets[entry.index], entry.series))
     }
 }
 
@@ -62,12 +66,13 @@ impl Wallet {
         }
     }
     fn index(&self, b: &Summary) -> Option<usize> {
-        b.funds.assets.iter().position(|a| Some(&a.id) == self.selected.as_ref())
+        let key = self.selected.as_ref()?;
+        b.allocation.shown.iter().position(|e| b.funds.assets[e.index].id == *key)
     }
     fn active(&self, book: &Summary) -> Option<Series> {
         self.hover.or_else(|| {
-            let i = self.index(book)?;
-            book.funds.assets[i].value.is_some_and(|v| v > 0.).then_some(book.groups[i])
+            let (asset, group) = book.row(self.index(book)?)?;
+            asset.value.is_some_and(|v| v > 0.).then_some(group)
         })
     }
 }
@@ -102,14 +107,14 @@ impl Glance {
             "left" | "right" => self.toggle_wallet(w, cx),
             "up" | "down" => {
                 let i = self.wallet.index(book);
-                let last = book.funds.assets.len().saturating_sub(1);
+                let last = book.allocation.shown.len().saturating_sub(1);
                 let next = match (i, e.keystroke.key.as_str()) {
                     (Some(i), "up") => i.saturating_sub(1),
                     (Some(i), _) => (i + 1).min(last),
                     (None, "up") => last,
                     _ => 0,
                 };
-                if let Some(asset) = book.funds.assets.get(next) {
+                if let Some((asset, _)) = book.row(next) {
                     self.wallet.selected = Some(asset.id.clone());
                     self.wallet.hover = None;
                     self.wallet.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
@@ -117,7 +122,11 @@ impl Glance {
                 }
             }
             "enter" => {
-                let route = self.wallet.selected.clone().map_or(Route::Portfolio, Route::Holding);
+                let route = self
+                    .wallet
+                    .index(book)
+                    .and_then(|i| book.row(i))
+                    .map_or(Route::Portfolio, |(asset, _)| Route::Holding(asset.id.clone()));
                 self.open(route, e.keystroke.modifiers.secondary(cx), w);
             }
             _ => return false,
@@ -142,15 +151,14 @@ impl Glance {
     fn piece(&self, at: Point<Pixels>) -> Option<Series> {
         let book = &self.account.shown()?.book;
         let index = self.wallet.lens.hit(at)?;
-        book.shares.get(index).map(|v| v.series)
+        book.allocation.shares.get(index).map(|v| v.series)
     }
 
     fn line(&self, i: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(balance) = self.account.shown() else { return div().into_any_element() };
         let book = &balance.book;
-        let Some(asset) = book.funds.assets.get(i) else { return div().into_any_element() };
+        let Some((asset, group)) = book.row(i) else { return div().into_any_element() };
         let id = asset.id.clone();
-        let group = book.groups[i];
         let peek = self.account.peek().is_some();
         let focus = id.clone();
         let current = Some(&id) == self.wallet.selected.as_ref()
@@ -256,13 +264,13 @@ impl Glance {
         let pct = balance.pct.map(format::measured_pct);
         let active = self.wallet.active(book);
         let t = self.entered.phase(650., w, cx);
-        let lens = if book.shares.is_empty() {
+        let lens = if book.allocation.shares.is_empty() {
             self.lens
                 .element(candlewick_prism::Glass::Mark, p, t, (-0.21, 0.2))
                 .size_full()
                 .into_any_element()
         } else {
-            self.wallet.lens.render(&book.shares, active, p, t, w, cx)
+            self.wallet.lens.render(&book.allocation.shares, active, p, t, w, cx)
         };
         let peek = self.account.peek().is_some();
         let difference = balance.difference.filter(|_| !peek);
@@ -359,8 +367,8 @@ impl Glance {
                             return None;
                         }
                         let book = &this.account.shown()?.book;
-                        let i = book.groups.iter().position(|group| *group == s)?;
-                        Some(book.funds.assets[i].id.clone())
+                        let row = book.allocation.shown.iter().find(|entry| entry.series == s)?;
+                        Some(book.funds.assets[row.index].id.clone())
                     });
                     this.open(
                         id.map_or(Route::Portfolio, Route::Holding),
@@ -370,11 +378,12 @@ impl Glance {
                 }))
             });
         let view = cx.entity();
-        let list = uniform_list("brief-assets", funds.assets.len(), move |range, _, cx| {
-            view.update(cx, |view, cx| range.map(|i| view.line(i, p, cx)).collect())
-        })
-        .track_scroll(&self.wallet.scroll)
-        .size_full();
+        let list =
+            uniform_list("brief-assets", book.allocation.shown.len(), move |range, _, cx| {
+                view.update(cx, |view, cx| range.map(|i| view.line(i, p, cx)).collect())
+            })
+            .track_scroll(&self.wallet.scroll)
+            .size_full();
         let full = balance.problem.clone().unwrap_or_else(|| t!("capital.group").to_owned());
         let hint =
             if funds.accounts.iter().all(|a| a.error.is_none()) && funds.manual_error.is_none() {
@@ -494,6 +503,20 @@ impl Glance {
                             .child(t!("common.holdings.dayPnl")),
                     ),
             )
+            .when(book.allocation.shown.is_empty() && book.allocation.small > 0, |s| {
+                s.child(
+                    div()
+                        .id("brief-hidden")
+                        .role(Role::Label)
+                        .aria_label(t!("holdings.smallHidden", count = book.allocation.small))
+                        .test_support()
+                        .mx(px(INSET))
+                        .py_3()
+                        .text_size(px(12.))
+                        .text_color(p.muted)
+                        .child(t!("holdings.smallHidden", count = book.allocation.small)),
+                )
+            })
             .child(
                 div()
                     .relative()

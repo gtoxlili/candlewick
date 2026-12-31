@@ -204,6 +204,14 @@ pub struct Asset {
     pub pnl: Option<f64>,
 }
 
+impl Asset {
+    /// Compare the merged value in its display unit, before rounding. An
+    /// unknown remainder or a debt must never disappear with small balances.
+    pub fn below_usd(&self, minimum: u32, rate: f64) -> bool {
+        !self.partial && self.value.is_some_and(|v| v >= 0. && v < f64::from(minimum) * rate)
+    }
+}
+
 /// Part of an asset in an exchange wallet or a registered platform.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -70,6 +70,7 @@ enum Tab {
 
 struct Book {
     funds: Portfolio,
+    hide_below_usd: u32,
     requested: Currency,
     rates: ExchangeRates,
     note: Option<String>,
@@ -83,7 +84,14 @@ impl Book {
         let funds = model.portfolio_in(requested);
         let note = bar::Indicator::portfolio(&model, &funds).note;
         let trace = asset.map(|key| detail::Trace::of(&model, &funds, key));
-        Self { funds, requested, rates: model.exchange_rates.clone(), note, trace }
+        Self {
+            funds,
+            hide_below_usd: model.settings.hide_below_usd,
+            requested,
+            rates: model.exchange_rates.clone(),
+            note,
+            trace,
+        }
     }
 }
 
@@ -102,12 +110,15 @@ struct Overview {
 }
 
 impl Overview {
-    fn new(funds: &Portfolio, sort: Sort, all: bool, pending: bool) -> Self {
+    fn new(book: &Book, sort: Sort, expanded: bool, pending: bool) -> Self {
+        let funds = &book.funds;
         let assets = &funds.assets;
-        let series: HashMap<String, Series> =
-            assets.iter().map(|a| a.id.clone()).zip(summary::series(assets)).collect();
+        let mut allocation = summary::allocation(funds, book.hide_below_usd, expanded);
         let figures = summary::figures(funds);
-        let listed = summary::listed(assets, sort, all, funds.valuation.rate);
+        let drivers = summary::drivers(funds, &allocation.shown, figures.positions_change);
+        allocation.sort(assets, sort);
+        let shown = allocation.shown.iter().map(|entry| (&assets[entry.index], entry.series));
+        let series = shown.clone().map(|(asset, group)| (asset.id.clone(), group)).collect();
         let several = funds.accounts.len() > 1 || !funds.manual_holdings.is_empty();
         let stale: std::collections::HashSet<_> = funds
             .manual_holdings
@@ -119,18 +130,19 @@ impl Overview {
         let failed: std::collections::HashSet<_> =
             funds.accounts.iter().filter(|v| v.error.is_some()).map(|v| v.exchange).collect();
         let gross = summary::positive(assets);
-        let widest = assets.iter().filter_map(|a| a.change).map(f64::abs).fold(0., f64::max);
-        let first_dust = if all {
-            listed.shown.iter().position(|a| summary::is_small(a, funds.valuation.rate))
+        let widest = shown.clone().filter_map(|(a, _)| a.change).map(f64::abs).fold(0., f64::max);
+        let first_dust = if expanded {
+            shown.clone().position(|(a, _)| a.below_usd(book.hide_below_usd, funds.valuation.rate))
         } else {
             None
         };
         let unpriced = assets.iter().filter(|a| a.partial || a.value.is_none()).count();
-        let rows = listed
-            .shown
-            .into_iter()
-            .filter(|asset| !pending || unpriced == 0 || asset.partial || asset.value.is_none())
-            .map(|asset| {
+        let costed = shown.clone().any(|(a, _)| a.cost.is_some() || a.pnl.is_some());
+        let rows = shown
+            .filter(|(asset, _)| {
+                !pending || unpriced == 0 || asset.partial || asset.value.is_none()
+            })
+            .map(|(asset, group)| {
                 let old = stale.contains(asset.id.as_str())
                     || asset.held.iter().any(|held| {
                         if let portfolio::HoldingSource::Exchange { exchange, .. } = held.source {
@@ -141,7 +153,7 @@ impl Overview {
                     });
                 assets::Row::new(
                     asset,
-                    series[&asset.id],
+                    group,
                     several,
                     old,
                     gross,
@@ -154,20 +166,20 @@ impl Overview {
             series,
             figures,
             sources: sources::group(funds),
-            drivers: summary::drivers(funds, figures.positions_change),
-            shares: summary::allocation(funds),
+            drivers,
+            shares: allocation.shares,
             rows: Arc::new(rows),
-            costed: assets.iter().any(|asset| asset.cost.is_some() || asset.pnl.is_some()),
+            costed,
             unpriced,
             first_dust,
-            dust: listed.small.len(),
-            dust_value: listed.small.iter().filter_map(|a| a.value).sum(),
+            dust: allocation.small,
+            dust_value: allocation.small_value,
         }
     }
 }
 
 /// Each workspace owns its viewpoint, temporary currency and disclosure.
-/// The only write actions here lead to the explicit registration dialog.
+/// The small-asset cutoff is shared. Expanding the folded rows is local.
 pub struct HoldingsView {
     app: App,
     book: Book,
@@ -204,7 +216,7 @@ pub(in crate::ui) struct Position {
     unit: Option<Currency>,
     tab: Tab,
     sort: Sort,
-    small: bool,
+    expanded_below: Option<u32>,
     pending: bool,
     allocation: (f32, bool),
     offsets: [Pixels; 4],
@@ -220,7 +232,7 @@ impl HoldingsView {
             unit: self.unit,
             tab: self.tab,
             sort: self.sort,
-            small: self.small,
+            expanded_below: self.small.then_some(self.book.hide_below_usd),
             pending: self.pending,
             allocation: self.allocation.pose(),
             offsets: self.lists().map(|list| list.0.borrow().base_handle.offset().y),
@@ -231,7 +243,7 @@ impl HoldingsView {
         self.tab = pos.tab;
         self.unit = pos.unit;
         self.sort = pos.sort;
-        self.small = pos.small;
+        self.small = pos.expanded_below == Some(self.book.hide_below_usd);
         self.pending = pos.pending;
         self.allocation.restore(pos.allocation, cx);
         self.refresh(false, cx);
@@ -259,7 +271,7 @@ impl HoldingsView {
             }
         });
         let book = Book::read(&app, None, None);
-        let overview = Overview::new(&book.funds, Sort::Value, false, false);
+        let overview = Overview::new(&book, Sort::Value, false, false);
         Self {
             app,
             book,
@@ -308,13 +320,21 @@ impl HoldingsView {
         } else {
             self.flash = None;
         }
+        if self.book.hide_below_usd != next.hide_below_usd {
+            self.small = false;
+            self.hover = None;
+            self.emphasis = None;
+            self.allocation.deactivate(cx);
+            self.scroll = UniformListScrollHandle::new();
+        }
         self.book = next;
         self.rebuild();
         cx.notify();
     }
 
     fn rebuild(&mut self) {
-        self.overview = Overview::new(&self.book.funds, self.sort, self.small, self.pending);
+        self.overview = Overview::new(&self.book, self.sort, self.small, self.pending);
+        self.small &= self.overview.dust > 0;
         self.pending &= self.overview.unpriced > 0;
         if self.hover.as_ref().is_some_and(|id| !self.overview.series.contains_key(id)) {
             self.hover = None;
@@ -330,8 +350,8 @@ impl HoldingsView {
         }
         if self.inspected.is_some() {
             d.add(Tap(primary!("0")), t!("workspace.holdings"));
-        } else if !self.overview.rows.is_empty() {
-            if self.tab == Tab::Assets {
+        } else {
+            if self.tab == Tab::Assets && !self.overview.rows.is_empty() {
                 d.add(Pair("up", "down"), t!("map.asset"));
                 if self.hover.is_some() {
                     d.add(Tap("enter"), t!("capital.details"));
@@ -339,11 +359,11 @@ impl HoldingsView {
                     d.add(Gesture(t!("map.click")), t!("capital.details"));
                 }
             }
-            if self.sort == Sort::Value {
+            if self.sort == Sort::Value && !self.overview.shares.is_empty() {
                 d.add(Hold("space"), t!("map.straight"));
             }
         }
-        if !self.overview.rows.is_empty() {
+        if !self.book.funds.assets.is_empty() || !self.book.funds.positions.is_empty() {
             d.add(Tap("s"), t!("trial.title"));
         }
         d.add(Tap("r"), t!("changes.title"));

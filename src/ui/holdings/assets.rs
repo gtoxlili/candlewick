@@ -109,6 +109,19 @@ fn measure(width: f32, costed: bool) -> [f32; 6] {
 }
 
 impl HoldingsView {
+    pub(super) fn toggle_small(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        w.focus(&self.focus, cx);
+        self.small = !self.small;
+        self.emphasis = None;
+        self.hover = None;
+        self.allocation.deactivate(cx);
+        self.rebuild();
+        if let Some(first) = self.overview.first_dust {
+            self.scroll.scroll_to_item(first, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
     pub(super) fn asset_edge(&self, bottom: bool) -> usize {
         let scroll = self.scroll.0.borrow();
         let base = &scroll.base_handle;
@@ -338,9 +351,16 @@ impl HoldingsView {
             .mx(px(18.))
             .overflow_hidden()
             .child(head)
-            .child(
-                div().relative().flex_1().min_h_0().child(list).vertical_scrollbar(&self.scroll),
-            );
+            .when(!overview.rows.is_empty(), |s| {
+                s.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(list)
+                        .vertical_scrollbar(&self.scroll),
+                )
+            });
         if overview.dust > 0 && !self.pending {
             let label = match (self.small, overview.dust) {
                 (false, 1) => t!("holdings.smallMoreOne", count = 1),
@@ -373,14 +393,7 @@ impl HoldingsView {
                     )
                     .child(div().flex_1().child(label))
                     .child(t!("holdings.smallTotal", value = value))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.small = !this.small;
-                        this.rebuild();
-                        if let Some(first) = this.overview.first_dust {
-                            this.scroll.scroll_to_item(first, ScrollStrategy::Nearest);
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_small(w, cx))),
             );
         }
         slate

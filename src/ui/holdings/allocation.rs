@@ -114,7 +114,7 @@ impl Instrument {
                     share.code.clone()
                 };
                 let value = summary::weight(share.pct, shares.len(), false);
-                labels.push(Label { name, code, value, ink });
+                labels.push(Label { name, code, value, ink, callout: share.callout() });
                 let lift = &mut meter.lifts[i];
                 lift.to(f32::from(active == Some(share.series)), 215., cx);
                 let fraction = (share.pct / 100.) as f32;
@@ -187,6 +187,7 @@ struct Label {
     code: Option<String>,
     value: String,
     ink: Hsla,
+    callout: bool,
 }
 
 impl Label {
@@ -255,6 +256,9 @@ fn spokes(
         let mut side = Vec::with_capacity(labels.len());
         let mut heights = Vec::new();
         for (index, &slice) in lens.slices.iter().enumerate() {
+            if !labels[index].callout {
+                continue;
+            }
             let origin = space.point(slice, index, 0.5, 0.98, 0.);
             if (origin.0 < mid) != left {
                 continue;
@@ -341,18 +345,15 @@ impl HoldingsView {
                 if let Some((key, _)) = self.overview.series.iter().find(|(_, s)| **s == group) {
                     cx.emit(Explore::Asset(key.clone()));
                 }
+            } else if part.folded {
+                self.tab(Tab::Assets, w, cx);
+                self.toggle_small(w, cx);
             } else {
                 let prior = self.emphasis;
                 self.tab(Tab::Assets, w, cx);
                 self.emphasis = (prior != Some(group)).then_some(group);
                 if let Some(index) = self.overview.rows.iter().position(|r| r.group == group) {
                     self.scroll.scroll_to_item(index, ScrollStrategy::Center);
-                } else if self.overview.dust > 0 {
-                    self.small = true;
-                    self.rebuild();
-                    if let Some(index) = self.overview.rows.iter().position(|r| r.group == group) {
-                        self.scroll.scroll_to_item(index, ScrollStrategy::Center);
-                    }
                 }
             }
         }

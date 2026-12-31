@@ -62,6 +62,9 @@
     "display": {
       "currencyUnavailable": "通貨を切り替えられませんでした。もう一度お試しください。",
       "currency": "資産の表示通貨",
+      "smallAssets": "少額の資産を隠す",
+      "showAll": "すべて表示",
+      "smallAssetsNote": "資産ごとに全口座の評価額を米ドルで合算します。非表示にしても総額と構成比は変わりません。",
       "title": "メニューバー",
       "showSymbol": "アイコンと銘柄名を表示",
       "showPortfolioIcon": "資産アイコンを表示",

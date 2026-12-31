@@ -2,6 +2,25 @@
 use super::*;
 
 impl Studio {
+    fn choose_asset_filter(&mut self, settings: AnyWindowHandle, minimum: u32) {
+        use gpui_kit::test::TestQueryExt as _;
+        self.frame(settings, 160);
+        self.cx
+            .update_window(settings, |_, w, cx| {
+                let label = if minimum == 0 {
+                    t!("settings.display.showAll").to_owned()
+                } else {
+                    format!("< ${minimum}")
+                };
+                let at = w.find_by_label(&label).bounds().center();
+                w.pointer_down(at, MouseButton::Left, cx);
+                w.pointer_up(at, MouseButton::Left, cx);
+            })
+            .unwrap();
+        self.frame(settings, 280);
+        assert_eq!(crate::model::load(&self.app.shared().settings_path).hide_below_usd, minimum);
+    }
+
     /// Scroll partway through a row. Neither a resize nor a change of
     /// pixel density should replace the asset under the top edge.
     pub(super) fn ledger(&mut self) {
@@ -154,6 +173,12 @@ impl Studio {
             m.settings.currency = Currency::Jpy;
             m.settings.holdings_in_bar = true;
         }
+        let (settings, _) = self.open(Kind::Settings, 760., 600., |app, w, cx| {
+            cx.new(|cx| ui::settings::SettingsView::new(app, w, cx))
+        });
+        self.frame(settings, 720);
+        self.cx.update_window(settings, |_, w, cx| w.click("settings-page-menu-bar", cx)).unwrap();
+        self.frame(settings, 680);
         let (brief, _) = self.open(
             Kind::Glance,
             ui::glance::WIDTH,
@@ -162,11 +187,42 @@ impl Studio {
         );
         self.frame(brief, 900);
         self.matrix(brief, "precision-pocket");
+        self.theme(Locale::ZhCn, true);
+        self.press(brief, "up");
+        self.cx
+            .update_window(brief, |_, w, _| {
+                let last = w.find(("brief-asset", 3usize));
+                assert_eq!(last.label(), Some("SOL"));
+                assert_eq!(last.selected(), Some(true));
+            })
+            .unwrap();
+        let folded = crate::bar::view(&self.app).holdings.unwrap();
+        assert!(!folded.assets.iter().any(|a| a.name == "ETH"));
+        self.choose_asset_filter(settings, 0);
+        self.frame(brief, 280);
+        self.cx
+            .update_window(brief, |_, w, _| {
+                assert_eq!(w.find(("brief-asset", 3usize)).label(), Some("ETH"));
+            })
+            .unwrap();
+        let full = crate::bar::view(&self.app).holdings.unwrap();
+        assert!(full.assets.iter().any(|a| a.name == "ETH"));
+        assert_eq!(folded.total, full.total);
+        assert_eq!(folded.day, full.day);
         self.close(brief);
         let (window, _) = self.open(Kind::Workspace, 800., 720., |app, w, cx| {
             cx.new(|cx| ui::workspace::Workspace::new(app, window::Route::Portfolio, w, cx))
         });
         self.frame(window, 800);
+        self.cx
+            .update_window(window, |_, w, _| {
+                assert!(w.try_find("small-toggle").is_none());
+                assert!(w.find(("asset", 3usize)).label().unwrap().contains("ETH"));
+            })
+            .unwrap();
+        self.choose_asset_filter(settings, 10);
+        self.frame(window, 280);
+        self.matrix(window, "precision-filtered");
         self.cx
             .update_window(window, |_, w, cx| {
                 w.render_frame(cx);
@@ -177,6 +233,7 @@ impl Studio {
             .unwrap();
         self.frame(window, 220);
         self.matrix(window, "precision");
+        assert_eq!(self.app.shared().model().settings.hide_below_usd, 10);
         self.cx
             .update_window(window, |_, w, cx| {
                 w.click("view-USD", cx);
@@ -186,7 +243,54 @@ impl Studio {
             .unwrap();
         self.frame(window, 660);
         self.matrix(window, "precision-audit");
+        self.cx.update_window(window, |_, w, cx| w.click("asset-back", cx)).unwrap();
+        self.frame(window, 320);
+
+        // Two small balances of the same asset clear $10 together.
+        let balances =
+            [Balance::new(Wallet::Trading, "USDT", 6.), Balance::new(Wallet::Funding, "USDT", 6.)];
+        self.app.shared().model().accounts.get_mut(&ProviderId::Okx).unwrap().holdings =
+            Some(portfolio::value(ProviderId::Okx, &balances, [], &quotes));
+        self.app.notify(Topic::Portfolio);
+        self.frame(window, 520);
+        self.cx
+            .update_window(window, |_, w, _| {
+                assert!(w.find(("asset", 0usize)).label().unwrap().contains("USDT"));
+                assert!(w.try_find("small-toggle").is_none());
+            })
+            .unwrap();
+        self.choose_asset_filter(settings, 100);
+        self.close(settings);
+        self.frame(window, 300);
+        self.shoot(window, "precision-all-hidden");
+        self.cx
+            .update_window(window, |_, w, cx| {
+                assert!(w.try_find(("asset", 0usize)).is_none());
+                w.click("small-toggle", cx);
+            })
+            .unwrap();
+        self.frame(window, 200);
+        self.cx
+            .update_window(window, |_, w, _| {
+                assert!(w.find(("asset", 0usize)).label().unwrap().contains("USDT"));
+            })
+            .unwrap();
         self.close(window);
+        let (brief, _) = self.open(
+            Kind::Glance,
+            ui::glance::WIDTH,
+            ui::glance::height(&self.app),
+            |app, w, cx| cx.new(|cx| ui::glance::Glance::new(app, w, cx)),
+        );
+        self.frame(brief, 800);
+        self.shoot(brief, "precision-pocket-hidden");
+        self.cx
+            .update_window(brief, |_, w, _| {
+                assert!(w.try_find("brief-hidden").is_some());
+                assert!(w.try_find(("brief-asset", 0usize)).is_none());
+            })
+            .unwrap();
+        self.close(brief);
     }
 
     pub(super) fn holdings(&mut self) {

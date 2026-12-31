@@ -76,6 +76,8 @@ Search `BTC/USDT` to watch or compare the same pair on all three exchanges. Try 
 
 Enter holdings manually or add read-only exchange keys under Settings → Accounts in the standard build. Press **⌘0 / Ctrl+0** to inspect assets, accounts and contracts. Switch between CNY, USD and JPY for one workspace. Press **R** to reconcile two valuations or **S** to test a price change on selected holdings. A subtotal only includes priced holdings. Price impact, unrealized P&L and the difference between valuations have [separate definitions](holdings.md). Candlewick places no orders.
 
+Under Settings → Menu bar (Taskbar on Windows), use **Hide small assets** to show all assets or hide balances under US$1, US$10 or US$100. The default is US$1. Totals and weights stay the same. Click the small asset subtotal at the bottom of the Holdings table to expand those rows temporarily.
+
 Local quote history and valuation snapshots last for this session. Settings, registered holdings, alerts and account credentials stay in the local configuration directory. Protect this directory. `credentials.json` holds sensitive data in plain text. Optional [local agent access](agent-access.md) is off by default. Once authorized, agents can read market and portfolio data and maintain registered holdings. Hiding balances in the UI leaves those permissions in effect.
 
 ## Running from source

@@ -73,7 +73,7 @@ impl Account {
                 .difference(&value)
                 .filter(|(at, _, _)| *at <= crate::portfolio::now_ms() as u64),
             problem: indicator.note,
-            book: wallet::Summary::from(value),
+            book: wallet::Summary::new(value, model.settings.hide_below_usd),
         });
         match peek {
             Some(by) => Self::Peek(by, data),

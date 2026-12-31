@@ -2,6 +2,7 @@
   "holdings": {
     "byValue": "評価額順",
     "byChange": "価格変動順",
+    "smallHidden": "少額の資産 %{count} 件を非表示中",
     "crypto": "その他資産",
     "stablecoins": "ステーブルコイン",
     "unrealized": "含み損益",
@@ -42,8 +43,8 @@
       "margin": "信用",
       "other": "デリバティブ"
     },
-    "smallMore": "少額の資産 %{count} 件を表示",
-    "smallMoreOne": "少額の資産 %{count} 件を表示",
+    "smallMore": "少額の資産 %{count} 件を一時表示",
+    "smallMoreOne": "少額の資産 %{count} 件を一時表示",
     "smallHide": "少額の資産 %{count} 件を隠す",
     "smallHideOne": "少額の資産 %{count} 件を隠す",
     "manual": {

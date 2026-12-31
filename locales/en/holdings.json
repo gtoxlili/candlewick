@@ -2,6 +2,7 @@
   "holdings": {
     "byValue": "By value",
     "byChange": "By price move",
+    "smallHidden": "Small assets hidden · %{count}",
     "crypto": "Non-stablecoins",
     "stablecoins": "Stablecoins",
     "unrealized": "Unrealized P&L",
@@ -42,8 +43,8 @@
       "margin": "Margin",
       "other": "Contract"
     },
-    "smallMore": "Show %{count} small assets",
-    "smallMoreOne": "Show %{count} small asset",
+    "smallMore": "Temporarily show %{count} small assets",
+    "smallMoreOne": "Temporarily show %{count} small asset",
     "smallHide": "Hide %{count} small assets",
     "smallHideOne": "Hide %{count} small asset",
     "manual": {
