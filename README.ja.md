@@ -64,4 +64,4 @@ Binance、Bybit、OKX の公開現物、DEX Screener と GeckoTerminal のオン
 
 ---
 
-[GPL-3.0](LICENSE) · Candlewick は各配信元から独立したアプリです。相場とサンプル資産は参考情報です。
+[MITNA-1.0 (MIT + NO ANTHROPIC)](LICENSE) · Candlewick は各配信元から独立したアプリです。相場とサンプル資産は参考情報です。

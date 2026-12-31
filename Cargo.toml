@@ -3,6 +3,7 @@ name = "candlewick"
 version = "0.8.32"
 description = "Market watchlists, charts and personal holdings in the macOS menu bar and Windows taskbar"
 repository = "https://github.com/gtoxlili/candlewick"
+license-file = "LICENSE"
 keywords = ["menu-bar", "taskbar", "portfolio", "markets", "charts"]
 edition = "2024"
 rust-version = "1.98"
@@ -140,6 +141,7 @@ category = "Finance"
 copyright = "© 2026 Hangzhou Healing Era Technology Co., Ltd"
 publisher = "Hangzhou Healing Era Technology Co., Ltd"
 before-packaging-command = "cargo build --release"
+resources = ["LICENSE", "assets/icons/LICENSE-LUCIDE"]
 icons = [
     "icons/32x32.png",
     "icons/128x128.png",

@@ -64,4 +64,4 @@ See the [User guide](docs/guide.md) for controls, price alerts, [data and accoun
 
 ---
 
-[GPL-3.0](LICENSE) · Independent of all listed data providers. Quotes and example holdings are for information only.
+[MITNA-1.0 (MIT + NO ANTHROPIC)](LICENSE) · Independent of all listed data providers. Quotes and example holdings are for information only.
